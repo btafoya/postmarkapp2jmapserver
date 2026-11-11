@@ -5,6 +5,7 @@ mod jmap_mail;
 mod mail;
 mod oauth;
 mod outbound;
+mod secrets;
 mod store;
 mod ui;
 mod webhook;
@@ -32,6 +33,10 @@ async fn run() -> store::Result<()> {
             }
             store.set_password(email, &pw)?;
             println!("password set for {email}");
+        }
+        (Some("keygen"), Some(path)) => {
+            crate::secrets::generate_key_file(Path::new(path))?;
+            println!("wrote a new key to {path} (mode 600); set P2J_KEY_FILE={path} and back it up: without it stored tokens cannot be read");
         }
         (Some("domain"), Some(name)) => println!("domain {name} (id {})", store.create_domain(name)?),
         (Some("alias"), Some(address)) if args.len() > 2 => {
@@ -67,7 +72,7 @@ async fn run() -> store::Result<()> {
                     }
                 }
             });
-            let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify);
+            let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify).with_vault(secrets::Vault::from_env()?);
             let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
                 .merge(jmap::router(j.clone()))
                 .merge(ui::router(j.clone()))
@@ -78,7 +83,7 @@ async fn run() -> store::Result<()> {
             tracing::info!("listening on {listen}");
             axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | token <email>".into()),
     }
     Ok(())
 }

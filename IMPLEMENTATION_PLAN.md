@@ -67,3 +67,9 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 ## Stage 3.5: Spam, quarantine, Sieve
 **Goal**: per-domain spam thresholds and Quarantine mailbox, Sieve scripts (editor, validate, activate, run at delivery), JMAP Sieve.
 **Status**: Not Started
+
+## Stage 3.4 slices
+- 3.4.1 Secrets vault (XChaCha20-Poly1305, key file / systemd credential), integrations page, audit log: Complete
+- 3.4.2 Cloudflare DNS client (zones, records, batch, ownership tag) against a mock: Not Started
+- 3.4.3 Postmark Account/Server API via the `postmark` crate against a mock: Not Started
+- 3.4.4 Add-domain wizard (idempotent, resumable, existing-MX stop) + drift view in the UI: Not Started

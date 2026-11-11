@@ -29,11 +29,18 @@ pub struct Jmap {
     /// Wakes the outbound worker when a submission is queued.
     pub notify: Arc<tokio::sync::Notify>,
     pub limiter: Arc<crate::auth::Limiter>,
+    /// Encrypted token storage; unavailable (and the integrations disabled) without a key file.
+    pub vault: crate::secrets::Vault,
 }
 
 impl Jmap {
     pub fn new(store: Arc<Store>, base: &str, notify: Arc<tokio::sync::Notify>) -> Jmap {
-        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default() }
+        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default() }
+    }
+
+    pub fn with_vault(mut self, v: crate::secrets::Vault) -> Jmap {
+        self.vault = v;
+        self
     }
 }
 

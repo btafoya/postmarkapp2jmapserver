@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Integrations{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">Integrations</h1>
+{% if !available %}
+<div class="alert alert-warning" role="alert">No encryption key is configured, so tokens cannot be stored. Create one with <code>postmark2jmap keygen /etc/postmark2jmap/key</code> and set <code>P2J_KEY_FILE</code> (or a systemd credential named <code>p2j-key</code>), then restart.</div>
+{% endif %}
+<div class="row g-3 mb-4">
+  {% for s in secrets %}
+  <div class="col-md-6"><div class="card h-100"><div class="card-body">
+    <h2 class="h6">{{ s.label }} {% if s.set %}<span class="badge text-bg-success">set</span>{% else %}<span class="badge text-bg-secondary">not set</span>{% endif %}</h2>
+    <p class="text-body-secondary small">{{ s.help }} Stored encrypted; it is never shown again.</p>
+    <form method="post" action="/ui/integrations/secret" class="d-flex gap-2">
+      <input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="name" value="{{ s.name }}">
+      <input class="form-control form-control-sm" name="value" type="password" autocomplete="off" placeholder="Paste token" aria-label="{{ s.label }}" {% if !available %}disabled{% endif %} required>
+      <button class="btn btn-sm btn-primary" name="action" value="set" {% if !available %}disabled{% endif %}>Save</button>
+    </form>
+    {% if s.set %}
+    <form method="post" action="/ui/integrations/secret" class="mt-2">
+      <input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="name" value="{{ s.name }}"><input type="hidden" name="value" value="-">
+      <button class="btn btn-sm btn-outline-danger" name="action" value="remove" hx-confirm="Remove the stored {{ s.label }}?">Remove</button>
+    </form>
+    {% endif %}
+  </div></div></div>
+  {% endfor %}
+</div>
+<h2 class="h5">Audit log</h2>
+<div class="card"><div class="table-responsive"><table class="table table-sm mb-0">
+  <thead><tr><th>When (UTC)</th><th>Who</th><th>What</th></tr></thead><tbody>
+  {% for e in audit %}<tr><td class="text-nowrap">{{ e.when }}</td><td>{{ e.actor }}</td><td>{{ e.event }}</td></tr>{% endfor %}
+  {% if audit.is_empty() %}<tr><td colspan="3" class="text-body-secondary">Nothing recorded yet.</td></tr>{% endif %}
+  </tbody></table></div></div>
+{% endblock %}

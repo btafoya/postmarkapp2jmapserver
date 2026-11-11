@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, redirect_u
 CREATE TABLE IF NOT EXISTS oauth_codes (
   hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
   challenge TEXT NOT NULL, scope TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL);
+-- Who did what in the admin UI (credential changes, wizard steps).
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS counters (account_id INTEGER, kind INTEGER, next INTEGER NOT NULL, PRIMARY KEY (account_id, kind));
 CREATE TABLE IF NOT EXISTS mailboxes (

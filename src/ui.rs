@@ -77,6 +77,28 @@ struct DomainPage {
     aliases: Vec<AliasView>,
 }
 
+struct SecretView {
+    name: &'static str,
+    label: &'static str,
+    help: &'static str,
+    set: bool,
+}
+
+struct AuditView {
+    when: String,
+    actor: String,
+    event: String,
+}
+
+#[derive(Template)]
+#[template(path = "integrations.html")]
+struct IntegrationsPage {
+    ctx: Ctx,
+    available: bool,
+    secrets: Vec<SecretView>,
+    audit: Vec<AuditView>,
+}
+
 #[derive(Template)]
 #[template(path = "me.html")]
 struct MePage {
@@ -247,6 +269,8 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/domains/{id}/admins", post(domain_admin))
         .route("/ui/domains/{id}/aliases", post(alias_save))
         .route("/ui/domains/{id}/aliases/delete", post(alias_delete))
+        .route("/ui/integrations", get(integrations_page))
+        .route("/ui/integrations/secret", post(secret_save))
         .route("/ui/me", get(me_page))
         .route("/ui/me/password", post(me_password))
         .route("/ui/assets/{name}", get(asset))
@@ -534,6 +558,53 @@ async fn alias_delete(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, 
     .await
 }
 
+// ---- integrations (superadmin) ----
+
+const SECRET_INFO: [(&str, &str, &str); 2] = [
+    ("postmark_account_token", "Postmark Account API token", "Creates servers and verifies domains. Found under API Tokens in your Postmark account."),
+    ("cloudflare_token", "Cloudflare API token", "Needs Zone:DNS:Edit on the zones you manage."),
+];
+
+async fn integrations_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |j, a, _| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can manage integrations"));
+        }
+        let secrets = SECRET_INFO.iter().map(|(name, label, help)| Ok(SecretView { name, label, help, set: crate::secrets::is_set(&j.store, name)? })).collect::<StoreResult<Vec<_>>>()?;
+        let audit = j.store.recent_audit(50)?.into_iter().map(|(t, actor, event)| AuditView { when: crate::jmap_mail::rfc3339(t).replace('T', " ").trim_end_matches('Z').to_string(), actor, event }).collect();
+        render(IntegrationsPage { ctx: a.ctx(), available: j.vault.available(), secrets, audit })
+    })
+    .await
+}
+
+async fn secret_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can manage integrations"));
+        }
+        let name = f.get("name").map(String::as_str).unwrap_or("");
+        let Some((_, label, _)) = SECRET_INFO.iter().find(|(n, _, _)| *n == name) else { return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found")) };
+        if f.get("action").map(String::as_str) == Some("remove") {
+            crate::secrets::remove(&j.store, name)?;
+            j.store.audit(&a.email, &format!("removed {label}"));
+            set_flash(&j.store, a, true, &format!("{label} removed."));
+        } else {
+            let value = f.get("value").map(|v| v.trim().to_string()).unwrap_or_default();
+            let problem = if !j.vault.available() { Some("No encryption key is configured.") } else if value.is_empty() || value.len() > 512 || value.chars().any(|c| c.is_whitespace() || c.is_control()) { Some("That does not look like an API token.") } else { None };
+            match problem {
+                Some(p) => set_flash(&j.store, a, false, p),
+                None => {
+                    j.vault.put(&j.store, name, &value)?;
+                    j.store.audit(&a.email, &format!("set {label}")); // the value itself is never logged
+                    set_flash(&j.store, a, true, &format!("{label} saved."));
+                }
+            }
+        }
+        Ok(Out::Go("/ui/integrations".into()))
+    })
+    .await
+}
+
 // ---- my account ----
 
 async fn me_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
@@ -585,7 +656,9 @@ mod tests {
         }
         store.set_role("root@d1.org", "superadmin").unwrap();
         store.set_domain_admin("dan@d1.org", "d1.org", true).unwrap();
-        let j = Jmap::new(store.clone(), ORIGIN, Default::default());
+        let keyfile = dir.join("key");
+        crate::secrets::generate_key_file(&keyfile).unwrap();
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default()).with_vault(crate::secrets::Vault::from_file(&keyfile).unwrap());
         Env { app: router(j.clone()).merge(crate::jmap::router(j)), store }
     }
 
@@ -783,6 +856,51 @@ mod tests {
         let r = dan.post(&e, &format!("/ui/domains/{d1}/accounts/{did}/enabled"), &[("enabled", "0")]).await;
         assert!(dan.follow(&e, &r).await.body.contains("cannot disable your own account"));
         assert_eq!(dan.get(&e, "/ui/me").await.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn integrations_store_tokens_encrypted_for_superadmins_only() {
+        let e = setup();
+        let (root, dan) = (sign_in(&e, "root@d1.org", "root-password").await, sign_in(&e, "dan@d1.org", "dan-password").await);
+        // a domain admin cannot see or change credentials
+        assert_eq!(dan.get(&e, "/ui/integrations").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(dan.post(&e, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "stolen"), ("action", "set")]).await.status, StatusCode::FORBIDDEN);
+        assert!(!crate::secrets::is_set(&e.store, "cloudflare_token").unwrap());
+
+        let page = root.get(&e, "/ui/integrations").await.body;
+        assert!(page.contains("Cloudflare API token") && page.contains("not set"), "{page}");
+        let r = root.post(&e, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "  cf-token-1234567890  "), ("action", "set")]).await;
+        let page = root.follow(&e, &r).await.body;
+        assert!(page.contains("Cloudflare API token saved.") && page.contains("badge text-bg-success"), "{page}");
+        // stored encrypted, never echoed back, and the change is in the audit log (without the value)
+        let raw: Vec<u8> = e.store.read(|c| Ok(c.query_row("SELECT value FROM secrets WHERE name='cloudflare_token'", [], |r| r.get(0))?)).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("cf-token-1234567890"));
+        let page = root.get(&e, "/ui/integrations").await.body;
+        assert!(!page.contains("cf-token-1234567890") && page.contains("set Cloudflare API token") && page.contains("root@d1.org"));
+        assert!(e.store.recent_audit(10).unwrap().iter().all(|(_, _, ev)| !ev.contains("cf-token")));
+        // junk values, unknown names and a missing key are refused
+        for bad in ["", "two words", "tab\there", &"x".repeat(600)] {
+            let r = root.post(&e, "/ui/integrations/secret", &[("name", "postmark_account_token"), ("value", bad), ("action", "set")]).await;
+            assert!(root.follow(&e, &r).await.body.contains("does not look like an API token"), "{bad:?}");
+        }
+        assert!(!crate::secrets::is_set(&e.store, "postmark_account_token").unwrap());
+        assert_eq!(root.post(&e, "/ui/integrations/secret", &[("name", "oidc_signing_key"), ("value", "x"), ("action", "remove")]).await.status, StatusCode::NOT_FOUND);
+        let r = root.post(&e, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "-"), ("action", "remove")]).await;
+        assert!(root.follow(&e, &r).await.body.contains("removed."));
+        assert!(!crate::secrets::is_set(&e.store, "cloudflare_token").unwrap());
+        // without a key the page says so and saving is refused
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        store.create_account("a@b.org").unwrap();
+        store.set_password("a@b.org", "password-1").unwrap();
+        store.set_role("a@b.org", "superadmin").unwrap();
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default());
+        let nokey = Env { app: router(j.clone()).merge(crate::jmap::router(j)), store };
+        let b = sign_in(&nokey, "a@b.org", "password-1").await;
+        assert!(b.get(&nokey, "/ui/integrations").await.body.contains("No encryption key is configured"));
+        let r = b.post(&nokey, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "abc123"), ("action", "set")]).await;
+        assert!(b.follow(&nokey, &r).await.body.contains("No encryption key is configured."));
+        assert!(!crate::secrets::is_set(&nokey.store, "cloudflare_token").unwrap());
     }
 
     async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {
