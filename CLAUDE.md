@@ -39,6 +39,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - A bare `cargo clean` is fine when idle (rebuild is minutes now that RocksDB is gone); dev profile uses line-tables-only debug info to keep `target/` small
 
 ## Conventions
+- No TLS listener in the app (Caddy terminates inbound TLS); outbound HTTPS to Postmark/Cloudflare uses reqwest with rustls as normal
 - License is AGPL-3.0 (sieve-rs); project and dependencies must stay AGPL-compatible
 - Ids are hex with a type letter (e/m/t/b); one SQLite connection behind a mutex; schema in `src/store.rs`; blobs are fsynced files under `<data>/blobs/` written before the row that names them
 - Tests: store/ingest tests use `tempfile` stores; webhook tests drive the axum router with `tower::ServiceExt::oneshot`

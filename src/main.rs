@@ -1,10 +1,11 @@
 mod jmap;
 mod jmap_mail;
 mod mail;
+mod outbound;
 mod store;
 mod webhook;
 
-use std::{env, path::Path, sync::Arc};
+use std::{env, path::Path, sync::Arc, time::Duration};
 
 // ponytail: configuration is environment-only; a TOML file comes with the systemd packaging (N1).
 fn var(k: &str) -> store::Result<String> {
@@ -21,8 +22,20 @@ async fn run() -> store::Result<()> {
             println!("{}", store.create_token(acct)?);
         }
         (None | Some("serve"), _) => {
+            // ponytail: one Postmark server token for everything; per-domain tokens arrive with the admin UI.
+            let pm = outbound::Postmark::new(&env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| "https://api.postmarkapp.com".into()), &var("P2J_POSTMARK_TOKEN")?);
+            let notify = Arc::new(tokio::sync::Notify::new());
+            tokio::spawn({
+                let (store, notify) = (store.clone(), notify.clone());
+                async move {
+                    loop {
+                        while outbound::send_due(&store, &pm, store::now()).await > 0 {}
+                        tokio::select! { _ = notify.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(10)) => {} }
+                    }
+                }
+            });
             let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
-                .merge(jmap::router(jmap::Jmap { store, base: var("P2J_PUBLIC_URL")?.trim_end_matches('/').into() }));
+                .merge(jmap::router(jmap::Jmap { store, base: var("P2J_PUBLIC_URL")?.trim_end_matches('/').into(), notify }));
             let listen = env::var("P2J_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!("listening on {listen}");

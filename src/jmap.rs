@@ -16,6 +16,7 @@ use std::{collections::HashMap, sync::Arc};
 
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
+const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 /// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
 const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const MAX_CALLS: usize = 50;
@@ -25,6 +26,8 @@ pub struct Jmap {
     pub store: Arc<Store>,
     /// Public origin, e.g. https://mail.example.com (what Caddy serves); every URL we hand out is built from it.
     pub base: Arc<str>,
+    /// Wakes the outbound worker when a submission is queued.
+    pub notify: Arc<tokio::sync::Notify>,
 }
 
 pub fn account_id(a: u32) -> String {
@@ -100,9 +103,10 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
                 "maxCallsInRequest": MAX_CALLS, "maxObjectsInGet": MAX_OBJECTS, "maxObjectsInSet": MAX_OBJECTS,
                 "collationAlgorithms": ["i;ascii-casemap", "i;octet"]},
             MAIL: mail_caps,
+            SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}},
         },
-        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps}}},
-        "primaryAccounts": {CORE: id, MAIL: id},
+        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}}}},
+        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id},
         "username": email,
         "apiUrl": format!("{base}/jmap"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
@@ -162,25 +166,76 @@ fn resolve_refs(args: &Value, done: &[Value], budget: &mut usize) -> Result<Valu
     Ok(Value::Object(o))
 }
 
+/// Creation-id references (`#draft`) in id positions, resolved from earlier calls in the same request.
+fn substitute(a: &mut Value, m: &HashMap<String, String>) {
+    let sub = |s: &mut String| {
+        if let Some(r) = s.strip_prefix('#').and_then(|k| m.get(k)) {
+            *s = r.clone();
+        }
+    };
+    let sub_arr = |v: &mut Value| {
+        if let Value::Array(x) = v {
+            x.iter_mut().for_each(|e| if let Value::String(s) = e { sub(s) });
+        }
+    };
+    let sub_keys = |v: &mut Value| {
+        if let Value::Object(o) = v {
+            for (k, val) in std::mem::take(o) {
+                o.insert(k.strip_prefix('#').and_then(|c| m.get(c)).cloned().unwrap_or(k), val);
+            }
+        }
+    };
+    for k in ["ids", "destroy", "onSuccessDestroyEmail"] {
+        a.get_mut(k).map(sub_arr);
+    }
+    for k in ["update", "onSuccessUpdateEmail"] {
+        a.get_mut(k).map(sub_keys);
+    }
+    if let Some(Value::Object(c)) = a.get_mut("create") {
+        for o in c.values_mut() {
+            if let Some(Value::String(s)) = o.get_mut("emailId") {
+                sub(s);
+            }
+            o.get_mut("mailboxIds").map(sub_keys);
+        }
+    }
+}
+
 fn run(s: &Store, acct: u32, calls: &[Value]) -> Vec<Value> {
     let (mut done, mut budget, mut out_bytes): (Vec<Value>, usize, usize) = (vec![], REF_BUDGET, 0);
+    let mut created_ids: HashMap<String, String> = HashMap::new();
     for c in calls {
         let (name, args, cid) = (c[0].as_str().unwrap_or(""), &c[1], c[2].clone());
-        let out = resolve_refs(args, &done, &mut budget).and_then(|a| {
+        let out = resolve_refs(args, &done, &mut budget).and_then(|mut a| {
+            substitute(&mut a, &created_ids);
             if name != "Core/echo" && a["accountId"].as_str() != Some(&account_id(acct)) {
                 return Err(MErr("accountNotFound", "unknown accountId".into()));
             }
             call(s, acct, name, &a)
         });
+        let mut extra = vec![];
         let mut resp = match out {
-            Ok(v) => json!([name, v, cid]),
+            Ok(mut v) => {
+                for (k, o) in v["created"].as_object().into_iter().flatten() {
+                    if let Some(i) = o["id"].as_str() {
+                        created_ids.insert(k.clone(), i.to_string());
+                    }
+                }
+                // e.g. EmailSubmission/set onSuccessUpdateEmail: extra responses under the same call id
+                if let Some(Value::Array(x)) = v.as_object_mut().and_then(|o| o.remove("__implicit")) {
+                    extra = x.into_iter().map(|e| json!([e[0], e[1], cid])).collect();
+                }
+                json!([name, v, cid])
+            }
             Err(MErr(t, d)) => json!(["error", {"type": t, "description": d}, cid]),
         };
         out_bytes += resp.to_string().len();
         if out_bytes > MAX_RESPONSE {
             resp = json!(["error", {"type": "requestTooLarge", "description": "response size limit reached"}, c[2]]);
+            extra.clear();
         }
         done.push(resp);
+        done.extend(extra);
     }
     done
 }
@@ -196,15 +251,19 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
     if !well_formed {
         return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
     }
-    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL)].contains(&u.as_str())) {
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION)].contains(&u.as_str())) {
         return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
     }
     let calls = req["methodCalls"].as_array().unwrap().clone();
     if calls.len() > MAX_CALLS {
         return problem(StatusCode::BAD_REQUEST, "limit", "too many method calls");
     }
+    let sends = calls.iter().any(|c| c[0] == "EmailSubmission/set");
     let store = j.store.clone();
     let responses = blocking(move || run(&store, acct, &calls)).await;
+    if sends {
+        j.notify.notify_one();
+    }
     Json(json!({"methodResponses": responses, "sessionState": "1"})).into_response()
 }
 
@@ -237,7 +296,7 @@ async fn upload(State(j): State<Jmap>, Path(acc): Path<String>, h: HeaderMap, bo
 }
 
 /// (bytes, content type) of a blob the account owns: a message, a part of one, or an upload.
-fn load_blob(s: &Store, acct: u32, blob: &str) -> crate::store::Result<Option<(Vec<u8>, String)>> {
+pub fn load_blob(s: &Store, acct: u32, blob: &str) -> crate::store::Result<Option<(Vec<u8>, String)>> {
     let (base, part) = match blob.split_once('-') {
         Some((b, p)) => (b, Some(p.parse::<u32>().map_err(|_| "bad part")?)),
         None => (blob, None),
@@ -329,7 +388,7 @@ mod tests {
         let (tok, eve) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
         let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
         mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_id: inbox, received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
-        let app = router(Jmap { store: store.clone(), base: "https://mail.test".into() });
+        let app = router(Jmap { store: store.clone(), base: "https://mail.test".into(), notify: Default::default() });
         let acc = account_id(a);
 
         // auth, session, CORS
@@ -422,7 +481,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let tok = store.create_token(store.create_account("bob@example.com").unwrap()).unwrap();
-        let app = router(Jmap { store, base: "https://mail.test".into() });
+        let app = router(Jmap { store, base: "https://mail.test".into(), notify: Default::default() });
         let r = |id: &str| json!({"#y": {"resultOf": "e0", "name": "Core/echo", "path": "/x"}, "id": id});
         let r = rpc(&app, &tok, json!([
             ["Core/echo", {"x": "a".repeat(600_000)}, "e0"],

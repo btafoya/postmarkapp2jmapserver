@@ -21,6 +21,8 @@ Delete this file when all stages are complete.
 
 ## Stage 1.4: Outbound
 **Goal**: EmailSubmission/set → queue → Postmark `/email` worker with retry; delivery webhook updates status.
-**Status**: Not Started
+**Status**: Complete
+**Skipped (ponytail)**: per-domain Postmark tokens and streams (stage 3), `envelope.mailFrom` other than the identity, multiple mailboxes on draft create, `bodyStructure`/`header:*` on create, spam-complaint events, Postmark batch endpoint, `onSuccess*` applied when queued (not when Postmark accepts), at-least-once send on a crash mid-request (duplicates over loss).
+**Verify later**: Postmark rewrites Message-ID, so replies to sent mail may thread separately; check against a real account.
 
 Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as content-addressed files; hex ids with a type letter. Upgrade when profiling says so.

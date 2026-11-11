@@ -63,8 +63,19 @@ CREATE TABLE IF NOT EXISTS changes (
   account_id INTEGER, type INTEGER, seq INTEGER, created TEXT NOT NULL, updated TEXT NOT NULL, destroyed TEXT NOT NULL,
   PRIMARY KEY (account_id, type, seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS uploads (account_id INTEGER, blob_id TEXT, size INTEGER NOT NULL, type TEXT NOT NULL, PRIMARY KEY (account_id, blob_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS submissions (
+  account_id INTEGER, id INTEGER, email_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, from_email TEXT NOT NULL,
+  rcpts TEXT NOT NULL, status TEXT NOT NULL, undo_status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  next_try INTEGER NOT NULL, send_at INTEGER NOT NULL, pm_message_id TEXT, delivery TEXT NOT NULL, error TEXT,
+  PRIMARY KEY (account_id, id));
+CREATE INDEX IF NOT EXISTS submissions_due ON submissions (status, next_try);
+CREATE INDEX IF NOT EXISTS submissions_pm ON submissions (pm_message_id);
 CREATE TABLE IF NOT EXISTS dedupe (key BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
 ";
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
 
 pub fn hash(parts: &[&str]) -> Vec<u8> {
     let mut h = Sha256::new();

@@ -223,7 +223,7 @@ Server-rendered pages with htmx fragments (Bootstrap 5.3 + htmx embedded via `ru
       flush_interval -1        # EventSource / streaming
     }
   }
-  ```
+
 - Build: `rusqlite` with the bundled SQLite C source (a `cc` compile of about a minute, no clang); glibc dynamic link documented, musl optional.
 
 ## 10. Staging (maps to requirements §8)

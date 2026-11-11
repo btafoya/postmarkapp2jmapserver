@@ -469,11 +469,15 @@ pub fn email_set(s: &Store, acct: u32, args: &Value) -> M {
         }
     }
     let boxes: HashSet<u64> = s.mailboxes(acct)?.iter().map(|b| b.id).collect();
-    let (mut updated, mut not_updated, mut destroyed, mut not_destroyed, mut not_created) = (Map::new(), Map::new(), vec![], Map::new(), Map::new());
-    if let Some(c) = args["create"].as_object() {
-        for k in c.keys() {
-            // ponytail: draft creation lands with EmailSubmission in stage 1.4.
-            not_created.insert(k.clone(), json!({"type": "forbidden", "description": "Email/set create is not supported yet"}));
+    let (mut updated, mut not_updated, mut destroyed, mut not_destroyed, mut not_created, mut created) = (Map::new(), Map::new(), vec![], Map::new(), Map::new(), Map::new());
+    for (cid, o) in args["create"].as_object().into_iter().flatten() {
+        match crate::outbound::create_draft(s, acct, o) {
+            Ok(v) => {
+                created.insert(cid.clone(), v);
+            }
+            Err(e) => {
+                not_created.insert(cid.clone(), e);
+            }
         }
     }
     s.txn(|t| {
@@ -547,7 +551,7 @@ pub fn email_set(s: &Store, acct: u32, args: &Value) -> M {
         Ok(())
     })?;
     Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_EMAIL)?.to_string(),
-        "created": null, "updated": updated, "destroyed": destroyed,
+        "created": if created.is_empty() { Value::Null } else { Value::Object(created) }, "updated": updated, "destroyed": destroyed,
         "notCreated": not_created, "notUpdated": not_updated, "notDestroyed": not_destroyed}))
 }
 
@@ -602,6 +606,9 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "Thread/get" => thread_get(s, acct, args),
         "Thread/changes" => changes(s, acct, TY_THREAD, 't', args),
         "Identity/get" => identity_get(s, acct, args),
+        "EmailSubmission/get" => crate::outbound::submission_get(s, acct, args),
+        "EmailSubmission/set" => crate::outbound::submission_set(s, acct, args),
+        "EmailSubmission/changes" => crate::outbound::submission_changes(s, acct, args),
         _ => Err(MErr("unknownMethod", format!("unknown method {name}"))),
     }
 }

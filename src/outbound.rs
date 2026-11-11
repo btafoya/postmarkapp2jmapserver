@@ -1,0 +1,707 @@
+//! Outbound mail: draft creation, EmailSubmission, the Postmark send worker, delivery events.
+use crate::{
+    jmap::load_blob,
+    jmap_mail::{MErr, M, changes, email_set, id, parse_id, rfc3339},
+    mail,
+    store::{Kind, Result as StoreResult, Store, TY_SUBM, Txn, hash, now},
+};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use mail_builder::{MessageBuilder, headers::address::Address};
+use mail_parser::MessageParser;
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+// Postmark limits (F33).
+pub const MAX_RECIPIENTS: usize = 50;
+pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;
+const MAX_SUBJECT: usize = 2000;
+/// Retry delays in seconds for transient failures; after the last one the submission fails.
+const BACKOFF: [i64; 5] = [30, 120, 600, 3600, 21600];
+
+// ---- drafts: Email/set create ----
+
+const DRAFT_PROPS: [&str; 14] = ["mailboxIds", "keywords", "from", "to", "cc", "bcc", "replyTo", "subject", "inReplyTo", "references", "bodyValues", "textBody", "htmlBody", "attachments"];
+
+fn invalid(p: &str) -> Value {
+    json!({"type": "invalidProperties", "properties": [p]})
+}
+
+fn addrs(v: &Value) -> Result<Vec<Address<'static>>, ()> {
+    v.as_array()
+        .map(|a| a.iter().map(|x| Some(Address::new_address(x["name"].as_str().filter(|n| !n.is_empty()).map(|n| n.to_string()), x["email"].as_str()?.to_string()))).collect::<Option<Vec<_>>>().ok_or(()))
+        .unwrap_or(Ok(vec![]))
+}
+
+fn body_text(o: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
+    let Some(parts) = o.get(key).and_then(Value::as_array) else { return Ok(None) };
+    let vals = o.get("bodyValues").ok_or(())?;
+    let texts: Result<Vec<&str>, ()> = parts.iter().map(|p| vals[p["partId"].as_str().unwrap_or("")]["value"].as_str().ok_or(())).collect();
+    Ok(Some(texts?.join("\n")))
+}
+
+/// Build an RFC 5322 message from a JMAP Email create object and store it as a draft.
+pub fn create_draft(s: &Store, acct: u32, o: &Value) -> Result<Value, Value> {
+    let o = o.as_object().ok_or_else(|| invalid("*"))?;
+    if let Some(k) = o.keys().find(|k| !DRAFT_PROPS.contains(&k.as_str())) {
+        return Err(invalid(k)); // ponytail: no bodyStructure or header:* on create
+    }
+    let boxes: Vec<u64> = o.get("mailboxIds").and_then(Value::as_object).map(|m| m.iter().filter(|(_, v)| *v == &json!(true)).filter_map(|(k, _)| parse_id('m', k)).collect()).unwrap_or_default();
+    // ponytail: one mailbox per new email; multi-mailbox create when a client needs it.
+    let known = s.mailboxes(acct).map_err(|_| json!({"type": "serverFail"}))?;
+    let [mailbox] = boxes[..] else { return Err(invalid("mailboxIds")) };
+    if !known.iter().any(|m| m.id == mailbox) {
+        return Err(invalid("mailboxIds"));
+    }
+    let mut mid = [0u8; 12];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").map_err(|_| json!({"type": "serverFail"}))?, &mut mid).map_err(|_| json!({"type": "serverFail"}))?;
+    let from = addrs(&o.get("from").cloned().unwrap_or(Value::Null)).map_err(|_| invalid("from"))?;
+    let domain = o.get("from").and_then(|f| f[0]["email"].as_str()).and_then(|e| e.split_once('@')).map(|(_, d)| d.to_string()).unwrap_or_else(|| "localhost".into());
+    let mut b = MessageBuilder::new()
+        .message_id(format!("{}@{domain}", mid.iter().map(|x| format!("{x:02x}")).collect::<String>()))
+        .date(now() as u64)
+        .subject(o.get("subject").and_then(Value::as_str).unwrap_or("").to_string());
+    for (key, set) in [("from", 0), ("to", 1), ("cc", 2), ("bcc", 3), ("replyTo", 4)] {
+        let l = addrs(&o.get(key).cloned().unwrap_or(Value::Null)).map_err(|_| invalid(key))?;
+        if l.is_empty() {
+            continue;
+        }
+        b = match set {
+            0 => b.from(Address::new_list(l)),
+            1 => b.to(Address::new_list(l)),
+            2 => b.cc(Address::new_list(l)),
+            3 => b.bcc(Address::new_list(l)),
+            _ => b.reply_to(Address::new_list(l)),
+        };
+    }
+    let _ = from;
+    for (key, set) in [("inReplyTo", true), ("references", false)] {
+        if let Some(l) = o.get(key).and_then(Value::as_array) {
+            let ids: Vec<String> = l.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            b = if set { b.in_reply_to(ids) } else { b.references(ids) };
+        }
+    }
+    if let Some(t) = body_text(o, "textBody").map_err(|_| invalid("textBody"))? {
+        b = b.text_body(t);
+    }
+    if let Some(h) = body_text(o, "htmlBody").map_err(|_| invalid("htmlBody"))? {
+        b = b.html_body(h);
+    }
+    for a in o.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+        let blob = a["blobId"].as_str().ok_or_else(|| invalid("attachments"))?;
+        let (bytes, stored) = load_blob(s, acct, blob).ok().flatten().ok_or_else(|| json!({"type": "blobNotFound", "notFound": [blob]}))?;
+        let ty = a["type"].as_str().map(String::from).unwrap_or(stored);
+        b = match (a["disposition"].as_str(), a["cid"].as_str()) {
+            (Some("inline"), Some(cid)) => b.inline(ty, cid.to_string(), bytes),
+            _ => b.attachment(ty, a["name"].as_str().unwrap_or("attachment").to_string(), bytes),
+        };
+    }
+    let raw = b.write_to_vec().map_err(|_| json!({"type": "serverFail"}))?;
+    let kws: Vec<String> = match o.get("keywords").and_then(Value::as_object) {
+        Some(k) => k.iter().filter(|(_, v)| *v == &json!(true)).map(|(k, _)| k.to_lowercase()).collect(),
+        None => vec!["$draft".into()],
+    };
+    let eid = mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_id: mailbox, received_at: now(), spam_score: None, keywords: kws, dedupe: None })
+        .map_err(|e| json!({"type": "serverFail", "description": e.to_string()}))?
+        .ok_or_else(|| json!({"type": "serverFail"}))?;
+    let m = mail::email(s, acct, eid).ok().flatten().ok_or_else(|| json!({"type": "serverFail"}))?;
+    Ok(json!({"id": id('e', eid), "blobId": m.blob_id, "threadId": id('t', m.thread_id), "size": m.size}))
+}
+
+// ---- Postmark payload ----
+
+pub struct Prepared {
+    pub payload: Value,
+    pub rcpts: Vec<String>,
+}
+
+fn quoted(name: Option<&str>, email: &str) -> String {
+    match name.filter(|n| !n.is_empty()) {
+        Some(n) => format!("\"{}\" <{email}>", n.replace('\\', "\\\\").replace('"', "\\\"")),
+        None => email.to_string(),
+    }
+}
+
+/// Convert a stored message into Postmark's JSON send format. Errors are JMAP EmailSubmission error types.
+pub fn build_payload(raw: &[u8], identity: &str, envelope: Option<Vec<String>>) -> Result<Prepared, (&'static str, String)> {
+    let err = |t: &'static str, m: &str| (t, m.to_string());
+    if raw.len() > MAX_MESSAGE {
+        return Err(err("invalidEmail", "message exceeds Postmark's 10 MB limit"));
+    }
+    let msg = MessageParser::default().parse(raw).ok_or_else(|| err("invalidEmail", "unparseable message"))?;
+    let from = msg.from().and_then(|a| a.first()).ok_or_else(|| err("invalidEmail", "From is required"))?;
+    let from_email = from.address().ok_or_else(|| err("invalidEmail", "From has no address"))?;
+    if !from_email.eq_ignore_ascii_case(identity) {
+        return Err(err("forbiddenFrom", "From does not match the identity"));
+    }
+    let subject = msg.subject().unwrap_or_default();
+    if subject.chars().count() > MAX_SUBJECT {
+        return Err(err("invalidEmail", "subject exceeds 2000 characters"));
+    }
+    let list = |a: Option<mail_parser::AddressList>| -> Vec<(Option<String>, String)> {
+        a.map(|a| a.mailboxes().filter_map(|m| Some((m.name().map(String::from), m.address()?.to_string()))).collect()).unwrap_or_default()
+    };
+    let (to, cc, bcc) = (list(msg.to()), list(msg.cc()), list(msg.bcc()));
+    let mut rcpts: Vec<String> = match envelope {
+        Some(e) => e,
+        None => to.iter().chain(&cc).chain(&bcc).map(|(_, e)| e.clone()).collect(),
+    }
+    .into_iter()
+    .map(|e| e.to_lowercase())
+    .collect();
+    rcpts.dedup();
+    rcpts.sort();
+    rcpts.dedup();
+    if rcpts.is_empty() {
+        return Err(err("noRecipients", "no recipients"));
+    }
+    if rcpts.len() > MAX_RECIPIENTS {
+        return Err(err("tooManyRecipients", "Postmark allows 50 recipients per message"));
+    }
+    let keep = |l: &[(Option<String>, String)]| l.iter().filter(|(_, e)| rcpts.contains(&e.to_lowercase())).map(|(n, e)| quoted(n.as_deref(), e)).collect::<Vec<_>>();
+    let (to_f, cc_f) = (keep(&to), keep(&cc));
+    let listed: Vec<String> = to.iter().chain(&cc).map(|(_, e)| e.to_lowercase()).collect();
+    let bcc_f: Vec<&String> = rcpts.iter().filter(|r| !listed.contains(r)).collect();
+    if to_f.is_empty() {
+        // Postmark requires To; promoting a Cc/Bcc would reveal that address to the others.
+        return Err(err("invalidEmail", "Postmark requires at least one To recipient"));
+    }
+    let join_text = |f: &dyn Fn(&mail_parser::MessagePart) -> bool| {
+        let v: Vec<String> = msg.parts().filter(|p| !p.is_multipart() && f(p)).filter_map(|p| p.text().map(|t| t.into_owned())).collect();
+        (!v.is_empty()).then(|| v.join("\n"))
+    };
+    let (text, html) = (join_text(&|p| p.in_text_body()), join_text(&|p| p.in_html_body()));
+    let attachments: Vec<Value> = msg
+        .parts()
+        .filter(|p| !p.is_multipart() && !p.in_text_body() && !p.in_html_body())
+        .map(|p| {
+            let ty = p.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream"))).unwrap_or_else(|| "application/octet-stream".into());
+            let mut a = json!({"Name": p.attachment_name().unwrap_or("attachment"), "Content": B64.encode(p.decoded()), "ContentType": ty});
+            if let Some(cid) = p.content_id() {
+                a["ContentID"] = json!(format!("cid:{cid}"));
+            }
+            a
+        })
+        .collect();
+    let mut headers = vec![];
+    for (name, l) in [("In-Reply-To", msg.in_reply_to()), ("References", msg.references())] {
+        if let Some(l) = l {
+            headers.push(json!({"Name": name, "Value": l.iter().map(|i| format!("<{i}>")).collect::<Vec<_>>().join(" ")}));
+        }
+    }
+    let mut p = json!({"From": quoted(from.name(), from_email), "To": to_f.join(", "), "Subject": subject, "MessageStream": "outbound"});
+    for (k, v) in [("Cc", cc_f.join(", ")), ("Bcc", bcc_f.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))] {
+        if !v.is_empty() {
+            p[k] = json!(v);
+        }
+    }
+    if let Some(t) = text {
+        p["TextBody"] = json!(t);
+    }
+    if let Some(h) = html {
+        p["HtmlBody"] = json!(h);
+    }
+    if text_is_empty(&p) {
+        p["TextBody"] = json!(" "); // Postmark rejects a message with no body
+    }
+    if let Some(r) = msg.reply_to().and_then(|a| a.first()).and_then(|m| m.address()) {
+        p["ReplyTo"] = json!(r);
+    }
+    if !headers.is_empty() {
+        p["Headers"] = json!(headers);
+    }
+    if !attachments.is_empty() {
+        p["Attachments"] = json!(attachments);
+    }
+    Ok(Prepared { payload: p, rcpts })
+}
+
+fn text_is_empty(p: &Value) -> bool {
+    p.get("TextBody").is_none() && p.get("HtmlBody").is_none()
+}
+
+// ---- EmailSubmission methods ----
+
+fn sub_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let rcpts: Vec<String> = serde_json::from_str(&r.get::<_, String>("rcpts")?).unwrap_or_default();
+    let delivery: Value = serde_json::from_str(&r.get::<_, String>("delivery")?).unwrap_or(Value::Null);
+    Ok(json!({
+        "id": id('s', r.get::<_, i64>("id")? as u64), "identityId": "i1", "emailId": id('e', r.get::<_, i64>("email_id")? as u64),
+        "threadId": id('t', r.get::<_, i64>("thread_id")? as u64),
+        "envelope": {"mailFrom": {"email": r.get::<_, String>("from_email")?, "parameters": null}, "rcptTo": rcpts.iter().map(|e| json!({"email": e, "parameters": null})).collect::<Vec<_>>()},
+        "sendAt": rfc3339(r.get("send_at")?), "undoStatus": r.get::<_, String>("undo_status")?, "deliveryStatus": delivery,
+        "dsnBlobIds": [], "mdnBlobIds": []
+    }))
+}
+
+pub fn submission_get(s: &Store, acct: u32, args: &Value) -> M {
+    let wanted: Option<Vec<String>> = args["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+    let all: Vec<Value> = s.read(|c| {
+        let mut st = c.prepare("SELECT * FROM submissions WHERE account_id=? ORDER BY id")?;
+        let r = st.query_map([acct], sub_json)?;
+        Ok(r.collect::<std::result::Result<_, _>>()?)
+    })?;
+    let (list, not_found): (Vec<Value>, Vec<Value>) = match wanted {
+        None => (all, vec![]),
+        Some(w) => {
+            let mut list = vec![];
+            let mut nf = vec![];
+            for i in w {
+                match all.iter().find(|v| v["id"] == i.as_str()) {
+                    Some(v) => list.push(v.clone()),
+                    None => nf.push(json!(i)),
+                }
+            }
+            (list, nf)
+        }
+    };
+    let p: Option<Vec<String>> = args["properties"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+    let list: Vec<Value> = list.into_iter().map(|mut v| {
+        if let (Some(p), Some(o)) = (&p, v.as_object_mut()) {
+            o.retain(|k, _| k == "id" || p.contains(k));
+        }
+        v
+    }).collect();
+    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_SUBM)?.to_string(), "list": list, "notFound": not_found}))
+}
+
+pub fn submission_changes(s: &Store, acct: u32, args: &Value) -> M {
+    changes(s, acct, TY_SUBM, 's', args)
+}
+
+fn create_submission(s: &Store, acct: u32, account_email: &str, o: &Value) -> Result<(Value, u64), Value> {
+    let fail = |t: &str| json!({"type": t});
+    let o = o.as_object().ok_or_else(|| invalid("*"))?;
+    if o.get("identityId").and_then(Value::as_str) != Some("i1") {
+        return Err(invalid("identityId"));
+    }
+    let eid = o.get("emailId").and_then(Value::as_str).and_then(|e| parse_id('e', e)).ok_or_else(|| invalid("emailId"))?;
+    let m = mail::email(s, acct, eid).ok().flatten().ok_or_else(|| json!({"type": "invalidProperties", "properties": ["emailId"], "description": "no such email"}))?;
+    let raw = s.blob(&m.blob_id).ok().flatten().ok_or_else(|| fail("serverFail"))?;
+    let envelope = o.get("envelope").filter(|e| !e.is_null());
+    if let Some(from) = envelope.and_then(|e| e["mailFrom"]["email"].as_str()) {
+        if !from.eq_ignore_ascii_case(account_email) {
+            return Err(json!({"type": "forbiddenFrom", "description": "envelope sender does not match the identity"}));
+        }
+    }
+    let rcpt_override = envelope.map(|e| e["rcptTo"].as_array().map(|a| a.iter().filter_map(|r| r["email"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default());
+    let prepared = build_payload(&raw, account_email, rcpt_override).map_err(|(t, d)| json!({"type": t, "description": d}))?;
+    let delivery: Map<String, Value> = prepared.rcpts.iter().map(|r| (r.clone(), json!({"smtpReply": "", "delivered": "queued", "displayed": "unknown"}))).collect();
+    let (sid, t) = (now(), now());
+    let new_id = s
+        .txn(|t_| {
+            let n = t_.next_id(acct, TY_SUBM)?;
+            t_.tx.execute(
+                "INSERT INTO submissions (account_id, id, email_id, thread_id, from_email, rcpts, status, undo_status, next_try, send_at, delivery) VALUES (?,?,?,?,?,?,'pending','pending',?,?,?)",
+                params![acct, n as i64, eid as i64, m.thread_id as i64, account_email, json!(prepared.rcpts).to_string(), sid, t, Value::Object(delivery).to_string()],
+            )?;
+            t_.change(acct, TY_SUBM, n, Kind::Created);
+            Ok(n)
+        })
+        .map_err(|_| fail("serverFail"))?;
+    Ok((json!({"id": id('s', new_id), "undoStatus": "pending", "sendAt": rfc3339(t), "threadId": id('t', m.thread_id)}), eid))
+}
+
+pub fn submission_set(s: &Store, acct: u32, args: &Value) -> M {
+    let old = s.state(acct, TY_SUBM)?;
+    if let Some(i) = args["ifInState"].as_str() {
+        if i != old.to_string() {
+            return Err(MErr("stateMismatch", "state mismatch".into()));
+        }
+    }
+    let email = s.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get::<_, String>(0))?))?;
+    let (mut created, mut not_created, mut email_of) = (Map::new(), Map::new(), HashMap::new());
+    for (cid, o) in args["create"].as_object().into_iter().flatten() {
+        match create_submission(s, acct, &email, o) {
+            Ok((v, eid)) => {
+                email_of.insert(format!("#{cid}"), id('e', eid));
+                created.insert(cid.clone(), v);
+            }
+            Err(e) => {
+                not_created.insert(cid.clone(), e);
+            }
+        }
+    }
+    let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
+    for raw in args["destroy"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+        let n = parse_id('s', raw);
+        let cancelled = s.txn(|t| {
+            let Some(n) = n else { return Ok(false) };
+            let k = t.tx.execute("DELETE FROM submissions WHERE account_id=? AND id=? AND status='pending'", params![acct, n as i64])?;
+            if k > 0 {
+                t.change(acct, TY_SUBM, n, Kind::Destroyed);
+            }
+            Ok(k > 0)
+        })?;
+        if cancelled {
+            destroyed.push(raw.to_string());
+        } else {
+            not_destroyed.insert(raw.to_string(), json!({"type": "cannotUnsendSubmission"}));
+        }
+    }
+    // onSuccess*: treated as success once the submission is queued (ponytail: Postmark failures later leave the email where it was moved).
+    let resolve = |k: &str| email_of.get(k).cloned().unwrap_or_else(|| k.to_string());
+    let mut implicit = vec![];
+    let mut set_args = json!({"accountId": args["accountId"]});
+    let updates: Map<String, Value> = args["onSuccessUpdateEmail"].as_object().into_iter().flatten().filter(|(k, _)| email_of.contains_key(*k)).map(|(k, v)| (resolve(k), v.clone())).collect();
+    let destroys: Vec<Value> = args["onSuccessDestroyEmail"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|k| email_of.contains_key(*k)).map(|k| json!(resolve(k))).collect();
+    if !updates.is_empty() || !destroys.is_empty() {
+        set_args["update"] = Value::Object(updates);
+        set_args["destroy"] = Value::Array(destroys);
+        implicit.push(match email_set(s, acct, &set_args) {
+            Ok(v) => json!(["Email/set", v]),
+            Err(MErr(t, d)) => json!(["error", {"type": t, "description": d}]),
+        });
+    }
+    let mut out = json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_SUBM)?.to_string(),
+        "created": if created.is_empty() { Value::Null } else { Value::Object(created) }, "updated": null, "destroyed": destroyed,
+        "notCreated": not_created, "notUpdated": {}, "notDestroyed": not_destroyed});
+    if !implicit.is_empty() {
+        out["__implicit"] = json!(implicit);
+    }
+    Ok(out)
+}
+
+// ---- Postmark client and worker ----
+
+pub struct Postmark {
+    pub http: reqwest::Client,
+    pub base: String,
+    pub token: String,
+}
+
+pub enum Outcome {
+    Sent(String),
+    Retry(String),
+    Failed(String),
+}
+
+impl Postmark {
+    pub fn new(base: &str, token: &str) -> Postmark {
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().expect("http client");
+        Postmark { http, base: base.trim_end_matches('/').into(), token: token.into() }
+    }
+
+    pub async fn send(&self, payload: &Value) -> Outcome {
+        let res = self.http.post(format!("{}/email", self.base)).header("X-Postmark-Server-Token", &self.token).header("Accept", "application/json").json(payload).send().await;
+        let res = match res {
+            Ok(r) => r,
+            Err(e) => return Outcome::Retry(format!("network: {e}")),
+        };
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        let msg = body["Message"].as_str().unwrap_or("").to_string();
+        if status.is_success() && body["ErrorCode"] == 0 {
+            return Outcome::Sent(body["MessageID"].as_str().unwrap_or("").to_string());
+        }
+        // 429 and 5xx (including ErrorCode 100/101) are transient; everything else is a permanent refusal.
+        if status.as_u16() == 429 || status.is_server_error() {
+            Outcome::Retry(format!("Postmark {status}: {msg}"))
+        } else {
+            Outcome::Failed(format!("Postmark error {}: {msg}", body["ErrorCode"]))
+        }
+    }
+}
+
+struct Due {
+    acct: u32,
+    id: u64,
+    from: String,
+    email_id: u64,
+    attempts: i64,
+    rcpts: Vec<String>,
+}
+
+/// Send every submission due at `now`. Returns how many were attempted.
+pub async fn send_due(s: &std::sync::Arc<Store>, pm: &Postmark, now: i64) -> usize {
+    let store = s.clone();
+    let due: Vec<Due> = tokio::task::spawn_blocking(move || {
+        store
+            .read(|c| {
+                let mut st = c.prepare("SELECT account_id, id, from_email, email_id, attempts, rcpts FROM submissions WHERE status='pending' AND next_try<=? ORDER BY next_try LIMIT 20")?;
+                let r = st.query_map([now], |r| Ok(Due { acct: r.get(0)?, id: r.get::<_, i64>(1)? as u64, from: r.get(2)?, email_id: r.get::<_, i64>(3)? as u64, attempts: r.get(4)?, rcpts: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default() }))?;
+                Ok(r.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let n = due.len();
+    for d in due {
+        let store = s.clone();
+        let prep = tokio::task::spawn_blocking(move || -> Result<Prepared, String> {
+            let m = mail::email(&store, d.acct, d.email_id).map_err(|e| e.to_string())?.ok_or("email was deleted")?;
+            let raw = store.blob(&m.blob_id).map_err(|e| e.to_string())?.ok_or("blob missing")?;
+            build_payload(&raw, &d.from, Some(d.rcpts.clone())).map_err(|(_, m)| m)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let outcome = match prep {
+            Ok(p) => pm.send(&p.payload).await,
+            Err(m) => Outcome::Failed(m),
+        };
+        let store = s.clone();
+        let (acct, sid, attempts) = (d.acct, d.id, d.attempts);
+        if let Err(e) = tokio::task::spawn_blocking(move || record(&store, acct, sid, attempts, outcome, now)).await.unwrap_or_else(|e| Err(e.to_string().into())) {
+            tracing::error!("recording submission outcome: {e}");
+        }
+    }
+    n
+}
+
+fn record(s: &Store, acct: u32, sid: u64, attempts: i64, outcome: Outcome, now: i64) -> StoreResult<()> {
+    let attempts = attempts + 1;
+    let mut dsn: Option<String> = None;
+    s.txn(|t| {
+        let delivery_of = |t: &mut Txn, reply: &str, delivered: &str| -> StoreResult<()> {
+            let cur: String = t.tx.query_row("SELECT delivery FROM submissions WHERE account_id=? AND id=?", params![acct, sid as i64], |r| r.get(0))?;
+            let mut d: Map<String, Value> = serde_json::from_str(&cur).unwrap_or_default();
+            for v in d.values_mut() {
+                *v = json!({"smtpReply": reply, "delivered": delivered, "displayed": "unknown"});
+            }
+            t.tx.execute("UPDATE submissions SET delivery=? WHERE account_id=? AND id=?", params![Value::Object(d).to_string(), acct, sid as i64])?;
+            Ok(())
+        };
+        match &outcome {
+            Outcome::Sent(mid) => {
+                t.tx.execute("UPDATE submissions SET status='sent', undo_status='final', attempts=?, pm_message_id=?, error=NULL WHERE account_id=? AND id=?", params![attempts, mid, acct, sid as i64])?;
+                delivery_of(t, "250 2.0.0 queued by Postmark", "queued")?;
+            }
+            Outcome::Retry(msg) if (attempts as usize) < BACKOFF.len() => {
+                t.tx.execute("UPDATE submissions SET attempts=?, next_try=?, error=? WHERE account_id=? AND id=?", params![attempts, now + BACKOFF[attempts as usize - 1], msg, acct, sid as i64])?;
+            }
+            Outcome::Retry(msg) | Outcome::Failed(msg) => {
+                t.tx.execute("UPDATE submissions SET status='failed', undo_status='final', attempts=?, error=? WHERE account_id=? AND id=?", params![attempts, msg, acct, sid as i64])?;
+                delivery_of(t, msg, "no")?;
+                dsn = Some(msg.clone());
+            }
+        }
+        t.change(acct, TY_SUBM, sid, Kind::Updated);
+        Ok(())
+    })?;
+    if let Some(reason) = dsn {
+        send_failure_notice(s, acct, sid, &format!("fail-{sid}"), &reason)?;
+    }
+    Ok(())
+}
+
+/// Put a "could not be delivered" message in the sender's Inbox (F11).
+fn send_failure_notice(s: &Store, acct: u32, sid: u64, dedupe: &str, reason: &str) -> StoreResult<()> {
+    let (email, rcpts, subject): (String, String, String) = s.read(|c| {
+        Ok(c.query_row(
+            "SELECT a.email, sub.rcpts, COALESCE(e.subject, '') FROM submissions sub JOIN accounts a ON a.id=sub.account_id LEFT JOIN emails e ON e.account_id=sub.account_id AND e.id=sub.email_id WHERE sub.account_id=? AND sub.id=?",
+            params![acct, sid as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    })?;
+    let domain = email.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_else(|| "localhost".into());
+    let to: Vec<String> = serde_json::from_str(&rcpts).unwrap_or_default();
+    let raw = MessageBuilder::new()
+        .from(("Mail Delivery System".to_string(), format!("mailer-daemon@{domain}")))
+        .to(email.clone())
+        .subject(format!("Undeliverable: {subject}"))
+        .message_id(format!("dsn-{}@{domain}", hex(&hash(&[dedupe, &email])[..8])))
+        .date(now() as u64)
+        .text_body(format!("Your message \"{subject}\" to {} could not be delivered.\n\nReason: {reason}\n", to.join(", ")))
+        .write_to_vec()?;
+    let inbox = s.mailbox_by_role(acct, "inbox")?.ok_or("no inbox")?;
+    mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_id: inbox.id, received_at: now(), spam_score: None, keywords: vec![], dedupe: Some(hash(&["dsn", dedupe, &email])) })?;
+    Ok(())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Apply a Postmark Delivery/Bounce/SpamComplaint event to the submission it belongs to. Unknown messages are ignored.
+pub fn on_event(s: &Store, ev: &Value) -> StoreResult<()> {
+    let (Some(kind), Some(mid)) = (ev["RecordType"].as_str(), ev["MessageID"].as_str()) else { return Ok(()) };
+    let found: Option<(u32, u64)> = s.read(|c| Ok(c.query_row("SELECT account_id, id FROM submissions WHERE pm_message_id=?", [mid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))).optional()?))?;
+    let Some((acct, sid)) = found else { return Ok(()) };
+    let rcpt = ev["Recipient"].as_str().or(ev["Email"].as_str()).unwrap_or("").to_lowercase();
+    let (reply, delivered) = match kind {
+        "Delivery" => ("250 2.0.0 delivered".to_string(), "yes"),
+        "Bounce" => (ev["Description"].as_str().unwrap_or("bounced").to_string(), "no"),
+        _ => return Ok(()), // ponytail: spam complaints are only recorded by Postmark's suppression list for now
+    };
+    s.txn(|t| {
+        let cur: String = t.tx.query_row("SELECT delivery FROM submissions WHERE account_id=? AND id=?", params![acct, sid as i64], |r| r.get(0))?;
+        let mut d: Map<String, Value> = serde_json::from_str(&cur).unwrap_or_default();
+        d.insert(rcpt.clone(), json!({"smtpReply": reply, "delivered": delivered, "displayed": "unknown"}));
+        t.tx.execute("UPDATE submissions SET delivery=? WHERE account_id=? AND id=?", params![Value::Object(d).to_string(), acct, sid as i64])?;
+        t.change(acct, TY_SUBM, sid, Kind::Updated);
+        Ok(())
+    })?;
+    if kind == "Bounce" {
+        let id = ev["ID"].to_string();
+        send_failure_notice(s, acct, sid, &format!("bounce-{id}"), &format!("{rcpt}: {reply}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RAW: &str = "From: Bob <bob@example.com>\r\nTo: Alice <alice@x.org>\r\nCc: dan@x.org\r\nBcc: carol@x.org\r\nSubject: hi\r\nIn-Reply-To: <p@x.org>\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain\r\n\r\nbody text\r\n\
+        --XX\r\nContent-Type: application/pdf; name=\"r.pdf\"\r\nContent-Disposition: attachment; filename=\"r.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--XX--\r\n";
+
+    #[test]
+    fn payload_maps_recipients_headers_and_attachments() {
+        let p = build_payload(RAW.as_bytes(), "bob@example.com", None).unwrap();
+        let v = &p.payload;
+        assert_eq!((v["From"].as_str(), v["To"].as_str(), v["Cc"].as_str(), v["Bcc"].as_str()), (Some("\"Bob\" <bob@example.com>"), Some("\"Alice\" <alice@x.org>"), Some("dan@x.org"), Some("carol@x.org")));
+        assert_eq!((v["TextBody"].as_str().map(str::trim), v["Headers"][0]["Value"].as_str(), v["Attachments"][0]["Name"].as_str(), v["Attachments"][0]["Content"].as_str()), (Some("body text"), Some("<p@x.org>"), Some("r.pdf"), Some("aGk=")));
+        assert_eq!(p.rcpts, ["alice@x.org", "carol@x.org", "dan@x.org"]);
+        // an explicit envelope overrides header recipients: carol is dropped, erin is added as Bcc
+        let p = build_payload(RAW.as_bytes(), "bob@example.com", Some(vec!["alice@x.org".into(), "erin@x.org".into()])).unwrap();
+        assert_eq!((p.payload["Bcc"].as_str(), p.payload.get("Cc")), (Some("erin@x.org"), None));
+        // refusals
+        assert_eq!(build_payload(RAW.as_bytes(), "eve@example.com", None).err().map(|e| e.0), Some("forbiddenFrom"));
+        assert_eq!(build_payload(RAW.as_bytes(), "bob@example.com", Some(vec![])).err().map(|e| e.0), Some("noRecipients"));
+        let many = (0..51).map(|i| format!("u{i}@x.org")).collect();
+        assert_eq!(build_payload(RAW.as_bytes(), "bob@example.com", Some(many)).err().map(|e| e.0), Some("tooManyRecipients"));
+        assert_eq!(build_payload(&vec![b'a'; MAX_MESSAGE + 1], "bob@example.com", None).err().map(|e| e.0), Some("invalidEmail"));
+    }
+
+    // ---- end to end against a mock Postmark ----
+
+    use axum::{Json, Router, body::Body, extract::State, http::{HeaderMap, Request, StatusCode}, routing::post};
+    use std::{collections::VecDeque, sync::{Arc, Mutex}};
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct Mock {
+        seen: Mutex<Vec<(String, Value)>>,
+        script: Mutex<VecDeque<(u16, Value)>>,
+    }
+
+    async fn mock_send(State(m): State<Arc<Mock>>, h: HeaderMap, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+        m.seen.lock().unwrap().push((h["x-postmark-server-token"].to_str().unwrap().into(), body));
+        let (st, v) = m.script.lock().unwrap().pop_front().unwrap_or((200, json!({"ErrorCode": 0, "Message": "OK", "MessageID": "pm-1"})));
+        (StatusCode::from_u16(st).unwrap(), Json(v))
+    }
+
+    async fn http(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+        let res = app.clone().oneshot(req).await.unwrap();
+        let st = res.status();
+        (st, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap_or(Value::Null))
+    }
+
+    async fn rpc(app: &Router, tok: &str, calls: Value) -> Vec<Value> {
+        let body = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"], "methodCalls": calls});
+        let (st, v) = http(app, Request::post("/jmap").header("authorization", format!("Bearer {tok}")).body(Body::from(body.to_string())).unwrap()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v["methodResponses"].as_array().unwrap().clone()
+    }
+
+    fn event(app: &Router, auth: &str, ev: Value) -> impl std::future::Future<Output = StatusCode> {
+        let app = app.clone();
+        let auth = B64.encode(auth);
+        async move { http(&app, Request::post("/hooks/events").header("authorization", format!("Basic {auth}")).body(Body::from(ev.to_string())).unwrap()).await.0 }
+    }
+
+    #[tokio::test]
+    async fn submit_send_events_failures_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let a = store.create_account("bob@example.com").unwrap();
+        let tok = store.create_token(a).unwrap();
+        let acc = crate::jmap::account_id(a);
+        let [drafts, sent, inbox] = ["drafts", "sent", "inbox"].map(|r| store.mailbox_by_role(a, r).unwrap().unwrap().id);
+        let app = crate::webhook::router(crate::webhook::Hooks { store: store.clone(), inbound_auth: "pm:secret".into() })
+            .merge(crate::jmap::router(crate::jmap::Jmap { store: store.clone(), base: "https://mail.test".into(), notify: Default::default() }));
+
+        let mock = Arc::new(Mock::default());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mock_app = Router::new().route("/email", post(mock_send)).with_state(mock.clone());
+        tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
+        let pm = Postmark::new(&format!("http://127.0.0.1:{port}/"), "srv-token");
+
+        // an uploaded attachment, then draft + submission in one request using "#d1" and onSuccessUpdateEmail
+        let up = http(&app, Request::post(format!("/jmap/upload/{acc}")).header("authorization", format!("Bearer {tok}")).header("content-type", "application/pdf").body(Body::from("hi")).unwrap()).await.1;
+        let draft = |from: &str, to: &str, extra: Value| {
+            let mut d = json!({"mailboxIds": {id('m', drafts): true}, "keywords": {"$draft": true}, "from": [{"name": "Bob", "email": from}],
+                "to": if to.is_empty() { json!([]) } else { json!([{"email": to}]) }, "bcc": [{"email": "carol@x.org"}], "subject": "Hello",
+                "textBody": [{"partId": "1", "type": "text/plain"}], "bodyValues": {"1": {"value": "Hi Alice"}}});
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            d
+        };
+        let send = |c: Value, extra: Value| {
+            let mut a = json!({"accountId": acc, "create": c});
+            a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            a
+        };
+        let on_success = json!({"onSuccessUpdateEmail": {"#s1": {"keywords/$draft": null, format!("mailboxIds/{}", id('m', sent)): true, format!("mailboxIds/{}", id('m', drafts)): null}}});
+        let r = rpc(&app, &tok, json!([
+            ["Email/set", {"accountId": acc, "create": {"d1": draft("bob@example.com", "alice@x.org", json!({"attachments": [{"blobId": up["blobId"], "type": "application/pdf", "name": "r.pdf"}]}))}}, "c1"],
+            ["EmailSubmission/set", send(json!({"s1": {"identityId": "i1", "emailId": "#d1"}}), on_success.clone()), "c2"],
+        ])).await;
+        assert_eq!(r.len(), 3, "{r:?}"); // Email/set, EmailSubmission/set, implicit Email/set
+        assert_eq!((r[1][0].as_str(), r[2][0].as_str(), r[2][2].as_str()), (Some("EmailSubmission/set"), Some("Email/set"), Some("c2")));
+        let (eid, sid) = (r[0][1]["created"]["d1"]["id"].as_str().unwrap().to_string(), r[1][1]["created"]["s1"]["id"].as_str().unwrap().to_string());
+        let m = mail::email(&store, a, parse_id('e', &eid).unwrap()).unwrap().unwrap();
+        assert_eq!((m.mailbox_ids, m.keywords), (vec![sent], vec![])); // moved to Sent, $draft cleared
+
+        // the worker sends it through Postmark
+        assert_eq!(send_due(&store, &pm, now()).await, 1);
+        let (token, p) = mock.seen.lock().unwrap()[0].clone();
+        assert_eq!((token.as_str(), p["To"].as_str(), p["Bcc"].as_str(), p["Subject"].as_str()), ("srv-token", Some("alice@x.org"), Some("carol@x.org"), Some("Hello")));
+        assert_eq!((p["TextBody"].as_str().map(str::trim), p["Attachments"][0]["Name"].as_str(), p["Attachments"][0]["Content"].as_str()), (Some("Hi Alice"), Some("r.pdf"), Some("aGk=")));
+        let get = || rpc(&app, &tok, json!([["EmailSubmission/get", {"accountId": acc, "ids": [sid]}, "g"]]));
+        let s = &get().await[0][1]["list"][0];
+        assert_eq!((s["undoStatus"].as_str(), s["deliveryStatus"]["alice@x.org"]["delivered"].as_str(), s["deliveryStatus"]["alice@x.org"]["smtpReply"].as_str()), (Some("final"), Some("queued"), Some("250 2.0.0 queued by Postmark")));
+        assert_eq!(send_due(&store, &pm, now()).await, 0); // nothing left to send
+
+        // delivery and bounce events (auth enforced; unknown messages ignored)
+        assert_eq!(event(&app, "pm:wrong", json!({"RecordType": "Delivery"})).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(event(&app, "pm:secret", json!({"RecordType": "Delivery", "MessageID": "unknown", "Recipient": "x@y.z"})).await, StatusCode::OK);
+        assert_eq!(event(&app, "pm:secret", json!({"RecordType": "Delivery", "MessageID": "pm-1", "Recipient": "Alice@x.org"})).await, StatusCode::OK);
+        let bounce = json!({"RecordType": "Bounce", "ID": 42, "MessageID": "pm-1", "Email": "carol@x.org", "Description": "mailbox full"});
+        assert_eq!(event(&app, "pm:secret", bounce.clone()).await, StatusCode::OK);
+        assert_eq!(event(&app, "pm:secret", bounce).await, StatusCode::OK); // Postmark retry: no second notice
+        let s = &get().await[0][1]["list"][0];
+        assert_eq!((s["deliveryStatus"]["alice@x.org"]["delivered"].as_str(), s["deliveryStatus"]["carol@x.org"]["delivered"].as_str(), s["deliveryStatus"]["carol@x.org"]["smtpReply"].as_str()), (Some("yes"), Some("no"), Some("mailbox full")));
+        let notices = mail::query_mailbox(&store, a, inbox).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(mail::email(&store, a, notices[0]).unwrap().unwrap().subject, "Undeliverable: Hello");
+
+        // validation: wrong From and no recipients are refused at submission time
+        let r = rpc(&app, &tok, json!([
+            ["Email/set", {"accountId": acc, "create": {"d2": draft("eve@x.org", "alice@x.org", json!({})), "d3": draft("bob@example.com", "", json!({"bcc": []}))}}, "c1"],
+            ["EmailSubmission/set", send(json!({"s2": {"identityId": "i1", "emailId": "#d2"}, "s3": {"identityId": "i1", "emailId": "#d3"}}), json!({})), "c2"],
+        ])).await;
+        assert_eq!((r[1][1]["notCreated"]["s2"]["type"].as_str(), r[1][1]["notCreated"]["s3"]["type"].as_str()), (Some("forbiddenFrom"), Some("noRecipients")));
+
+        // transient failure: stays queued with a backoff, then a permanent refusal fails it and tells the sender
+        mock.script.lock().unwrap().extend([(429, json!({"ErrorCode": 0, "Message": "slow down"})), (422, json!({"ErrorCode": 406, "Message": "Inactive recipient"}))]);
+        let r = rpc(&app, &tok, json!([
+            ["Email/set", {"accountId": acc, "create": {"d1": draft("bob@example.com", "alice@x.org", json!({}))}}, "c1"],
+            ["EmailSubmission/set", send(json!({"s1": {"identityId": "i1", "emailId": "#d1"}}), json!({})), "c2"],
+        ])).await;
+        let sid2 = r[1][1]["created"]["s1"]["id"].as_str().unwrap().to_string();
+        assert_eq!(send_due(&store, &pm, now()).await, 1);
+        let attempts = |sid: &str| store.read(|c| Ok(c.query_row("SELECT attempts, status FROM submissions WHERE account_id=? AND id=?", params![a, parse_id('s', sid).unwrap() as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?)).unwrap();
+        assert_eq!(attempts(&sid2), (1, "pending".to_string()));
+        assert_eq!(send_due(&store, &pm, now()).await, 0); // backing off
+        assert_eq!(send_due(&store, &pm, now() + 31).await, 1);
+        assert_eq!(attempts(&sid2), (2, "failed".to_string()));
+        let r = rpc(&app, &tok, json!([["EmailSubmission/get", {"accountId": acc, "ids": [sid2]}, "g"]])).await;
+        assert_eq!(r[0][1]["list"][0]["deliveryStatus"]["alice@x.org"]["delivered"], "no");
+        assert_eq!(mail::query_mailbox(&store, a, inbox).unwrap().len(), 2);
+
+        // cancel before sending
+        let before = mock.seen.lock().unwrap().len();
+        let r = rpc(&app, &tok, json!([
+            ["Email/set", {"accountId": acc, "create": {"d1": draft("bob@example.com", "alice@x.org", json!({}))}}, "c1"],
+            ["EmailSubmission/set", send(json!({"s1": {"identityId": "i1", "emailId": "#d1"}}), json!({})), "c2"],
+        ])).await;
+        let sid3 = r[1][1]["created"]["s1"]["id"].as_str().unwrap().to_string();
+        let r = rpc(&app, &tok, json!([["EmailSubmission/set", {"accountId": acc, "destroy": [sid3, sid]}, "x"]])).await;
+        assert_eq!((r[0][1]["destroyed"][0].as_str(), r[0][1]["notDestroyed"][&sid]["type"].as_str()), (Some(sid3.as_str()), Some("cannotUnsendSubmission")));
+        assert_eq!(send_due(&store, &pm, now()).await, 0);
+        assert_eq!(mock.seen.lock().unwrap().len(), before);
+    }
+}

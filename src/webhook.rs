@@ -30,7 +30,7 @@ struct Header {
 }
 
 pub fn router(h: Hooks) -> Router {
-    Router::new().route("/hooks/inbound", post(inbound)).with_state(h)
+    Router::new().route("/hooks/inbound", post(inbound)).route("/hooks/events", post(events)).with_state(h)
 }
 
 fn authorized(headers: &HeaderMap, want: &str) -> bool {
@@ -46,6 +46,22 @@ fn base_address(addr: &str) -> String {
     match a.split_once('@') {
         Some((l, d)) => format!("{}@{d}", l.split('+').next().unwrap_or(l)),
         None => a,
+    }
+}
+
+/// Postmark Delivery, Bounce and SpamComplaint webhooks: update submission delivery status.
+async fn events(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    if !authorized(&headers, &h.inbound_auth) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(ev) = serde_json::from_slice::<serde_json::Value>(&body) else { return StatusCode::BAD_REQUEST };
+    let store = h.store.clone();
+    match tokio::task::spawn_blocking(move || crate::outbound::on_event(&store, &ev)).await {
+        Ok(Ok(())) => StatusCode::OK,
+        other => {
+            tracing::error!("event failed: {:?}", other.map(|r| r.map_err(|e| e.to_string())));
+            StatusCode::INTERNAL_SERVER_ERROR // transient: Postmark retries
+        }
     }
 }
 

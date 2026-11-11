@@ -15,7 +15,7 @@ Single Rust binary, run as a systemd service, with embedded SQLite storage. Send
 | Postmark control | App manages Postmark via Account API + Server API (§3.2a) |
 | Postmark topology | One Postmark server per domain (inbound domain/hook is per server, 1 Inbound stream per server) |
 | DNS | Cloudflare DNS API; one `Zone:DNS:Edit` token; operator pre-creates zones; app never creates zones. Public hostname/DNS for Caddy is handled by the separate Servanago project |
-| TLS | Caddy reverse proxy in front; app is plain HTTP |
+| TLS | Caddy reverse proxy terminates inbound TLS; the app listens on plain HTTP. Outbound API calls (Postmark, Cloudflare) are ordinary HTTPS client calls from the app |
 | Spam | Postmark never blocks (`InboundSpamThreshold` at max); local per-domain thresholds on `X-Spam-Score`: deliver / Junk / discard-above-cutoff with quarantine |
 | UI | Server-rendered HTML + htmx, Bootstrap 5.3 and htmx embedded in the binary |
 | UI roles | Superadmin, domain admin, user self-service |
@@ -94,7 +94,7 @@ Everything hangs off a domain. Docs: `docs/external/cloudflare/`.
 - N1. Single binary; one TOML config + env; systemd `Type=notify`, hardening flags, graceful shutdown (flush WAL).
 - N2. Durability: no HTTP 200 to a webhook before the message is committed (fsync policy documented). Disk-space guard: return 5xx (Postmark retries) instead of accepting mail it can't store.
 - N3. Storage: SQLite in WAL mode with `synchronous=FULL`, indexed tables for mailbox/sort/filter, FTS5 for search, blob bodies as fsynced files; WAL checkpointing and busy timeouts tuned so a ~1 TB store does not stall webhook acknowledgement; online backup (`VACUUM INTO` + `blobs/` copy) command.
-- N4. App binds to localhost/unix socket; ship a documented Caddyfile; push (EventSource/WebSocket) must survive proxying unbuffered.
+- N4. No TLS listener in the app (Caddy terminates inbound TLS). App binds to localhost/unix socket; ship a documented Caddyfile; push (EventSource/WebSocket) must survive proxying unbuffered.
 - N5. Security: rate-limit auth, constant-time secret compares, SSRF-safe link/attachment handling, secrets never logged.
 - N6. Scale: hundreds of accounts, ~1 TB total, 1M+ messages per account; `Email/query` p95 under 200 ms; full-text indexing in the background without blocking delivery.
 - N7. Observability: structured logs (tracing), Prometheus metrics, health endpoint.
