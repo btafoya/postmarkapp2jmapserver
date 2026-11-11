@@ -79,13 +79,15 @@ fn problem(status: StatusCode, ty: &str, detail: &str) -> Response {
 
 /// Account for the request: Bearer (api or OAuth access token) or Basic (email and password).
 async fn auth(j: &Jmap, h: &HeaderMap) -> Result<u32, Response> {
-    use crate::auth::{AuthFail, authenticate_header};
+    use crate::auth::{AuthFail, Need, authenticate_header};
     let header = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(String::from);
     let (store, lim) = (j.store.clone(), j.limiter.clone());
-    match blocking(move || authenticate_header(&store, &lim, header.as_deref())).await {
+    match blocking(move || authenticate_header(&store, &lim, header.as_deref(), Need::Jmap)).await {
         Ok(a) => Ok(a),
         Err(AuthFail::No) => Err((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer realm=\"postmark2jmap\"")], "unauthorized").into_response()),
         Err(AuthFail::Locked(wait)) => Err((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())], "too many failed sign-ins").into_response()),
+        Err(AuthFail::Busy) => Err((StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "busy, retry shortly").into_response()),
+        Err(AuthFail::Scope) => Err((StatusCode::FORBIDDEN, [(header::WWW_AUTHENTICATE, "Bearer error=\"insufficient_scope\"")], "this token was not granted access to mail").into_response()),
         Err(AuthFail::Internal) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }

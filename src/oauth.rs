@@ -1,7 +1,7 @@
 //! OpenID Connect / OAuth 2.0 provider for local accounts: authorization code + PKCE (public clients),
 //! rotating refresh tokens, ES256 ID tokens, discovery, JWKS, userinfo, revocation.
 use crate::{
-    auth::{AuthFail, Login, authenticate_header, login},
+    auth::{AuthFail, Login, Need, authenticate_header, login},
     jmap::{Jmap, account_id, blocking, cors},
     store::{Result as StoreResult, hash, now, random_bytes, random_hex},
 };
@@ -179,6 +179,7 @@ async fn authorize_submit(State(o): State<Oauth>, Form(f): Form<HashMap<String, 
             Login::Ok(a) => a,
             Login::Invalid => return Ok(Err((StatusCode::UNAUTHORIZED, form(&p, Some("Incorrect email or password."))))),
             Login::Locked(w) => return Ok(Err((StatusCode::TOO_MANY_REQUESTS, format!("<p class=\"err\">Too many attempts. Try again in {} minutes.</p>", w / 60 + 1)))),
+            Login::Busy => return Ok(Err((StatusCode::SERVICE_UNAVAILABLE, "<p class=\"err\">The server is busy. Please try again in a moment.</p>".to_string()))),
         };
         let code = random_hex(32).map_err(|e| e.to_string())?;
         o.j.store
@@ -301,9 +302,11 @@ async fn revoke(State(o): State<Oauth>, Form(f): Form<HashMap<String, String>>) 
 async fn userinfo(State(o): State<Oauth>, h: HeaderMap) -> Response {
     let header = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(String::from);
     let res = blocking(move || -> Result<Value, StatusCode> {
-        let acct = authenticate_header(&o.j.store, &o.j.limiter, header.as_deref()).map_err(|e| match e {
+        let acct = authenticate_header(&o.j.store, &o.j.limiter, header.as_deref(), Need::Userinfo).map_err(|e| match e {
             AuthFail::No => StatusCode::UNAUTHORIZED,
+            AuthFail::Scope => StatusCode::FORBIDDEN,
             AuthFail::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
+            AuthFail::Busy => StatusCode::SERVICE_UNAVAILABLE,
             AuthFail::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         })?;
         let email: String = o.j.store.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get(0))?)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -348,7 +351,7 @@ mod tests {
     }
 
     fn authz_query(extra: &str) -> String {
-        format!("response_type=code&client_id=webmail&redirect_uri={}&scope=openid%20email%20offline_access&state=xyz&nonce=n-1&code_challenge={}&code_challenge_method=S256{extra}", pct(CB), challenge())
+        format!("response_type=code&client_id=webmail&redirect_uri={}&scope=openid%20email%20offline_access%20urn%3Aietf%3Aparams%3Ajmap%3Acore&state=xyz&nonce=n-1&code_challenge={}&code_challenge_method=S256{extra}", pct(CB), challenge())
     }
 
     fn post_form(path: &str, body: &str) -> Request<Body> {
@@ -491,6 +494,15 @@ mod tests {
         let code = sign_in(&t, "&scope=urn%3Aietf%3Aparams%3Ajmap%3Acore").await;
         let (_, tok) = json_of(call(&t.app, exchange(&code, VERIFIER, "")).await).await;
         assert_eq!((tok["refresh_token"].is_null(), tok["id_token"].is_null(), tok["access_token"].is_string()), (true, true, true));
+        assert_eq!(call(&t.app, bearer("/jmap/session", tok["access_token"].as_str().unwrap())).await.0, StatusCode::OK); // JMAP scope granted
+
+        // an identity-only token (openid email) can read userinfo but is refused by JMAP
+        let code = sign_in(&t, "&scope=openid%20email").await;
+        let (_, tok) = json_of(call(&t.app, exchange(&code, VERIFIER, "")).await).await;
+        let ident = tok["access_token"].as_str().unwrap();
+        let (st, h, _) = call(&t.app, bearer("/jmap/session", ident)).await;
+        assert_eq!((st, h["www-authenticate"].to_str().unwrap().contains("insufficient_scope")), (StatusCode::FORBIDDEN, true));
+        assert_eq!(call(&t.app, bearer("/oauth/userinfo", ident)).await.0, StatusCode::OK);
         assert_eq!(json_of(call(&t.app, post_form("/oauth/token", "grant_type=password&username=a&password=b")).await).await.1["error"], "unsupported_grant_type");
         assert_eq!(call(&t.app, get("/oauth/logout")).await.0, StatusCode::OK);
     }

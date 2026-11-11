@@ -1,9 +1,15 @@
-//! Passwords, HTTP Basic/Bearer authentication, and the login rate limit.
+//! Passwords, HTTP Basic/Bearer authentication, token scopes, and the login rate limit.
 use crate::store::{Result, Store, now, random_bytes};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::phc::PasswordHash};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use rusqlite::{OptionalExtension, params};
-use std::{collections::HashMap, sync::{Mutex, OnceLock}};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 pub fn hash_password(pw: &str) -> Result<String> {
     let salt = random_bytes(16)?;
@@ -13,28 +19,6 @@ pub fn hash_password(pw: &str) -> Result<String> {
 
 pub fn verify_password(pw: &str, stored: &str) -> bool {
     stored.parse::<PasswordHash>().is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
-}
-
-/// At most this many password hashes run at once (each needs ~19 MiB), however many requests arrive.
-const MAX_HASHING: usize = 4;
-static GATE: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
-
-struct Gate;
-impl Gate {
-    fn enter() -> Gate {
-        let mut n = GATE.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= MAX_HASHING {
-            n = GATE.1.wait(n).unwrap_or_else(|e| e.into_inner());
-        }
-        *n += 1;
-        Gate
-    }
-}
-impl Drop for Gate {
-    fn drop(&mut self) {
-        *GATE.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        GATE.1.notify_one();
-    }
 }
 
 /// A real hash to verify against when the account does not exist, so unknown and known emails cost the same.
@@ -53,17 +37,30 @@ impl Store {
 
 const MAX_FAILS: u32 = 10;
 const WINDOW: i64 = 900;
+/// Password hashes running at once (each needs ~19 MiB). Extra attempts are refused, never queued: waiting
+/// would park threads of the shared blocking pool that the database work also needs.
+const MAX_HASHING: usize = 4;
 
-/// Failed-login counter per account. ponytail: in memory and per account, so a restart resets it and an
-/// attacker can lock a victim out for 15 minutes; add per-IP limits once X-Forwarded-For is trusted.
+/// Failed-login counter per account plus the hashing gate. ponytail: in memory and per account, so a restart
+/// resets it and an attacker can lock a victim out for 15 minutes; add per-IP limits once X-Forwarded-For is trusted.
 #[derive(Default)]
-pub struct Limiter(Mutex<HashMap<String, (u32, i64)>>);
+pub struct Limiter {
+    tries: Mutex<HashMap<String, (u32, i64)>>,
+    hashing: AtomicUsize,
+}
+
+pub struct Slot<'a>(&'a AtomicUsize);
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl Limiter {
     /// Reserve one attempt: counted before the password is checked, so parallel guesses cannot all slip
     /// past the limit. Err(seconds to wait) when the account is locked. A success calls `clear`.
     pub fn begin(&self, key: &str, t: i64) -> std::result::Result<(), i64> {
-        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.tries.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() > 10_000 {
             m.retain(|_, (_, s)| t - *s < WINDOW);
         }
@@ -78,7 +75,20 @@ impl Limiter {
         Ok(())
     }
     pub fn clear(&self, key: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.tries.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+    /// Give back a reserved attempt that was never evaluated (server busy).
+    fn refund(&self, key: &str) {
+        if let Some(e) = self.tries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(key) {
+            e.0 = e.0.saturating_sub(1);
+        }
+    }
+    fn try_enter(&self) -> Option<Slot<'_>> {
+        if self.hashing.fetch_add(1, Ordering::SeqCst) >= MAX_HASHING {
+            self.hashing.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot(&self.hashing))
     }
 }
 
@@ -87,21 +97,25 @@ pub enum Login {
     Ok(u32),
     Invalid,
     Locked(i64),
+    /// All hashing slots are taken; nothing was counted against the account.
+    Busy,
 }
 
 pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Login> {
-    let _slot = Gate::enter();
     let (key, t) = (email.trim().to_lowercase(), now());
     if let Err(wait) = lim.begin(&key, t) {
-        return Ok(Login::Locked(wait));
+        return Ok(Login::Locked(wait)); // checked first, so locked accounts cost no hashing
     }
+    let Some(_slot) = lim.try_enter() else {
+        lim.refund(&key);
+        return Ok(Login::Busy);
+    };
     let row: Option<(u32, Option<String>)> = store.read(|c| Ok(c.query_row("SELECT id, password_hash FROM accounts WHERE email=?", [&key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
     let (id, stored) = match &row {
         Some((id, Some(h))) => (Some(*id), h.as_str()),
         _ => (None, dummy_hash()),
     };
-    let ok = verify_password(pw, stored) && id.is_some();
-    if ok {
+    if verify_password(pw, stored) && id.is_some() {
         lim.clear(&key);
         Ok(Login::Ok(id.unwrap()))
     } else {
@@ -109,18 +123,51 @@ pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Logi
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub enum AuthFail {
     No,
     Locked(i64),
+    Busy,
+    /// A valid OAuth token that was not granted what this endpoint needs.
+    Scope,
     Internal,
 }
 
+/// What an endpoint requires of an OAuth access token. Passwords and CLI api tokens carry full access.
+#[derive(Clone, Copy)]
+pub enum Need {
+    Jmap,
+    Userinfo,
+}
+
+fn scope_allows(scope: &str, need: Need) -> bool {
+    let has = |s: &str| scope.split_whitespace().any(|x| x == s);
+    match need {
+        Need::Jmap => has("urn:ietf:params:jmap:core") || has("mail"),
+        Need::Userinfo => has("openid"),
+    }
+}
+
 /// Account for an `Authorization` header: Bearer (api or OAuth access token) or Basic (email and password).
-pub fn authenticate_header(store: &Store, lim: &Limiter, header: Option<&str>) -> std::result::Result<u32, AuthFail> {
+pub fn authenticate_header(store: &Store, lim: &Limiter, header: Option<&str>, need: Need) -> std::result::Result<u32, AuthFail> {
     let (scheme, cred) = header.and_then(|h| h.split_once(' ')).ok_or(AuthFail::No)?;
     let cred = cred.trim();
     if scheme.eq_ignore_ascii_case("bearer") {
-        return store.authenticate(cred).map_err(|_| AuthFail::Internal)?.ok_or(AuthFail::No);
+        let row: Option<(u32, String, Option<String>)> = store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT account_id, kind, scope FROM tokens WHERE hash=? AND kind IN ('api','access') AND (expires_at=0 OR expires_at>?)",
+                    params![crate::store::hash(&[cred]), now()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?)
+            })
+            .map_err(|_| AuthFail::Internal)?;
+        return match row {
+            None => Err(AuthFail::No),
+            Some((acct, kind, scope)) if kind == "api" || scope_allows(scope.as_deref().unwrap_or(""), need) => Ok(acct),
+            Some(_) => Err(AuthFail::Scope),
+        };
     }
     if scheme.eq_ignore_ascii_case("basic") {
         let raw = String::from_utf8(B64.decode(cred).map_err(|_| AuthFail::No)?).map_err(|_| AuthFail::No)?;
@@ -129,6 +176,7 @@ pub fn authenticate_header(store: &Store, lim: &Limiter, header: Option<&str>) -
             Login::Ok(id) => Ok(id),
             Login::Invalid => Err(AuthFail::No),
             Login::Locked(w) => Err(AuthFail::Locked(w)),
+            Login::Busy => Err(AuthFail::Busy),
         };
     }
     Err(AuthFail::No)
@@ -163,12 +211,56 @@ mod tests {
         assert_eq!((0..50).filter(|_| burst.begin("x", 1000).is_ok()).count(), MAX_FAILS as usize);
         burst.clear("x");
         assert!(burst.begin("x", 1000).is_ok());
-        // header parsing
+    }
+
+    #[test]
+    fn hashing_gate_refuses_instead_of_queueing_and_refunds_the_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.create_account("ann@example.com").unwrap();
+        s.set_password("ann@example.com", "correct horse").unwrap();
+        let lim = Limiter::default();
+        let held: Vec<_> = (0..MAX_HASHING).map(|_| lim.try_enter().unwrap()).collect();
+        assert!(lim.try_enter().is_none());
+        // a saturated server answers Busy at once, and the account is not penalised for it
+        for _ in 0..(MAX_FAILS * 3) {
+            assert_eq!(login(&s, &lim, "ann@example.com", "correct horse").unwrap(), Login::Busy);
+        }
+        drop(held);
+        assert!(matches!(login(&s, &lim, "ann@example.com", "correct horse").unwrap(), Login::Ok(_)));
+        // locked accounts are refused before any slot is taken
+        let held: Vec<_> = (0..MAX_HASHING).map(|_| lim.try_enter().unwrap()).collect();
+        for _ in 0..MAX_FAILS {
+            lim.begin("bob@example.com", now()).unwrap();
+        }
+        assert!(matches!(login(&s, &lim, "bob@example.com", "x").unwrap(), Login::Locked(_)));
+        drop(held);
+    }
+
+    #[test]
+    fn header_parsing_and_token_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = s.create_account("ann@example.com").unwrap();
+        let lim = Limiter::default();
         let basic = format!("Basic {}", B64.encode("bob@example.com:pw"));
-        assert!(matches!(authenticate_header(&s, &Limiter::default(), Some(&basic)), Err(AuthFail::No)));
-        let tok = s.create_token(a).unwrap();
-        assert!(matches!(authenticate_header(&s, &lim, Some(&format!("bearer {tok}"))), Ok(id) if id == a));
-        assert!(matches!(authenticate_header(&s, &lim, Some("Bearer nope")), Err(AuthFail::No)));
-        assert!(matches!(authenticate_header(&s, &lim, None), Err(AuthFail::No)));
+        assert_eq!(authenticate_header(&s, &lim, Some(&basic), Need::Jmap), Err(AuthFail::No));
+        let api = s.create_token(a).unwrap();
+        assert_eq!(authenticate_header(&s, &lim, Some(&format!("bearer {api}")), Need::Jmap), Ok(a)); // api tokens: full access
+        assert_eq!(authenticate_header(&s, &lim, Some("Bearer nope"), Need::Jmap), Err(AuthFail::No));
+        assert_eq!(authenticate_header(&s, &lim, None, Need::Jmap), Err(AuthFail::No));
+        // OAuth access tokens are limited by the scopes they were granted
+        let tok = |scope: &str| format!("Bearer {}", s.issue_token(a, "access", 3600, Some("c"), Some(scope)).unwrap());
+        let (identity, jmap, mail) = (tok("openid email"), tok("openid urn:ietf:params:jmap:core"), tok("mail"));
+        assert_eq!(authenticate_header(&s, &lim, Some(&identity), Need::Jmap), Err(AuthFail::Scope));
+        assert_eq!(authenticate_header(&s, &lim, Some(&identity), Need::Userinfo), Ok(a));
+        assert_eq!(authenticate_header(&s, &lim, Some(&jmap), Need::Jmap), Ok(a));
+        assert_eq!(authenticate_header(&s, &lim, Some(&mail), Need::Jmap), Ok(a));
+        assert_eq!(authenticate_header(&s, &lim, Some(&mail), Need::Userinfo), Err(AuthFail::Scope));
+        // expired and refresh tokens never authenticate
+        let old = s.issue_token(a, "access", -10, Some("c"), Some("mail")).unwrap();
+        assert_eq!(authenticate_header(&s, &lim, Some(&format!("Bearer {old}")), Need::Jmap), Err(AuthFail::No));
+        let refresh = s.issue_token(a, "refresh", 3600, Some("c"), Some("mail")).unwrap();
+        assert_eq!(authenticate_header(&s, &lim, Some(&format!("Bearer {refresh}")), Need::Jmap), Err(AuthFail::No));
     }
 }

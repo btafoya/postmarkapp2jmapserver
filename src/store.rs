@@ -257,18 +257,6 @@ impl Store {
         self.read(|c| Ok(c.execute("INSERT INTO tokens VALUES (?,?,?,?,?,?)", params![hash(&[&token]), acct, kind, exp, client, scope])?))?;
         Ok(token)
     }
-
-    /// Account for a live api or access token.
-    pub fn authenticate(&self, token: &str) -> Result<Option<u32>> {
-        self.read(|c| {
-            Ok(c.query_row(
-                "SELECT account_id FROM tokens WHERE hash=? AND kind IN ('api','access') AND (expires_at=0 OR expires_at>?)",
-                params![hash(&[token]), now()],
-                |r| r.get(0),
-            )
-            .optional()?)
-        })
-    }
 }
 
 fn json(v: &[u64]) -> String {
@@ -325,12 +313,8 @@ mod tests {
         assert_eq!(s.blob(&id).unwrap().unwrap(), b"hello");
         assert!(s.blob("b../../etc/passwd").unwrap().is_none());
 
-        let tok = s.create_token(a).unwrap();
-        assert_eq!(s.authenticate(&tok).unwrap(), Some(a));
-        assert_eq!(s.authenticate("nope").unwrap(), None);
         drop(s);
         let s = Store::open(dir.path()).unwrap();
         assert_eq!(s.account_by_email("ann@example.com").unwrap(), Some(a));
-        assert_eq!(s.authenticate(&tok).unwrap(), Some(a));
     }
 }
