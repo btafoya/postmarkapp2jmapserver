@@ -31,9 +31,13 @@ async fn run() -> store::Result<()> {
             store.set_password(email, &pw)?;
             println!("password set for {email}");
         }
-        (Some("client"), Some(id)) => {
-            store.register_client(id, &args[2..])?;
-            println!("registered client {id} with {} redirect URI(s)", args.len() - 2);
+        (Some("client"), Some(_)) => {
+            // client [--first-party] <id> <redirect_uri>...; first-party clients always get JMAP scopes.
+            let first_party = args[1..].iter().any(|a| a == "--first-party").then_some(true);
+            let rest: Vec<String> = args[1..].iter().filter(|a| *a != "--first-party").cloned().collect();
+            let (id, uris) = rest.split_first().ok_or("usage: client [--first-party] <id> <redirect_uri>...")?;
+            store.register_client(id, uris, first_party)?;
+            println!("registered client {id} with {} redirect URI(s){}", uris.len(), if first_party.is_some() { " (first-party)" } else { "" });
         }
         (Some("token"), Some(email)) => {
             let acct = store.account_by_email(email)?.ok_or("no such account")?;
@@ -62,7 +66,7 @@ async fn run() -> store::Result<()> {
             tracing::info!("listening on {listen}");
             axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | account <email> | password <email> | client <id> <redirect_uri>... | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | account <email> | password <email> | client [--first-party] <id> <redirect_uri>... | token <email>".into()),
     }
     Ok(())
 }

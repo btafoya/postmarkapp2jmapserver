@@ -44,8 +44,8 @@ CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS tokens (
   hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'api', expires_at INTEGER NOT NULL DEFAULT 0,
   client_id TEXT, scope TEXT);
--- first_party: the operator's own app (Bulwark). Its tokens always carry JMAP scopes; third-party clients must request them.
-CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, redirect_uris TEXT NOT NULL, first_party INTEGER NOT NULL DEFAULT 1);
+-- first_party (explicit, default 0): the operator's own app (Bulwark). Its tokens always carry JMAP scopes; others must request them.
+CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, redirect_uris TEXT NOT NULL, first_party INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS oauth_codes (
   hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
   challenge TEXT NOT NULL, scope TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL);
@@ -214,8 +214,9 @@ impl Store {
         })
     }
 
-    /// Register (or replace) a public OAuth client. Redirect URIs are matched exactly at sign-in.
-    pub fn register_client(&self, client_id: &str, redirect_uris: &[String]) -> Result<()> {
+    /// Register or update a public OAuth client. Redirect URIs are matched exactly at sign-in. `first_party` is
+    /// opt-in: None keeps the existing flag (new clients are third-party), so re-registering never changes privileges.
+    pub fn register_client(&self, client_id: &str, redirect_uris: &[String], first_party: Option<bool>) -> Result<()> {
         if client_id.is_empty() || redirect_uris.is_empty() {
             return Err("a client needs an id and at least one redirect URI".into());
         }
@@ -226,7 +227,14 @@ impl Store {
             }
         }
         let json = serde_json::to_string(redirect_uris)?;
-        self.read(|c| Ok(c.execute("INSERT OR REPLACE INTO oauth_clients (client_id, redirect_uris) VALUES (?,?)", params![client_id, json])?))?;
+        let fp = first_party.map(i64::from);
+        self.read(|c| {
+            Ok(c.execute(
+                "INSERT INTO oauth_clients (client_id, redirect_uris, first_party) VALUES (?1, ?2, COALESCE(?3, 0))
+                 ON CONFLICT(client_id) DO UPDATE SET redirect_uris = excluded.redirect_uris, first_party = COALESCE(?3, first_party)",
+                params![client_id, json, fp],
+            )?)
+        })?;
         Ok(())
     }
 

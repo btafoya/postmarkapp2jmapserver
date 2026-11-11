@@ -16,7 +16,7 @@ Bulwark's browser code talks to the JMAP server directly and its CSP is `connect
 ```
 ```
 postmark2jmap account bob@example.test; P2J_PASSWORD=... postmark2jmap password bob@example.test
-postmark2jmap client webmail http://localhost:3001/auth/callback http://localhost:3001/en/auth/callback
+postmark2jmap client --first-party webmail http://localhost:3001/auth/callback http://localhost:3001/en/auth/callback
 docker run -d --name bw-test --network host -e PORT=3000 -e HOSTNAME=127.0.0.1 \
   -e JMAP_SERVER_URL=http://localhost:3001 -e SESSION_SECRET=$(openssl rand -hex 32) \
   -e ADMIN_PASSWORD=$(openssl rand -hex 12) [-e OAUTH_ENABLED=true -e OAUTH_CLIENT_ID=webmail] \

@@ -396,7 +396,7 @@ mod tests {
         let store = Arc::new(crate::store::Store::open(&dir).unwrap());
         store.create_account("bob@example.com").unwrap();
         store.set_password("bob@example.com", "correct horse").unwrap();
-        store.register_client("webmail", &[CB.to_string()]).unwrap();
+        store.register_client("webmail", &[CB.to_string()], Some(true)).unwrap();
         let o = Oauth::load(Jmap::new(store, "https://mail.test", Default::default())).unwrap();
         let app = router(o.clone()).merge(crate::jmap::router(o.j.clone()));
         T { app, o }
@@ -519,8 +519,11 @@ mod tests {
         assert_eq!(call(&t.app, bearer("/jmap/session", tok["access_token"].as_str().unwrap())).await.0, StatusCode::OK);
 
         // a third-party client with an identity-only scope can read userinfo but is refused by JMAP
-        t.o.j.store.register_client("limited", &[CB.to_string()]).unwrap();
-        t.o.j.store.read(|c| Ok(c.execute("UPDATE oauth_clients SET first_party=0 WHERE client_id='limited'", [])?)).unwrap();
+        t.o.j.store.register_client("limited", &[CB.to_string()], None).unwrap(); // new clients are third-party by default
+        // re-registering without the flag never changes privileges, in either direction
+        t.o.j.store.register_client("webmail", &[CB.to_string(), "https://app.test/cb2".to_string()], None).unwrap();
+        let fp = |c: &str| -> i64 { t.o.j.store.read(|x| Ok(x.query_row("SELECT first_party FROM oauth_clients WHERE client_id=?", [c], |r| r.get(0))?)).unwrap() };
+        assert_eq!((fp("webmail"), fp("limited")), (1, 0));
         let code = sign_in(&t, "&client_id=limited&scope=openid%20email").await;
         let (_, tok) = json_of(call(&t.app, exchange(&code, VERIFIER, "&client_id=limited")).await).await;
         assert!(!tok["scope"].as_str().unwrap().contains("jmap"));
