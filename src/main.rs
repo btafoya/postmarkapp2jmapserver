@@ -11,6 +11,7 @@ mod secrets;
 mod store;
 mod ui;
 mod webhook;
+mod wizard;
 
 use std::{env, path::Path, sync::Arc, time::Duration};
 
@@ -74,7 +75,26 @@ async fn run() -> store::Result<()> {
                     }
                 }
             });
+            let integrations = wizard::Integrations {
+                cf_base: env::var("P2J_CLOUDFLARE_URL").unwrap_or_else(|_| cloudflare::DEFAULT_BASE.into()),
+                pm_base: env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| pm_admin::DEFAULT_BASE.into()),
+                hook_auth: var("P2J_INBOUND_AUTH")?,
+            };
             let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify).with_vault(secrets::Vault::from_env()?);
+            let j = j.with_integrations(integrations);
+            // Setup runs that were waiting on DNS are retried every five minutes.
+            tokio::spawn({
+                let j = j.clone();
+                async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(300)).await;
+                        let env = wizard::Env { store: &j.store, vault: &j.vault, cfg: &j.integrations, public_base: &j.base };
+                        if let Err(e) = wizard::retry_waiting(&env).await {
+                            tracing::warn!("setup retry: {e}");
+                        }
+                    }
+                }
+            });
             let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
                 .merge(jmap::router(j.clone()))
                 .merge(ui::router(j.clone()))

@@ -39,7 +39,10 @@ struct Change {
 }
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS domains (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+-- Setup state for the Cloudflare + Postmark wizard; `setup` is the JSON report of the last run.
+CREATE TABLE IF NOT EXISTS domains (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, cf_zone_id TEXT, pm_server_id INTEGER, pm_domain_id INTEGER,
+  inbound_hash TEXT, inbound_name TEXT, setup TEXT);
 -- role: user or superadmin. Domain admins are rows in domain_admins. enabled=0 refuses mail and sign-in.
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT,

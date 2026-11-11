@@ -67,6 +67,22 @@ struct AliasView {
     catch_all: bool,
 }
 
+struct StepView {
+    step: String,
+    message: String,
+    badge: &'static str,
+    label: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "drift.html")]
+struct DriftPage {
+    ctx: Ctx,
+    id: u32,
+    name: String,
+    rows: Vec<crate::wizard::DriftRow>,
+}
+
 #[derive(Template)]
 #[template(path = "domain.html")]
 struct DomainPage {
@@ -75,6 +91,9 @@ struct DomainPage {
     name: String,
     accounts: Vec<AcctView>,
     aliases: Vec<AliasView>,
+    steps: Vec<StepView>,
+    ready: bool,
+    inbound_name: String,
 }
 
 struct SecretView {
@@ -269,6 +288,9 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/domains/{id}/admins", post(domain_admin))
         .route("/ui/domains/{id}/aliases", post(alias_save))
         .route("/ui/domains/{id}/aliases/delete", post(alias_delete))
+        .route("/ui/domains/{id}/setup/run", post(setup_run))
+        .route("/ui/domains/{id}/setup/inbound-name", post(setup_inbound_name))
+        .route("/ui/domains/{id}/drift", get(drift_page))
         .route("/ui/integrations", get(integrations_page))
         .route("/ui/integrations/secret", post(secret_save))
         .route("/ui/me", get(me_page))
@@ -404,7 +426,14 @@ async fn domain_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) -
         let admins = j.store.domain_admin_emails(id)?;
         let accounts = rows.into_iter().map(|r| AcctView { id: r.id, is_super: r.role == "superadmin", is_admin: admins.contains(&r.email), enabled: r.enabled, email: r.email }).collect();
         let aliases = j.store.aliases(id)?.into_iter().map(|al| AliasView { catch_all: al.address.starts_with("*@"), targets: al.targets.join(", "), address: al.address }).collect();
-        render(DomainPage { ctx: a.ctx(), id, name, accounts, aliases })
+        let report = crate::wizard::last_report(&j.store, id)?;
+        let steps = report.iter().flat_map(|r| r.steps.iter()).map(|s| {
+            use crate::wizard::Status::*;
+            let (badge, label) = match s.status { Done => ("success", "done"), Waiting => ("warning", "waiting"), Blocked => ("danger", "needs you"), Failed => ("danger", "failed") };
+            StepView { step: s.step.clone(), message: s.message.clone(), badge, label }
+        }).collect();
+        let inbound_name = crate::wizard::inbound_name(&j.store, id)?;
+        render(DomainPage { ctx: a.ctx(), id, name, accounts, aliases, steps, ready: report.is_some_and(|r| r.ready()), inbound_name })
     })
     .await
 }
@@ -554,6 +583,71 @@ async fn alias_delete(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, 
             set_flash(&j.store, a, true, &format!("Deleted {address}."));
         }
         Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+// ---- Cloudflare + Postmark setup (superadmin) ----
+
+/// The wizard talks to the network; the handlers run on a blocking thread, so drive the async code from here.
+fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Handle::current().block_on(f)
+}
+
+async fn setup_run(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), move |j, a, _| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can run the setup"));
+        }
+        let (name, _) = match domain_view(j, a, id)? {
+            Ok(v) => v,
+            Err(o) => return Ok(o),
+        };
+        let env = crate::wizard::Env { store: &j.store, vault: &j.vault, cfg: &j.integrations, public_base: &j.base };
+        let rep = block_on(crate::wizard::run(&env, id))?;
+        j.store.audit(&a.email, &format!("ran the Cloudflare and Postmark setup for {name}"));
+        match rep.steps.last() {
+            Some(_) if rep.ready() => set_flash(&j.store, a, true, "Setup is complete."),
+            Some(s) => set_flash(&j.store, a, false, &format!("{}: {}", s.step, s.message)),
+            None => {}
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+async fn setup_inbound_name(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can change the inbound address"));
+        }
+        if domain_view(j, a, id)?.is_err() {
+            return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found"));
+        }
+        match crate::wizard::set_inbound_name(&j.store, id, f.get("name").map(String::as_str).unwrap_or("")) {
+            Ok(()) => {
+                j.store.audit(&a.email, "changed the inbound mail name");
+                set_flash(&j.store, a, true, "Inbound name saved. Run the setup again to apply it.");
+            }
+            Err(e) => set_flash(&j.store, a, false, &e.to_string()),
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+async fn drift_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) -> Response {
+    gated(j, h, None, move |j, a, _| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can check the setup"));
+        }
+        let (name, _) = match domain_view(j, a, id)? {
+            Ok(v) => v,
+            Err(o) => return Ok(o),
+        };
+        let env = crate::wizard::Env { store: &j.store, vault: &j.vault, cfg: &j.integrations, public_base: &j.base };
+        let rows = block_on(crate::wizard::drift(&env, id))?;
+        render(DriftPage { ctx: a.ctx(), id, name, rows })
     })
     .await
 }
@@ -901,6 +995,67 @@ mod tests {
         let r = b.post(&nokey, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "abc123"), ("action", "set")]).await;
         assert!(b.follow(&nokey, &r).await.body.contains("No encryption key is configured."));
         assert!(!crate::secrets::is_set(&nokey.store, "cloudflare_token").unwrap());
+    }
+
+    #[tokio::test]
+    async fn domain_setup_runs_from_the_ui_for_superadmins_only() {
+        use crate::{cloudflare::tests as cfm, pm_admin::tests as pmm};
+        let dir = tempfile::tempdir().unwrap().keep();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        store.create_domain("example.com").unwrap();
+        for (e, pw) in [("root@example.com", "root-password"), ("dan@example.com", "dan-password")] {
+            store.create_account(e).unwrap();
+            store.set_password(e, pw).unwrap();
+        }
+        store.set_role("root@example.com", "superadmin").unwrap();
+        store.set_domain_admin("dan@example.com", "example.com", true).unwrap();
+        let key = dir.join("key");
+        crate::secrets::generate_key_file(&key).unwrap();
+        let vault = crate::secrets::Vault::from_file(&key).unwrap();
+        vault.put(&store, "cloudflare_token", "good-token").unwrap();
+        vault.put(&store, "postmark_account_token", pmm::ACCOUNT).unwrap();
+        let (cf, pm): (cfm::S, pmm::S) = (Default::default(), Default::default());
+        let cfg = crate::wizard::Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await, hook_auth: "pm:secret".into() };
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default()).with_vault(vault).with_integrations(cfg);
+        let e = Env { app: router(j.clone()).merge(crate::jmap::router(j)), store };
+        let (root, dan) = (sign_in(&e, "root@example.com", "root-password").await, sign_in(&e, "dan@example.com", "dan-password").await);
+
+        // the domain admin sees the status but cannot run, check or change anything
+        let page = dan.get(&e, "/ui/domains/1").await.body;
+        assert!(page.contains("Not set up yet") && !page.contains("Run setup"), "{page}");
+        assert_eq!(dan.post(&e, "/ui/domains/1/setup/run", &[]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(dan.post(&e, "/ui/domains/1/setup/inbound-name", &[("name", "in.example.com")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(dan.get(&e, "/ui/domains/1/drift").await.status, StatusCode::FORBIDDEN);
+        assert!(cf.lock().unwrap().batches.is_empty() && pm.lock().unwrap().servers.is_empty());
+
+        // a superadmin runs it: DNS is written, then it waits for Postmark to see the records
+        assert!(root.get(&e, "/ui/domains/1").await.body.contains("Run setup"));
+        let r = root.post(&e, "/ui/domains/1/setup/run", &[]).await;
+        let page = root.follow(&e, &r).await.body;
+        assert!(page.contains("DKIM and Return-Path: Postmark cannot see the DNS records yet"), "{page}");
+        assert!(page.contains("Cloudflare zone") && page.contains("DNS records") && page.contains("badge text-bg-warning") && !page.contains(">ready<"), "{page}");
+        assert_eq!(cf.lock().unwrap().records.len(), 3);
+        // the domain admin now sees the same status, still without controls
+        let seen = dan.get(&e, "/ui/domains/1").await.body;
+        assert!(seen.contains("Postmark server") && !seen.contains("Run again"));
+
+        // the drift view is read-only and lists what it compared
+        let drift = root.get(&e, "/ui/domains/1/drift").await.body;
+        assert!(drift.contains("DNS MX example.com") && drift.contains("Postmark inbound hook") && drift.contains("as expected"), "{drift}");
+
+        // DNS and the MX become visible; running again completes the setup
+        pm.lock().unwrap().dns_visible = true;
+        pm.lock().unwrap().mx_visible = true;
+        let r = root.post(&e, "/ui/domains/1/setup/run", &[]).await;
+        let page = root.follow(&e, &r).await.body;
+        assert!(page.contains("Setup is complete.") && page.contains(">ready<"), "{page}");
+        assert!(e.store.recent_audit(10).unwrap().iter().any(|(_, who, ev)| who == "root@example.com" && ev == "ran the Cloudflare and Postmark setup for example.com"));
+        // the inbound name may only be the domain or one of its subdomains
+        let r = root.post(&e, "/ui/domains/1/setup/inbound-name", &[("name", "evil.org")]).await;
+        assert!(root.follow(&e, &r).await.body.contains("must be example.com or a subdomain of it"));
+        let r = root.post(&e, "/ui/domains/1/setup/inbound-name", &[("name", "in.example.com")]).await;
+        assert!(root.follow(&e, &r).await.body.contains("Inbound name saved"));
+        assert!(root.get(&e, "/ui/domains/1").await.body.contains("value=\"in.example.com\""));
     }
 
     async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {

@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}{{ name }} setup check{% endblock %}
+{% block content %}
+<nav aria-label="breadcrumb"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="/ui/domains">Domains</a></li><li class="breadcrumb-item"><a href="/ui/domains/{{ id }}">{{ name }}</a></li><li class="breadcrumb-item active">Setup check</li></ol></nav>
+<h1 class="h4 mb-3">Setup check for {{ name }}</h1>
+<div class="card mb-3"><div class="table-responsive"><table class="table align-middle mb-0">
+  <thead><tr><th>Item</th><th>Status</th><th>Detail</th></tr></thead><tbody>
+  {% for r in rows %}
+  <tr><td>{{ r.what }}</td><td>{% if r.ok %}<span class="badge text-bg-success">ok</span>{% else %}<span class="badge text-bg-danger">differs</span>{% endif %}</td><td class="text-break">{{ r.detail }}</td></tr>
+  {% endfor %}
+  </tbody></table></div></div>
+<p class="text-body-secondary">This is read-only. Run the setup on the domain page to repair what differs; records this app did not create are never changed.</p>
+{% endblock %}

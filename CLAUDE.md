@@ -29,6 +29,12 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - Webhook replies: 200 ok/duplicate, 403 permanent reject (Postmark stops retrying), 5xx transient (retries ~10.4 h)
 - `RawEmail` is only present when `RawEmailEnabled` is set on the Postmark server; missing it is a 5xx config error
 
+## Integrations
+- Env: `P2J_KEY_FILE` (or systemd credential `p2j-key`; create with `keygen <path>`), `P2J_POSTMARK_URL` (default api.postmarkapp.com, used for sending and management), `P2J_CLOUDFLARE_URL` (default api.cloudflare.com/client/v4), `P2J_INBOUND_AUTH` (hook secret, `user:password`), `P2J_PUBLIC_URL` must be https for Postmark webhooks
+- Wizard (`wizard.rs`): idempotent steps, stops at the first one that cannot finish; Cloudflare records we create carry the ownership comment and are the only ones ever changed; a foreign MX is never overwritten (use an inbound subdomain); Postmark rejects `InboundDomain` (error 610) until the MX is visible, so DNS is written first
+- Test mocks for both APIs live in `cloudflare::tests` and `pm_admin::tests` (`pub(crate)`). Never lock the same std Mutex twice in one expression: it deadlocks and hangs the run
+- The `postmark` crate is not used: it cannot set or read the inbound settings
+
 ## Web UI
 - `/ui/*` (Bootstrap 5.3 + htmx, askama templates in `templates/`, assets vendored in `assets/` with `SHA256SUMS`); every page goes through `ui::gated` (origin, session, CSRF, then handler). Flash messages live in the session row, never in URLs
 - Anything that changes a password or disables an account must call `limiter.forget_verified()` and `revoke_sessions`, or cached logins keep working for 60 s

@@ -227,25 +227,25 @@ impl Pm {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{Json, Router, extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, routing::{get, put}};
     use std::{collections::HashMap, sync::{Arc, Mutex}};
 
-    const ACCOUNT: &str = "acct-token";
-    const SERVER: &str = "srv-token-1";
+    pub(crate) const ACCOUNT: &str = "acct-token";
+    pub(crate) const SERVER: &str = "srv-token-1";
 
     #[derive(Default)]
-    struct Mock {
-        servers: Vec<Value>,
-        domains: Vec<Value>,
-        webhooks: Vec<Value>,
+    pub(crate) struct Mock {
+        pub(crate) servers: Vec<Value>,
+        pub(crate) domains: Vec<Value>,
+        pub(crate) webhooks: Vec<Value>,
         /// Whether Postmark can see the MX record (error 610 otherwise) and the DKIM / Return-Path DNS records.
-        mx_visible: bool,
-        dns_visible: bool,
-        fail: Option<(u16, Value)>,
+        pub(crate) mx_visible: bool,
+        pub(crate) dns_visible: bool,
+        pub(crate) fail: Option<(u16, Value)>,
     }
-    type S = Arc<Mutex<Mock>>;
+    pub(crate) type S = Arc<Mutex<Mock>>;
     type R = (StatusCode, Json<Value>);
 
     fn err(st: u16, code: i64, msg: &str) -> R {
@@ -377,7 +377,7 @@ mod tests {
         (StatusCode::OK, Json(v.clone()))
     }
 
-    async fn serve(s: S) -> String {
+    pub(crate) async fn serve(s: S) -> String {
         let app = Router::new()
             .route("/servers", get(servers_list).post(server_create))
             .route("/servers/{id}", get(server_get).put(server_edit))

@@ -3,6 +3,23 @@
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="/ui/domains">Domains</a></li><li class="breadcrumb-item active">{{ name }}</li></ol></nav>
 
+<h2 class="h5">Email delivery <small class="text-body-secondary">Cloudflare + Postmark</small>{% if ready %} <span class="badge text-bg-success">ready</span>{% endif %}</h2>
+<div class="card mb-4"><div class="card-body">
+  {% if steps.is_empty() %}<p class="text-body-secondary mb-3">Not set up yet.</p>{% endif %}
+  {% if !steps.is_empty() %}<ol class="list-group list-group-numbered mb-3">
+    {% for s in steps %}<li class="list-group-item d-flex justify-content-between align-items-start"><div class="ms-2 me-auto"><div class="fw-semibold">{{ s.step }}</div><div class="small text-body-secondary text-break">{{ s.message }}</div></div><span class="badge text-bg-{{ s.badge }}">{{ s.label }}</span></li>{% endfor %}
+  </ol>{% endif %}
+  {% if ctx.is_super %}
+  <div class="d-flex flex-wrap gap-2 align-items-center">
+    <form method="post" action="/ui/domains/{{ id }}/setup/run"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-primary">{% if steps.is_empty() %}Run setup{% else %}Run again{% endif %}</button></form>
+    <a class="btn btn-outline-secondary" href="/ui/domains/{{ id }}/drift">Check for drift</a>
+    <form class="d-flex gap-2 ms-auto" method="post" action="/ui/domains/{{ id }}/setup/inbound-name"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+      <input class="form-control" name="name" value="{{ inbound_name }}" aria-label="Inbound mail name"><button class="btn btn-outline-secondary">Set inbound name</button></form>
+  </div>
+  <p class="small text-body-secondary mt-2 mb-0">Mail arrives at the inbound name. Use a subdomain (for example in.{{ name }}) to leave the main domain's existing mail routing alone.</p>
+  {% endif %}
+</div></div>
+
 <h2 class="h5">Accounts</h2>
 <div class="card mb-3"><div class="table-responsive"><table class="table align-middle mb-0">
   <thead><tr><th>Address</th><th>Status</th><th>Set password</th><th></th></tr></thead><tbody>

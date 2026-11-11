@@ -148,7 +148,7 @@ pub fn plan(desired: &[Desired], existing: &[Record]) -> (Batch, Vec<String>) {
 
 pub struct Cloudflare {
     http: reqwest::Client,
-    base: String,
+    pub(crate) base: String,
     token: String,
 }
 
@@ -208,19 +208,19 @@ impl Cloudflare {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{Json, Router, extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, routing::{get, post}};
     use std::{collections::HashMap, sync::{Arc, Mutex}};
 
     #[derive(Default)]
-    struct Mock {
-        records: Vec<Value>,
-        next: u32,
-        batches: Vec<Value>,
-        fail: Option<(u16, Value, Option<&'static str>)>,
+    pub(crate) struct Mock {
+        pub(crate) records: Vec<Value>,
+        pub(crate) next: u32,
+        pub(crate) batches: Vec<Value>,
+        pub(crate) fail: Option<(u16, Value, Option<&'static str>)>,
     }
-    type S = Arc<Mutex<Mock>>;
+    pub(crate) type S = Arc<Mutex<Mock>>;
 
     fn gate(m: &Mock, h: &HeaderMap) -> Option<(StatusCode, HeaderMap, Json<Value>)> {
         if h.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer good-token") {
@@ -282,7 +282,7 @@ mod tests {
         (StatusCode::OK, HeaderMap::new(), Json(json!({"success": true, "result": {}})))
     }
 
-    async fn serve(s: S) -> Cloudflare {
+    pub(crate) async fn serve(s: S) -> Cloudflare {
         let app = Router::new().route("/zones", get(zones)).route("/zones/{z}/dns_records", get(list)).route("/zones/{z}/dns_records/batch", post(batch)).with_state(s);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();

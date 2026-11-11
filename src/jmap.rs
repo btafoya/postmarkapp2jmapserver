@@ -31,11 +31,18 @@ pub struct Jmap {
     pub limiter: Arc<crate::auth::Limiter>,
     /// Encrypted token storage; unavailable (and the integrations disabled) without a key file.
     pub vault: crate::secrets::Vault,
+    /// Where Cloudflare and Postmark live and the hook secret; real endpoints unless overridden (tests, staging).
+    pub integrations: crate::wizard::Integrations,
 }
 
 impl Jmap {
     pub fn new(store: Arc<Store>, base: &str, notify: Arc<tokio::sync::Notify>) -> Jmap {
-        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default() }
+        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default(), integrations: Default::default() }
+    }
+
+    pub fn with_integrations(mut self, i: crate::wizard::Integrations) -> Jmap {
+        self.integrations = i;
+        self
     }
 
     pub fn with_vault(mut self, v: crate::secrets::Vault) -> Jmap {

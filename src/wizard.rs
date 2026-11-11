@@ -1,0 +1,642 @@
+//! The add-domain wizard: Cloudflare zone, Postmark server and domain, inbound settings, DNS, verification,
+//! inbound domain, webhooks. Every run is idempotent and resumable: finished steps are skipped, and the run stops
+//! at the first step that cannot finish, saying why. Nothing here deletes anything.
+use crate::{
+    cloudflare::{CfError, Cloudflare, Desired, Drift, compare, plan},
+    pm_admin::{NEVER_BLOCK_SPAM, Pm, PmError},
+    secrets::Vault,
+    store::{Result, Store, now},
+};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+/// Where the two APIs live and the shared secret Postmark must present to our webhooks.
+#[derive(Clone)]
+pub struct Integrations {
+    pub cf_base: String,
+    pub pm_base: String,
+    /// "user:password" for /hooks/inbound and /hooks/events (P2J_INBOUND_AUTH).
+    pub hook_auth: String,
+}
+
+impl Default for Integrations {
+    fn default() -> Self {
+        Integrations { cf_base: crate::cloudflare::DEFAULT_BASE.into(), pm_base: crate::pm_admin::DEFAULT_BASE.into(), hook_auth: String::new() }
+    }
+}
+
+pub struct Env<'a> {
+    pub store: &'a Store,
+    pub vault: &'a Vault,
+    pub cfg: &'a Integrations,
+    /// Our public origin, https, as Postmark will reach us.
+    pub public_base: &'a str,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Status {
+    Done,
+    /// Not a failure: something outside our control takes time (DNS propagation, a rate limit).
+    Waiting,
+    /// Needs a person: a missing token, a zone that does not exist, a foreign MX record.
+    Blocked,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StepReport {
+    pub step: String,
+    pub status: Status,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Report {
+    pub at: i64,
+    pub steps: Vec<StepReport>,
+}
+
+impl Report {
+    pub fn ready(&self) -> bool {
+        self.steps.len() == STEPS.len() && self.steps.iter().all(|s| s.status == Status::Done)
+    }
+    pub fn waiting(&self) -> bool {
+        self.steps.last().is_some_and(|s| s.status == Status::Waiting)
+    }
+}
+
+pub const STEPS: [&str; 8] = ["Cloudflare zone", "Postmark server", "Postmark domain", "Inbound settings", "DNS records", "DKIM and Return-Path", "Inbound domain", "Webhooks"];
+
+enum Out {
+    Done(String),
+    Wait(String),
+    Stop(Status, String),
+}
+
+fn cf_fail(e: CfError) -> Out {
+    match e {
+        CfError::RateLimited(_) | CfError::Network(_) => Out::Wait(format!("{e}; will retry")),
+        _ => Out::Stop(Status::Failed, e.to_string()),
+    }
+}
+
+fn pm_fail(e: PmError) -> Out {
+    match e {
+        PmError::RateLimited(_) | PmError::Network(_) | PmError::Server(_) => Out::Wait(format!("{e}; will retry")),
+        _ => Out::Stop(Status::Failed, e.to_string()),
+    }
+}
+
+struct Dom {
+    id: u32,
+    name: String,
+    zone: Option<String>,
+    server: Option<u64>,
+    pm_domain: Option<u64>,
+    inbound_name: String,
+}
+
+fn load(store: &Store, id: u32) -> Result<Dom> {
+    store.read(|c| {
+        let r = c
+            .query_row("SELECT name, cf_zone_id, pm_server_id, pm_domain_id, inbound_name FROM domains WHERE id=?", [id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?)))
+            .optional()?
+            .ok_or("no such domain")?;
+        Ok(Dom { id, inbound_name: r.4.unwrap_or_else(|| r.0.clone()), name: r.0, zone: r.1, server: r.2.map(|v| v as u64), pm_domain: r.3.map(|v| v as u64) })
+    })
+}
+
+fn save(store: &Store, id: u32, column: &str, value: impl rusqlite::ToSql) -> Result<()> {
+    let col = match column {
+        "cf_zone_id" | "pm_server_id" | "pm_domain_id" | "inbound_hash" | "inbound_name" | "setup" => column,
+        _ => return Err("unknown column".into()),
+    };
+    store.read(|c| Ok(c.execute(&format!("UPDATE domains SET {col}=? WHERE id=?"), params![value, id]).map(|_| ())?))
+}
+
+pub fn set_inbound_name(store: &Store, id: u32, name: &str) -> Result<()> {
+    let domain = load(store, id)?.name;
+    let n = name.trim().to_lowercase();
+    if !crate::directory::valid_domain(&n) || (n != domain && !n.ends_with(&format!(".{domain}"))) {
+        return Err(format!("the inbound name must be {domain} or a subdomain of it").into());
+    }
+    save(store, id, "inbound_name", n)
+}
+
+pub fn inbound_name(store: &Store, id: u32) -> Result<String> {
+    Ok(load(store, id)?.inbound_name)
+}
+
+/// Re-run every domain whose last run was only waiting (DNS propagation, a rate limit).
+pub async fn retry_waiting(env: &Env<'_>) -> Result<usize> {
+    let mut n = 0;
+    for d in env.store.domains()? {
+        if last_report(env.store, d.id)?.is_some_and(|r| r.waiting()) {
+            run(env, d.id).await?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+pub fn last_report(store: &Store, id: u32) -> Result<Option<Report>> {
+    let raw: Option<String> = store.read(|c| Ok(c.query_row("SELECT setup FROM domains WHERE id=?", [id], |r| r.get(0))?))?;
+    Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
+}
+
+fn token(env: &Env, name: &str, label: &str) -> std::result::Result<String, Out> {
+    match env.vault.get(env.store, name) {
+        Ok(Some(t)) => Ok(t),
+        Ok(None) => Err(Out::Stop(Status::Blocked, format!("{label} is not set: add it under Integrations."))),
+        Err(e) => Err(Out::Stop(Status::Blocked, e.to_string())),
+    }
+}
+
+fn server_token_name(domain: &str) -> String {
+    format!("pm_server_token/{domain}")
+}
+
+/// https://user:pass@host/path/hooks/inbound, built from our public origin and the shared hook secret.
+fn inbound_hook_url(env: &Env) -> std::result::Result<String, Out> {
+    let (user, pass) = env.cfg.hook_auth.split_once(':').filter(|(u, p)| !u.is_empty() && !p.is_empty()).ok_or_else(|| Out::Stop(Status::Blocked, "P2J_INBOUND_AUTH (user:password) is not set.".into()))?;
+    let rest = env.public_base.strip_prefix("https://").ok_or_else(|| Out::Stop(Status::Blocked, "P2J_PUBLIC_URL must be an https:// address for Postmark to reach.".into()))?;
+    Ok(format!("https://{}:{}@{}/hooks/inbound", crate::oauth::pct(user), crate::oauth::pct(pass), rest.trim_end_matches('/')))
+}
+
+fn events_url(env: &Env) -> String {
+    format!("{}/hooks/events", env.public_base.trim_end_matches('/'))
+}
+
+/// The DNS records this domain needs.
+fn desired_records(d: &Dom, dkim_host: &str, dkim_value: &str, return_path: &str, return_cname: &str) -> Vec<Desired> {
+    vec![
+        Desired { kind: "MX".into(), name: d.inbound_name.clone(), content: "inbound.postmarkapp.com".into(), priority: Some(10) },
+        Desired { kind: "TXT".into(), name: dkim_host.into(), content: dkim_value.into(), priority: None },
+        Desired { kind: "CNAME".into(), name: return_path.into(), content: return_cname.into(), priority: None },
+    ]
+}
+
+async fn existing(cf: &Cloudflare, zone: &str, want: &[Desired]) -> std::result::Result<Vec<crate::cloudflare::Record>, CfError> {
+    let mut all = vec![];
+    for d in want {
+        all.extend(cf.records(zone, &d.kind, &d.name).await?);
+    }
+    Ok(all)
+}
+
+// ---- steps ----
+
+async fn step_zone(env: &Env<'_>, d: &mut Dom) -> Out {
+    let tok = match token(env, "cloudflare_token", "The Cloudflare API token") {
+        Ok(t) => t,
+        Err(o) => return o,
+    };
+    let cf = Cloudflare::new(&env.cfg.cf_base, &tok);
+    // The zone may be a parent of this name (mail.example.com lives in the example.com zone).
+    let labels: Vec<&str> = d.name.split('.').collect();
+    for i in 0..labels.len().saturating_sub(1) {
+        match cf.find_zone(&labels[i..].join(".")).await {
+            Ok(Some(z)) => {
+                if save(env.store, d.id, "cf_zone_id", &z.id).is_err() {
+                    return Out::Stop(Status::Failed, "could not save the zone".into());
+                }
+                d.zone = Some(z.id.clone());
+                return Out::Done(format!("zone {} ({})", z.name, z.id));
+            }
+            Ok(None) => {}
+            Err(e) => return cf_fail(e),
+        }
+    }
+    Out::Stop(Status::Blocked, format!("There is no Cloudflare zone for {} in this account. Add the domain to Cloudflare first; this app never creates zones.", d.name))
+}
+
+async fn step_server(env: &Env<'_>, d: &mut Dom) -> Out {
+    let tok = match token(env, "postmark_account_token", "The Postmark Account API token") {
+        Ok(t) => t,
+        Err(o) => return o,
+    };
+    let pm = Pm::account(&env.cfg.pm_base, &tok);
+    let srv = match pm.find_server(&d.name).await {
+        Ok(Some(s)) => s,
+        Ok(None) => match pm.create_server(&d.name).await {
+            Ok(s) => s,
+            Err(e) => return pm_fail(e),
+        },
+        Err(e) => return pm_fail(e),
+    };
+    if srv.api_token.is_empty() {
+        return Out::Stop(Status::Failed, "Postmark returned a server without an API token".into());
+    }
+    let ok = env.vault.put(env.store, &server_token_name(&d.name), &srv.api_token).and_then(|_| save(env.store, d.id, "pm_server_id", srv.id as i64)).and_then(|_| save(env.store, d.id, "inbound_hash", &srv.inbound_hash));
+    if let Err(e) = ok {
+        return Out::Stop(Status::Failed, e.to_string());
+    }
+    d.server = Some(srv.id);
+    Out::Done(format!("server {} (id {})", srv.name, srv.id))
+}
+
+async fn account(env: &Env<'_>) -> std::result::Result<Pm, Out> {
+    Ok(Pm::account(&env.cfg.pm_base, &token(env, "postmark_account_token", "The Postmark Account API token")?))
+}
+
+async fn step_domain(env: &Env<'_>, d: &mut Dom) -> Out {
+    let pm = match account(env).await {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let dom = match pm.find_domain(&d.name).await {
+        Ok(Some(x)) => x,
+        Ok(None) => match pm.create_domain(&d.name, &format!("pm-bounces.{}", d.name)).await {
+            Ok(x) => x,
+            Err(e) => return pm_fail(e),
+        },
+        Err(e) => return pm_fail(e),
+    };
+    if let Err(e) = save(env.store, d.id, "pm_domain_id", dom.id as i64) {
+        return Out::Stop(Status::Failed, e.to_string());
+    }
+    d.pm_domain = Some(dom.id);
+    Out::Done(format!("domain id {}", dom.id))
+}
+
+async fn step_inbound(env: &Env<'_>, d: &Dom) -> Out {
+    let (pm, url) = match (account(env).await, inbound_hook_url(env)) {
+        (Ok(p), Ok(u)) => (p, u),
+        (Err(o), _) | (_, Err(o)) => return o,
+    };
+    let id = d.server.unwrap_or(0);
+    match pm.get_server(id).await {
+        Ok(s) if s.inbound_hook_url == url && s.raw_email && s.spam_threshold == NEVER_BLOCK_SPAM => Out::Done("already set".into()),
+        Ok(_) => match pm.set_inbound(id, &url).await {
+            Ok(_) => Out::Done("hook URL, raw email and the never-block spam threshold set".into()),
+            Err(e) => pm_fail(e),
+        },
+        Err(e) => pm_fail(e),
+    }
+}
+
+async fn step_dns(env: &Env<'_>, d: &Dom) -> Out {
+    let (pm, tok) = match (account(env).await, token(env, "cloudflare_token", "The Cloudflare API token")) {
+        (Ok(p), Ok(t)) => (p, t),
+        (Err(o), _) | (_, Err(o)) => return o,
+    };
+    let (zone, dom_id) = (d.zone.clone().unwrap_or_default(), d.pm_domain.unwrap_or(0));
+    let info = match pm.get_domain(dom_id).await {
+        Ok(i) => i,
+        Err(e) => return pm_fail(e),
+    };
+    let want = desired_records(d, &info.dkim_host, &info.dkim_value, &info.return_path_domain, &info.return_path_cname);
+    if want.iter().any(|w| w.name.is_empty() || w.content.is_empty()) {
+        return Out::Wait("Postmark has not issued the DKIM or Return-Path values yet".into());
+    }
+    let cf = Cloudflare::new(&env.cfg.cf_base, &tok);
+    let have = match existing(&cf, &zone, &want).await {
+        Ok(h) => h,
+        Err(e) => return cf_fail(e),
+    };
+    let (batch, conflicts) = plan(&want, &have);
+    if !conflicts.is_empty() {
+        // Never overwritten: the operator decides (remove the old record, or use an inbound subdomain).
+        return Out::Stop(Status::Blocked, format!("{}. Nothing was changed. Remove or move that record yourself, or use a subdomain for inbound mail.", conflicts.join("; ")));
+    }
+    match cf.apply(&zone, &batch).await {
+        Ok(()) => Out::Done(format!("{} created, {} updated, {} already right", batch.posts.len(), batch.patches.len(), want.len() - batch.posts.len() - batch.patches.len())),
+        Err(e) => cf_fail(e),
+    }
+}
+
+async fn step_verify(env: &Env<'_>, d: &Dom) -> Out {
+    let pm = match account(env).await {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let id = d.pm_domain.unwrap_or(0);
+    let mut info = match pm.get_domain(id).await {
+        Ok(i) => i,
+        Err(e) => return pm_fail(e),
+    };
+    if !info.dkim_verified {
+        info = match pm.verify_dkim(id).await {
+            Ok(i) => i,
+            Err(e) => return pm_fail(e),
+        };
+    }
+    if !info.return_path_verified {
+        info = match pm.verify_return_path(id).await {
+            Ok(i) => i,
+            Err(e) => return pm_fail(e),
+        };
+    }
+    let yn = |b: bool| if b { "verified" } else { "not yet" };
+    if info.dkim_verified && info.return_path_verified {
+        Out::Done("DKIM and Return-Path verified".into())
+    } else {
+        Out::Wait(format!("Postmark cannot see the DNS records yet (DKIM: {}, Return-Path: {}). Propagation can take a few minutes; setup retries on its own.", yn(info.dkim_verified), yn(info.return_path_verified)))
+    }
+}
+
+async fn step_inbound_domain(env: &Env<'_>, d: &Dom) -> Out {
+    let pm = match account(env).await {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let id = d.server.unwrap_or(0);
+    match pm.get_server(id).await {
+        Ok(s) if s.inbound_domain == d.inbound_name => return Out::Done(format!("inbound domain {}", d.inbound_name)),
+        Err(e) => return pm_fail(e),
+        Ok(_) => {}
+    }
+    match pm.set_inbound_domain(id, &d.inbound_name).await {
+        Ok(_) => Out::Done(format!("inbound domain {}", d.inbound_name)),
+        // 610: Postmark does not see the MX record yet.
+        Err(e) if e.code() == Some(610) => Out::Wait(format!("Postmark cannot see the MX record for {} yet; setup retries on its own.", d.inbound_name)),
+        Err(e) => pm_fail(e),
+    }
+}
+
+async fn step_webhooks(env: &Env<'_>, d: &Dom) -> Out {
+    let tok = match token(env, &server_token_name(&d.name), "The Postmark server token") {
+        Ok(t) => t,
+        Err(o) => return o,
+    };
+    let Some((user, pass)) = env.cfg.hook_auth.split_once(':') else { return Out::Stop(Status::Blocked, "P2J_INBOUND_AUTH (user:password) is not set.".into()) };
+    let (pm, url) = (Pm::server(&env.cfg.pm_base, &tok), events_url(env));
+    match pm.webhooks("outbound").await {
+        Ok(list) => match list.iter().find(|w| w.url == url) {
+            Some(w) if w.delivery && w.bounce && w.spam_complaint => Out::Done("delivery, bounce and spam-complaint webhook present".into()),
+            Some(w) => match pm.update_webhook(w.id, &url, "outbound", user, pass).await {
+                Ok(_) => Out::Done("webhook triggers corrected".into()),
+                Err(e) => pm_fail(e),
+            },
+            None => match pm.create_webhook(&url, "outbound", user, pass).await {
+                Ok(_) => Out::Done("webhook created".into()),
+                Err(e) => pm_fail(e),
+            },
+        },
+        Err(e) => pm_fail(e),
+    }
+}
+
+/// Run every step that is not finished, in order, and save the report.
+pub async fn run(env: &Env<'_>, domain_id: u32) -> Result<Report> {
+    let mut d = load(env.store, domain_id)?;
+    let mut report = Report { at: now(), steps: vec![] };
+    macro_rules! step {
+        ($i:expr, $out:expr) => {{
+            let (status, message) = match $out {
+                Out::Done(m) => (Status::Done, m),
+                Out::Wait(m) => (Status::Waiting, m),
+                Out::Stop(s, m) => (s, m),
+            };
+            let ok = status == Status::Done;
+            report.steps.push(StepReport { step: STEPS[$i].into(), status, message });
+            if !ok {
+                save(env.store, domain_id, "setup", serde_json::to_string(&report)?)?;
+                return Ok(report);
+            }
+        }};
+    }
+    step!(0, step_zone(env, &mut d).await);
+    step!(1, step_server(env, &mut d).await);
+    step!(2, step_domain(env, &mut d).await);
+    step!(3, step_inbound(env, &d).await);
+    step!(4, step_dns(env, &d).await);
+    step!(5, step_verify(env, &d).await);
+    step!(6, step_inbound_domain(env, &d).await);
+    step!(7, step_webhooks(env, &d).await);
+    save(env.store, domain_id, "setup", serde_json::to_string(&report)?)?;
+    Ok(report)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct DriftRow {
+    pub what: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Read-only comparison of what we want against what Cloudflare and Postmark have now.
+pub async fn drift(env: &Env<'_>, domain_id: u32) -> Result<Vec<DriftRow>> {
+    let d = load(env.store, domain_id)?;
+    let row = |what: &str, ok: bool, detail: &str| DriftRow { what: what.into(), ok, detail: detail.into() };
+    let (Some(zone), Some(server), Some(dom_id)) = (d.zone.clone(), d.server, d.pm_domain) else {
+        return Ok(vec![row("Setup", false, "The setup has not been completed yet.")]);
+    };
+    let (pm, tok) = match (account(env).await, token(env, "cloudflare_token", "The Cloudflare API token")) {
+        (Ok(p), Ok(t)) => (p, t),
+        (Err(Out::Stop(_, m)), _) | (_, Err(Out::Stop(_, m))) => return Ok(vec![row("Tokens", false, &m)]),
+        _ => return Ok(vec![]),
+    };
+    let mut out = vec![];
+    let info = pm.get_domain(dom_id).await.map_err(|e| e.to_string())?;
+    let want = desired_records(&d, &info.dkim_host, &info.dkim_value, &info.return_path_domain, &info.return_path_cname);
+    let have = existing(&Cloudflare::new(&env.cfg.cf_base, &tok), &zone, &want).await.map_err(|e| e.to_string())?;
+    for (w, state) in compare(&want, &have) {
+        let label = format!("DNS {} {}", w.kind, w.name);
+        out.push(match state {
+            Drift::Ok => row(&label, true, "as expected"),
+            Drift::Missing => row(&label, false, "missing"),
+            Drift::Changed(c) => row(&label, false, &format!("changed (now {c})")),
+            Drift::Conflict(m) => row(&label, false, &m),
+        });
+    }
+    let srv = pm.get_server(server).await.map_err(|e| e.to_string())?;
+    let hook_ok = inbound_hook_url(env).is_ok_and(|u| u == srv.inbound_hook_url);
+    out.push(row("Postmark inbound hook", hook_ok, if hook_ok { "points at this server" } else { "differs from this server's address" }));
+    out.push(row("Postmark raw email and spam threshold", srv.raw_email && srv.spam_threshold == NEVER_BLOCK_SPAM, &format!("raw email {}, threshold {}", srv.raw_email, srv.spam_threshold)));
+    out.push(row("Postmark inbound domain", srv.inbound_domain == d.inbound_name, &srv.inbound_domain));
+    out.push(row("DKIM and Return-Path", info.dkim_verified && info.return_path_verified, &format!("DKIM {}, Return-Path {}", info.dkim_verified, info.return_path_verified)));
+    let hooks = match token(env, &server_token_name(&d.name), "The Postmark server token") {
+        Ok(t) => Pm::server(&env.cfg.pm_base, &t).webhooks("outbound").await.map_err(|e| e.to_string())?,
+        Err(_) => vec![],
+    };
+    let url = events_url(env);
+    out.push(row("Postmark webhook", hooks.iter().any(|w| w.url == url && w.delivery && w.bounce && w.spam_complaint), &url));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cloudflare::{OWNER, tests as cfm}, pm_admin::tests as pmm};
+    use serde_json::json;
+
+    struct Rig {
+        store: Store,
+        vault: Vault,
+        cfg: Integrations,
+        cf: cfm::S,
+        pm: pmm::S,
+        id: u32,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn rig(tokens: bool) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let key = dir.path().join("key");
+        crate::secrets::generate_key_file(&key).unwrap();
+        let vault = Vault::from_file(&key).unwrap();
+        let (cf, pm): (cfm::S, pmm::S) = (Default::default(), Default::default());
+        let cfg = Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await, hook_auth: "pm:secret".into() };
+        if tokens {
+            vault.put(&store, "cloudflare_token", "good-token").unwrap();
+            vault.put(&store, "postmark_account_token", pmm::ACCOUNT).unwrap();
+        }
+        let id = store.create_domain("example.com").unwrap();
+        Rig { store, vault, cfg, cf, pm, id, _dir: dir }
+    }
+
+    fn env(r: &Rig) -> Env<'_> {
+        Env { store: &r.store, vault: &r.vault, cfg: &r.cfg, public_base: "https://mail.test" }
+    }
+
+    fn statuses(r: &Report) -> Vec<(String, Status)> {
+        r.steps.iter().map(|s| (s.step.clone(), s.status)).collect()
+    }
+
+    #[tokio::test]
+    async fn missing_tokens_block_the_first_step_and_touch_nothing() {
+        let r = rig(false).await;
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert_eq!(statuses(&rep), vec![("Cloudflare zone".to_string(), Status::Blocked)]);
+        assert!(rep.steps[0].message.contains("Cloudflare API token is not set"));
+        assert!(r.pm.lock().unwrap().servers.is_empty() && r.cf.lock().unwrap().batches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_run_waits_for_dns_then_finishes_and_is_idempotent() {
+        let r = rig(true).await;
+        // first pass: everything we control is done; Postmark cannot see the DNS yet, so the run waits (not an error)
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert_eq!(rep.steps.len(), 6);
+        assert!(rep.steps[..5].iter().all(|s| s.status == Status::Done), "{rep:?}");
+        assert!(rep.waiting() && !rep.ready() && rep.steps[5].message.contains("cannot see the DNS records yet"), "{rep:?}");
+        {
+            let (cf, pm) = (r.cf.lock().unwrap(), r.pm.lock().unwrap());
+            assert_eq!(cf.records.len(), 3);
+            assert!(cf.records.iter().all(|x| x["comment"] == OWNER && x["ttl"] == 1));
+            assert!(cf.records.iter().any(|x| x["type"] == "MX" && x["name"] == "example.com" && x["content"] == "inbound.postmarkapp.com" && x["priority"] == 10));
+            assert!(cf.records.iter().any(|x| x["type"] == "TXT" && x["name"] == "20250101pm._domainkey.example.com" && x["content"] == "k=rsa; p=ABC"));
+            assert!(cf.records.iter().any(|x| x["type"] == "CNAME" && x["name"] == "pm-bounces.example.com" && x["content"] == "pm.mtasv.net" && x["proxied"] == false));
+            assert_eq!((pm.servers[0]["InboundHookUrl"].as_str(), pm.servers[0]["RawEmailEnabled"].as_bool(), pm.servers[0]["InboundSpamThreshold"].as_u64()), (Some("https://pm:secret@mail.test/hooks/inbound"), Some(true), Some(30)));
+            assert!(pm.webhooks.is_empty() && pm.servers[0]["InboundDomain"] == ""); // not yet: they come after verification
+        }
+        // the server token is in the vault, not in the clear
+        assert_eq!(r.vault.get(&r.store, "pm_server_token/example.com").unwrap().as_deref(), Some(pmm::SERVER));
+
+        // DNS and MX become visible: the next run completes
+        {
+            let mut pm = r.pm.lock().unwrap();
+            pm.dns_visible = true;
+            pm.mx_visible = true;
+        }
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert!(rep.ready(), "{rep:?}");
+        assert_eq!(r.pm.lock().unwrap().servers[0]["InboundDomain"], "example.com");
+        assert_eq!(r.pm.lock().unwrap().webhooks.len(), 1);
+        assert!(last_report(&r.store, r.id).unwrap().unwrap().ready());
+
+        // running again changes nothing anywhere
+        // one guard per mutex per statement: locking the same std Mutex twice in one expression deadlocks
+        let snap = || {
+            let (cf, pm) = (r.cf.lock().unwrap(), r.pm.lock().unwrap());
+            (cf.batches.len(), cf.records.len(), pm.servers.len(), pm.domains.len(), pm.webhooks.len())
+        };
+        let before = snap();
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        assert_eq!(before, snap());
+    }
+
+    #[tokio::test]
+    async fn a_foreign_mx_record_stops_the_run_and_nothing_is_overwritten() {
+        let r = rig(true).await;
+        r.cf.lock().unwrap().records.push(json!({"id": "old", "type": "MX", "name": "example.com", "content": "aspmx.l.google.com", "priority": 1}));
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert_eq!(rep.steps.len(), 5);
+        let last = rep.steps.last().unwrap();
+        assert_eq!(last.status, Status::Blocked);
+        assert!(last.message.contains("aspmx.l.google.com") && last.message.contains("Nothing was changed") && last.message.contains("subdomain"), "{last:?}");
+        let (cf, pm) = (r.cf.lock().unwrap(), r.pm.lock().unwrap());
+        assert_eq!((cf.records.len(), cf.batches.len(), pm.webhooks.len()), (1, 0, 0)); // not even the DKIM and CNAME were written
+        assert_eq!(cf.records[0]["content"], "aspmx.l.google.com");
+    }
+
+    #[tokio::test]
+    async fn inbound_can_use_a_subdomain_and_only_a_subdomain_of_the_domain() {
+        let r = rig(true).await;
+        for bad in ["other.org", "evil-example.com", "example.com.evil.org", "bad name.example.com"] {
+            assert!(set_inbound_name(&r.store, r.id, bad).is_err(), "{bad}");
+        }
+        set_inbound_name(&r.store, r.id, "In.Example.com").unwrap();
+        r.pm.lock().unwrap().dns_visible = true;
+        r.pm.lock().unwrap().mx_visible = true;
+        // an apex MX owned by someone else is no obstacle when inbound goes to the subdomain
+        r.cf.lock().unwrap().records.push(json!({"id": "old", "type": "MX", "name": "example.com", "content": "aspmx.l.google.com", "priority": 1}));
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        let (cf, pm) = (r.cf.lock().unwrap(), r.pm.lock().unwrap());
+        assert!(cf.records.iter().any(|x| x["type"] == "MX" && x["name"] == "in.example.com"));
+        assert!(cf.records.iter().any(|x| x["name"] == "example.com" && x["content"] == "aspmx.l.google.com")); // untouched
+        assert_eq!(pm.servers[0]["InboundDomain"], "in.example.com");
+    }
+
+    #[tokio::test]
+    async fn drift_is_reported_and_repaired_without_duplicates() {
+        let r = rig(true).await;
+        {
+            let mut pm = r.pm.lock().unwrap();
+            pm.dns_visible = true;
+            pm.mx_visible = true;
+        }
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        let rows = drift(&env(&r), r.id).await.unwrap();
+        assert!(rows.iter().all(|x| x.ok), "{rows:?}");
+        // someone edits the DKIM record and deletes the webhook
+        r.cf.lock().unwrap().records.iter_mut().find(|x| x["type"] == "TXT").unwrap()["content"] = json!("k=rsa; p=TAMPERED");
+        r.pm.lock().unwrap().webhooks.clear();
+        let rows = drift(&env(&r), r.id).await.unwrap();
+        let bad: Vec<&str> = rows.iter().filter(|x| !x.ok).map(|x| x.what.as_str()).collect();
+        assert_eq!(bad.len(), 2, "{rows:?}");
+        assert!(bad.iter().any(|w| w.contains("DNS TXT")) && bad.contains(&"Postmark webhook"));
+        assert!(rows.iter().any(|x| x.detail.contains("TAMPERED")));
+        // a re-run repairs both
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        assert!(drift(&env(&r), r.id).await.unwrap().iter().all(|x| x.ok));
+        assert_eq!((r.cf.lock().unwrap().records.len(), r.pm.lock().unwrap().webhooks.len()), (3, 1));
+        // before any setup there is nothing to compare
+        let fresh = r.store.create_domain("fresh.org").unwrap();
+        assert!(!drift(&env(&r), fresh).await.unwrap()[0].ok);
+    }
+
+    #[tokio::test]
+    async fn failures_are_classified_and_zones_are_found_through_their_parent() {
+        let r = rig(true).await;
+        // a missing zone needs a person; this app never creates zones
+        let nz = r.store.create_domain("nozone.org").unwrap();
+        let rep = run(&env(&r), nz).await.unwrap();
+        assert_eq!(rep.steps[0].status, Status::Blocked);
+        assert!(rep.steps[0].message.contains("never creates zones"));
+        // mail.example.com lives in the example.com zone
+        let sub = r.store.create_domain("mail.example.com").unwrap();
+        let rep = run(&env(&r), sub).await.unwrap();
+        assert!(rep.steps[0].status == Status::Done && rep.steps[0].message.contains("example.com"), "{rep:?}");
+        // a wrong Cloudflare token is a failure to fix, a rate limit just waits
+        r.vault.put(&r.store, "cloudflare_token", "wrong").unwrap();
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert!(rep.steps[0].status == Status::Failed && rep.steps[0].message.contains("refused the token"), "{rep:?}");
+        r.vault.put(&r.store, "cloudflare_token", "good-token").unwrap();
+        r.pm.lock().unwrap().fail = Some((429, json!({"ErrorCode": 0, "Message": "slow"})));
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert_eq!(rep.steps.last().unwrap().status, Status::Waiting);
+        assert!(rep.steps.last().unwrap().message.contains("rate limit"));
+        // an account token Postmark rejects is a failure, with the reason shown
+        r.pm.lock().unwrap().fail = None;
+        r.vault.put(&r.store, "postmark_account_token", "bogus").unwrap();
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert!(rep.steps[1].status == Status::Failed && rep.steps[1].message.contains("refused the token"), "{rep:?}");
+        // the public address must be https for Postmark
+        r.vault.put(&r.store, "postmark_account_token", pmm::ACCOUNT).unwrap();
+        let rep = run(&Env { public_base: "http://mail.test", ..env(&r) }, r.id).await.unwrap();
+        assert!(rep.steps.last().unwrap().status == Status::Blocked && rep.steps.last().unwrap().message.contains("https://"), "{rep:?}");
+    }
+}
