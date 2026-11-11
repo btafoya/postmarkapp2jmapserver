@@ -37,7 +37,7 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 ## Stage 2.2: OIDC provider
 **Goal**: discovery, authorize (login form), token (code+PKCE, refresh rotation), ID token (ES256) + JWKS, userinfo, revoke, logout; client registry via CLI.
 **Tests**: `oauth::tests` (full flow, PKCE and redirect_uri refusals, replay, rotation, revoke)
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage 2.3: Client compatibility pass
 **Goal**: run Bulwark/MailCraft against the server, log requested methods, fix gaps (incl. `x:` method list).

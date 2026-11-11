@@ -83,6 +83,7 @@ Everything hangs off a domain. Docs: `docs/external/cloudflare/`.
 - F20. `jmap-tools` for object parsing and JSON-pointer patching.
 
 ### 3.4 Auth and data
+- F22. Basic credentials are accepted on JMAP but never advertised in `WWW-Authenticate` (CSRF via cached browser credentials); the API requires `Content-Type: application/json`; password attempts are counted before verification and concurrent hashing is capped.
 - F22. Full OIDC provider for local accounts: discovery document, authorization code + PKCE, ID tokens, JWKS, refresh tokens (`offline_access`), revocation, scopes `openid profile email offline_access urn:ietf:params:jmap:core`, 2FA at the authorize step, HTTP Basic/app passwords for non-superadmin users.
 - F24. Delegation and shared mailboxes with ACLs.
 - F25. Import/export, deleted-item recovery (retention window).

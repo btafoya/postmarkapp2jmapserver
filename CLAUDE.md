@@ -42,5 +42,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - No TLS listener in the app (Caddy terminates inbound TLS); outbound HTTPS to Postmark/Cloudflare uses reqwest with rustls as normal
 - License is AGPL-3.0 (sieve-rs); project and dependencies must stay AGPL-compatible
 - Ids are hex with a type letter (e/m/t/b); one SQLite connection behind a mutex; schema in `src/store.rs`; blobs are fsynced files under `<data>/blobs/` written before the row that names them
+- CLI: `postmark2jmap account|password|client|token|serve`; `password` reads `P2J_PASSWORD` or stdin (never argv); `client <id> <redirect_uri>...` registers a public OIDC client (exact redirect match, PKCE S256 only)
+- Auth: Basic is accepted but never advertised in `WWW-Authenticate` (a challenge makes browsers cache and replay credentials cross-site); `POST /jmap` requires `Content-Type: application/json`
 - Tests: store/ingest tests use `tempfile` stores; webhook tests drive the axum router with `tower::ServiceExt::oneshot`
 - Deviations from DESIGN.md are marked `ponytail:` in code; the plan lists them in `IMPLEMENTATION_PLAN.md`

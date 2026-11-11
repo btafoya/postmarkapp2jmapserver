@@ -54,7 +54,7 @@ pub fn router(j: Jmap) -> Router {
 }
 
 /// Browser clients: every answer carries CORS headers (F54). No cookies are used here, so `*` is safe.
-async fn cors(req: Request, next: Next) -> Response {
+pub(crate) async fn cors(req: Request, next: Next) -> Response {
     let mut res = if req.method() == Method::OPTIONS { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
     let h = res.headers_mut();
     for (k, v) in [
@@ -69,7 +69,7 @@ async fn cors(req: Request, next: Next) -> Response {
     res
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f).await.expect("blocking task panicked")
 }
 
@@ -84,7 +84,7 @@ async fn auth(j: &Jmap, h: &HeaderMap) -> Result<u32, Response> {
     let (store, lim) = (j.store.clone(), j.limiter.clone());
     match blocking(move || authenticate_header(&store, &lim, header.as_deref())).await {
         Ok(a) => Ok(a),
-        Err(AuthFail::No) => Err((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"postmark2jmap\", Bearer")], "unauthorized").into_response()),
+        Err(AuthFail::No) => Err((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer realm=\"postmark2jmap\"")], "unauthorized").into_response()),
         Err(AuthFail::Locked(wait)) => Err((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())], "too many failed sign-ins").into_response()),
         Err(AuthFail::Internal) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
@@ -251,6 +251,10 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
         Ok(a) => a,
         Err(r) => return r,
     };
+    // Cross-site forms can only send simple content types; requiring JSON also keeps ambient credentials from being replayed.
+    if !h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().starts_with("application/json")) {
+        return problem(StatusCode::UNSUPPORTED_MEDIA_TYPE, "notJSON", "Content-Type must be application/json");
+    }
     let Ok(req) = serde_json::from_slice::<Value>(&body) else { return problem(StatusCode::BAD_REQUEST, "notJSON", "body is not valid JSON") };
     let well_formed = req["using"].is_array()
         && req["methodCalls"].as_array().is_some_and(|m| m.iter().all(|c| c.as_array().is_some_and(|c| c.len() == 3 && c[0].is_string() && c[1].is_object() && c[2].is_string())));
@@ -381,7 +385,7 @@ mod tests {
 
     async fn rpc(app: &Router, token: &str, calls: Value) -> Vec<Value> {
         let body = json!({"using": [CORE, MAIL], "methodCalls": calls}).to_string();
-        let (st, _, b) = send(app, Some(token), Request::post("/jmap").body(Body::from(body)).unwrap()).await;
+        let (st, _, b) = send(app, Some(token), Request::post("/jmap").header("content-type", "application/json").body(Body::from(body)).unwrap()).await;
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
         serde_json::from_slice::<Value>(&b).unwrap()["methodResponses"].as_array().unwrap().clone()
     }
@@ -511,7 +515,8 @@ mod tests {
         let (st, _, body) = send(&app, None, session("Bob@Example.com:correct horse")).await;
         assert_eq!((st, serde_json::from_slice::<Value>(&body).unwrap()["username"].as_str()), (StatusCode::OK, Some("bob@example.com")));
         let (st, h, _) = send(&app, None, session("bob@example.com:wrong")).await;
-        assert_eq!((st, h["www-authenticate"].to_str().unwrap().contains("Basic")), (StatusCode::UNAUTHORIZED, true));
+        // Basic is accepted but never advertised: a challenge makes browsers cache credentials and replay them cross-site.
+        assert_eq!((st, h["www-authenticate"].to_str().unwrap().contains("Basic")), (StatusCode::UNAUTHORIZED, false));
         assert_eq!(send(&app, None, session("ghost@example.com:wrong")).await.0, StatusCode::UNAUTHORIZED);
         for _ in 0..10 {
             send(&app, None, session("bob@example.com:wrong")).await;

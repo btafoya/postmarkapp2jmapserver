@@ -2,6 +2,7 @@ mod auth;
 mod jmap;
 mod jmap_mail;
 mod mail;
+mod oauth;
 mod outbound;
 mod store;
 mod webhook;
@@ -30,6 +31,10 @@ async fn run() -> store::Result<()> {
             store.set_password(email, &pw)?;
             println!("password set for {email}");
         }
+        (Some("client"), Some(id)) => {
+            store.register_client(id, &args[2..])?;
+            println!("registered client {id} with {} redirect URI(s)", args.len() - 2);
+        }
         (Some("token"), Some(email)) => {
             let acct = store.account_by_email(email)?.ok_or("no such account")?;
             println!("{}", store.create_token(acct)?);
@@ -47,14 +52,16 @@ async fn run() -> store::Result<()> {
                     }
                 }
             });
+            let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify);
             let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
-                .merge(jmap::router(jmap::Jmap::new(store, &var("P2J_PUBLIC_URL")?, notify)));
+                .merge(jmap::router(j.clone()))
+                .merge(oauth::router(oauth::Oauth::load(j)?));
             let listen = env::var("P2J_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!("listening on {listen}");
             axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | account <email> | password <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | account <email> | password <email> | client <id> <redirect_uri>... | token <email>".into()),
     }
     Ok(())
 }

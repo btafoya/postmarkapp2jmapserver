@@ -1,22 +1,40 @@
 //! Passwords, HTTP Basic/Bearer authentication, and the login rate limit.
-use crate::store::{Result, Store, now, random_hex};
+use crate::store::{Result, Store, now, random_bytes};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::phc::PasswordHash};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use rusqlite::{OptionalExtension, params};
 use std::{collections::HashMap, sync::{Mutex, OnceLock}};
 
 pub fn hash_password(pw: &str) -> Result<String> {
-    let salt = hex_to_bytes(&random_hex(16)?);
+    let salt = random_bytes(16)?;
     let h: PasswordHash = Argon2::default().hash_password_with_salt(pw.as_bytes(), &salt).map_err(|e| e.to_string())?;
     Ok(h.to_string())
 }
 
-fn hex_to_bytes(h: &str) -> Vec<u8> {
-    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0)).collect()
-}
-
 pub fn verify_password(pw: &str, stored: &str) -> bool {
     stored.parse::<PasswordHash>().is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+}
+
+/// At most this many password hashes run at once (each needs ~19 MiB), however many requests arrive.
+const MAX_HASHING: usize = 4;
+static GATE: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+struct Gate;
+impl Gate {
+    fn enter() -> Gate {
+        let mut n = GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= MAX_HASHING {
+            n = GATE.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Gate
+    }
+}
+impl Drop for Gate {
+    fn drop(&mut self) {
+        *GATE.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        GATE.1.notify_one();
+    }
 }
 
 /// A real hash to verify against when the account does not exist, so unknown and known emails cost the same.
@@ -42,24 +60,22 @@ const WINDOW: i64 = 900;
 pub struct Limiter(Mutex<HashMap<String, (u32, i64)>>);
 
 impl Limiter {
-    /// Err(seconds to wait) when the account is locked.
-    pub fn check(&self, key: &str, t: i64) -> std::result::Result<(), i64> {
-        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        match m.get(key).copied() {
-            Some((_, start)) if t - start >= WINDOW => {
-                m.remove(key);
-                Ok(())
-            }
-            Some((n, start)) if n >= MAX_FAILS => Err(start + WINDOW - t),
-            _ => Ok(()),
-        }
-    }
-    pub fn fail(&self, key: &str, t: i64) {
+    /// Reserve one attempt: counted before the password is checked, so parallel guesses cannot all slip
+    /// past the limit. Err(seconds to wait) when the account is locked. A success calls `clear`.
+    pub fn begin(&self, key: &str, t: i64) -> std::result::Result<(), i64> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() > 10_000 {
             m.retain(|_, (_, s)| t - *s < WINDOW);
         }
-        m.entry(key.to_string()).or_insert((0, t)).0 += 1;
+        let e = m.entry(key.to_string()).or_insert((0, t));
+        if t - e.1 >= WINDOW {
+            *e = (0, t);
+        }
+        if e.0 >= MAX_FAILS {
+            return Err(e.1 + WINDOW - t);
+        }
+        e.0 += 1;
+        Ok(())
     }
     pub fn clear(&self, key: &str) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
@@ -74,8 +90,9 @@ pub enum Login {
 }
 
 pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Login> {
+    let _slot = Gate::enter();
     let (key, t) = (email.trim().to_lowercase(), now());
-    if let Err(wait) = lim.check(&key, t) {
+    if let Err(wait) = lim.begin(&key, t) {
         return Ok(Login::Locked(wait));
     }
     let row: Option<(u32, Option<String>)> = store.read(|c| Ok(c.query_row("SELECT id, password_hash FROM accounts WHERE email=?", [&key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
@@ -88,7 +105,6 @@ pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Logi
         lim.clear(&key);
         Ok(Login::Ok(id.unwrap()))
     } else {
-        lim.fail(&key, t);
         Ok(Login::Invalid)
     }
 }
@@ -141,7 +157,12 @@ mod tests {
             login(&s, &lim, "ann@example.com", "wrong").unwrap();
         }
         assert!(matches!(login(&s, &lim, "ann@example.com", "correct horse").unwrap(), Login::Locked(w) if w > 0 && w <= WINDOW));
-        assert_eq!(lim.check("ann@example.com", now() + WINDOW), Ok(()));
+        assert_eq!(lim.begin("ann@example.com", now() + WINDOW), Ok(())); // the window passes
+        // attempts are reserved before verification, so a burst cannot exceed the limit
+        let burst = Limiter::default();
+        assert_eq!((0..50).filter(|_| burst.begin("x", 1000).is_ok()).count(), MAX_FAILS as usize);
+        burst.clear("x");
+        assert!(burst.begin("x", 1000).is_ok());
         // header parsing
         let basic = format!("Basic {}", B64.encode("bob@example.com:pw"));
         assert!(matches!(authenticate_header(&s, &Limiter::default(), Some(&basic)), Err(AuthFail::No)));

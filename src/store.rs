@@ -85,11 +85,16 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// `n` random bytes from the OS as lowercase hex.
-pub fn random_hex(n: usize) -> Result<String> {
+/// `n` random bytes from the OS.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
     let mut b = vec![0u8; n];
     std::io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+    Ok(b)
+}
+
+/// `n` random bytes as lowercase hex.
+pub fn random_hex(n: usize) -> Result<String> {
+    Ok(random_bytes(n)?.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 pub fn hash(parts: &[&str]) -> Vec<u8> {
@@ -206,6 +211,22 @@ impl Store {
             }
             Ok(id)
         })
+    }
+
+    /// Register (or replace) a public OAuth client. Redirect URIs are matched exactly at sign-in.
+    pub fn register_client(&self, client_id: &str, redirect_uris: &[String]) -> Result<()> {
+        if client_id.is_empty() || redirect_uris.is_empty() {
+            return Err("a client needs an id and at least one redirect URI".into());
+        }
+        for u in redirect_uris {
+            let scheme = u.split_once(':').map(|(s, _)| s.to_lowercase()).unwrap_or_default();
+            if scheme.is_empty() || u.contains('#') || ["javascript", "data", "vbscript"].contains(&scheme.as_str()) {
+                return Err(format!("unacceptable redirect URI {u:?}").into());
+            }
+        }
+        let json = serde_json::to_string(redirect_uris)?;
+        self.read(|c| Ok(c.execute("INSERT OR REPLACE INTO oauth_clients VALUES (?,?)", params![client_id, json])?))?;
+        Ok(())
     }
 
     pub fn account_by_email(&self, email: &str) -> Result<Option<u32>> {

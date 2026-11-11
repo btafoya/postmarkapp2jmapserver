@@ -34,11 +34,31 @@ fn addrs(v: &Value) -> Result<Vec<Address<'static>>, ()> {
         .unwrap_or(Ok(vec![]))
 }
 
-fn body_text(o: &Map<String, Value>, key: &str) -> Result<Option<String>, ()> {
+fn too_large() -> Value {
+    json!({"type": "tooLarge", "description": "message exceeds the 10 MB limit"})
+}
+
+/// Text of the listed body parts. Every listed part counts toward `total` as it is appended, duplicates
+/// included: a body value listed many times must be refused before it is expanded in memory.
+fn body_text(o: &Map<String, Value>, key: &str, total: &mut usize) -> Result<Option<String>, Value> {
     let Some(parts) = o.get(key).and_then(Value::as_array) else { return Ok(None) };
-    let vals = o.get("bodyValues").ok_or(())?;
-    let texts: Result<Vec<&str>, ()> = parts.iter().map(|p| vals[p["partId"].as_str().unwrap_or("")]["value"].as_str().ok_or(())).collect();
-    Ok(Some(texts?.join("\n")))
+    if parts.len() > MAX_ATTACHMENTS {
+        return Err(too_large());
+    }
+    let vals = o.get("bodyValues").ok_or_else(|| invalid(key))?;
+    let mut out = String::new();
+    for (i, p) in parts.iter().enumerate() {
+        let t = vals[p["partId"].as_str().unwrap_or("")]["value"].as_str().ok_or_else(|| invalid(key))?;
+        *total += t.len() + 1;
+        if *total > MAX_MESSAGE {
+            return Err(too_large());
+        }
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(t);
+    }
+    Ok(Some(out))
 }
 
 /// Build an RFC 5322 message from a JMAP Email create object and store it as a draft.
@@ -83,18 +103,15 @@ pub fn create_draft(s: &Store, acct: u32, o: &Value) -> Result<Value, Value> {
         }
     }
     // Cap the message as it is assembled: the same blob listed many times must not multiply into memory or disk.
-    let too_large = || json!({"type": "tooLarge", "description": "message exceeds the 10 MB limit"});
     let mut total = 0usize;
-    if let Some(t) = body_text(o, "textBody").map_err(|_| invalid("textBody"))? {
-        total += t.len();
+    if let Some(t) = body_text(o, "textBody", &mut total)? {
         b = b.text_body(t);
     }
-    if let Some(h) = body_text(o, "htmlBody").map_err(|_| invalid("htmlBody"))? {
-        total += h.len();
+    if let Some(h) = body_text(o, "htmlBody", &mut total)? {
         b = b.html_body(h);
     }
     let atts = o.get("attachments").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    if total > MAX_MESSAGE || atts.len() > MAX_ATTACHMENTS {
+    if atts.len() > MAX_ATTACHMENTS {
         return Err(too_large());
     }
     for a in atts {
@@ -605,7 +622,7 @@ mod tests {
 
     async fn rpc(app: &Router, tok: &str, calls: Value) -> Vec<Value> {
         let body = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"], "methodCalls": calls});
-        let (st, v) = http(app, Request::post("/jmap").header("authorization", format!("Bearer {tok}")).body(Body::from(body.to_string())).unwrap()).await;
+        let (st, v) = http(app, Request::post("/jmap").header("authorization", format!("Bearer {tok}")).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         v["methodResponses"].as_array().unwrap().clone()
     }
@@ -740,6 +757,13 @@ mod tests {
         let before = mail::query_mailbox(&s, a, drafts).unwrap().len();
         assert_eq!(create_draft(&s, a, &draft(vec![att(&big), att(&big), att(&big)])).unwrap_err()["type"], "tooLarge");
         assert_eq!(create_draft(&s, a, &draft((0..=MAX_ATTACHMENTS).map(|_| att(&tiny)).collect())).unwrap_err()["type"], "tooLarge");
+        // one 1 MB body value listed 20 times (or 60 times) expands to more than the cap: refused before joining
+        for n in [20usize, 60] {
+            let mut d = draft(vec![]);
+            d["bodyValues"] = json!({"1": {"value": "a".repeat(1024 * 1024)}});
+            d["textBody"] = json!((0..n).map(|_| json!({"partId": "1"})).collect::<Vec<_>>());
+            assert_eq!(create_draft(&s, a, &d).unwrap_err()["type"], "tooLarge", "{n} copies");
+        }
         assert_eq!(mail::query_mailbox(&s, a, drafts).unwrap().len(), before);
     }
 }
