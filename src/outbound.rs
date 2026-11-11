@@ -16,6 +16,7 @@ use std::collections::HashMap;
 pub const MAX_RECIPIENTS: usize = 50;
 pub const MAX_MESSAGE: usize = 10 * 1024 * 1024;
 const MAX_SUBJECT: usize = 2000;
+const MAX_ATTACHMENTS: usize = 50;
 /// Retry delays in seconds for transient failures; after the last one the submission fails.
 const BACKOFF: [i64; 5] = [30, 120, 600, 3600, 21600];
 
@@ -81,15 +82,28 @@ pub fn create_draft(s: &Store, acct: u32, o: &Value) -> Result<Value, Value> {
             b = if set { b.in_reply_to(ids) } else { b.references(ids) };
         }
     }
+    // Cap the message as it is assembled: the same blob listed many times must not multiply into memory or disk.
+    let too_large = || json!({"type": "tooLarge", "description": "message exceeds the 10 MB limit"});
+    let mut total = 0usize;
     if let Some(t) = body_text(o, "textBody").map_err(|_| invalid("textBody"))? {
+        total += t.len();
         b = b.text_body(t);
     }
     if let Some(h) = body_text(o, "htmlBody").map_err(|_| invalid("htmlBody"))? {
+        total += h.len();
         b = b.html_body(h);
     }
-    for a in o.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+    let atts = o.get("attachments").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    if total > MAX_MESSAGE || atts.len() > MAX_ATTACHMENTS {
+        return Err(too_large());
+    }
+    for a in atts {
         let blob = a["blobId"].as_str().ok_or_else(|| invalid("attachments"))?;
         let (bytes, stored) = load_blob(s, acct, blob).ok().flatten().ok_or_else(|| json!({"type": "blobNotFound", "notFound": [blob]}))?;
+        total += bytes.len();
+        if total > MAX_MESSAGE {
+            return Err(too_large()); // peak memory stays under the cap plus one blob
+        }
         let ty = a["type"].as_str().map(String::from).unwrap_or(stored);
         b = match (a["disposition"].as_str(), a["cid"].as_str()) {
             (Some("inline"), Some(cid)) => b.inline(ty, cid.to_string(), bytes),
@@ -611,7 +625,7 @@ mod tests {
         let acc = crate::jmap::account_id(a);
         let [drafts, sent, inbox] = ["drafts", "sent", "inbox"].map(|r| store.mailbox_by_role(a, r).unwrap().unwrap().id);
         let app = crate::webhook::router(crate::webhook::Hooks { store: store.clone(), inbound_auth: "pm:secret".into() })
-            .merge(crate::jmap::router(crate::jmap::Jmap { store: store.clone(), base: "https://mail.test".into(), notify: Default::default() }));
+            .merge(crate::jmap::router(crate::jmap::Jmap::new(store.clone(), "https://mail.test", Default::default())));
 
         let mock = Arc::new(Mock::default());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -703,5 +717,29 @@ mod tests {
         assert_eq!((r[0][1]["destroyed"][0].as_str(), r[0][1]["notDestroyed"][&sid]["type"].as_str()), (Some(sid3.as_str()), Some("cannotUnsendSubmission")));
         assert_eq!(send_due(&store, &pm, now()).await, 0);
         assert_eq!(mock.seen.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn draft_size_is_capped_while_assembling() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = s.create_account("bob@example.com").unwrap();
+        let drafts = s.mailbox_by_role(a, "drafts").unwrap().unwrap().id;
+        let upload = |bytes: &[u8]| {
+            let b = s.put_blob(bytes).unwrap();
+            s.read(|c| Ok(c.execute("INSERT OR IGNORE INTO uploads VALUES (?,?,?,?)", params![a, b, bytes.len() as i64, "application/octet-stream"])?)).unwrap();
+            b
+        };
+        let big = upload(&vec![7u8; 4 * 1024 * 1024]);
+        let tiny = upload(b"x");
+        let draft = |atts: Vec<Value>| json!({"mailboxIds": {id('m', drafts): true}, "from": [{"email": "bob@example.com"}], "to": [{"email": "a@x.org"}],
+            "subject": "s", "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "t"}}, "attachments": atts});
+        let att = |b: &str| json!({"blobId": b, "type": "application/octet-stream", "name": "f"});
+        assert!(create_draft(&s, a, &draft(vec![att(&big), att(&big)])).is_ok()); // 8 MB fits
+        // the same 4 MB blob listed three times would be 12 MB: refused, and nothing extra is stored
+        let before = mail::query_mailbox(&s, a, drafts).unwrap().len();
+        assert_eq!(create_draft(&s, a, &draft(vec![att(&big), att(&big), att(&big)])).unwrap_err()["type"], "tooLarge");
+        assert_eq!(create_draft(&s, a, &draft((0..=MAX_ATTACHMENTS).map(|_| att(&tiny)).collect())).unwrap_err()["type"], "tooLarge");
+        assert_eq!(mail::query_mailbox(&s, a, drafts).unwrap().len(), before);
     }
 }
