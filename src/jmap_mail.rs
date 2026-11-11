@@ -585,18 +585,26 @@ pub fn thread_get(s: &Store, acct: u32, args: &Value) -> M {
 }
 
 pub fn identity_get(s: &Store, acct: u32, args: &Value) -> M {
-    // ponytail: one identity per account; aliases become identities in stage 1.4.
-    let email = s.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get::<_, String>(0))?))?;
-    let ident = json!({"id": "i1", "name": "", "email": email, "replyTo": null, "bcc": null, "textSignature": "", "htmlSignature": "", "mayDelete": false});
+    let idents = s.identities(acct)?;
+    let obj = |id: &str, email: &str| json!({"id": id, "name": "", "email": email, "replyTo": null, "bcc": null, "textSignature": "", "htmlSignature": "", "mayDelete": false});
     let (list, not_found): (Vec<Value>, Vec<Value>) = match id_list(args, 'i')? {
-        None => (vec![ident], vec![]),
+        None => (idents.iter().map(|(i, e)| obj(i, e)).collect(), vec![]),
         Some(w) => {
-            let (found, missing): (Vec<_>, Vec<_>) = w.into_iter().partition(|(r, _)| r == "i1");
-            (found.iter().map(|_| ident.clone()).collect(), missing.into_iter().map(|(r, _)| json!(r)).collect())
+            let mut found = vec![];
+            let mut missing = vec![];
+            for (raw, _) in w {
+                match idents.iter().find(|(i, _)| *i == raw) {
+                    Some((i, e)) => found.push(obj(i, e)),
+                    None => missing.push(json!(raw)),
+                }
+            }
+            (found, missing)
         }
     };
+    // The state changes whenever the set of sending addresses does.
+    let state: String = crate::store::hash(&idents.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>())[..4].iter().map(|b| format!("{b:02x}")).collect();
     let list = list.into_iter().map(|v| keep(v.as_object().unwrap().clone(), &props(args))).collect::<Vec<_>>();
-    Ok(json!({"accountId": args["accountId"], "state": "1", "list": list, "notFound": not_found}))
+    Ok(json!({"accountId": args["accountId"], "state": state, "list": list, "notFound": not_found}))
 }
 
 /// Dispatch one method call for an authenticated account.

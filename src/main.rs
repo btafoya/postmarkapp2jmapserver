@@ -1,4 +1,5 @@
 mod auth;
+mod directory;
 mod jmap;
 mod jmap_mail;
 mod mail;
@@ -30,6 +31,15 @@ async fn run() -> store::Result<()> {
             }
             store.set_password(email, &pw)?;
             println!("password set for {email}");
+        }
+        (Some("domain"), Some(name)) => println!("domain {name} (id {})", store.create_domain(name)?),
+        (Some("alias"), Some(address)) if args.len() > 2 => {
+            store.set_alias(address, &args[2..])?;
+            println!("alias {address} -> {}", args[2..].join(", "));
+        }
+        (Some("admin"), Some(email)) => {
+            store.set_role(email, "superadmin")?;
+            println!("{email} is now a superadmin");
         }
         (Some("client"), Some(_)) => {
             // client [--first-party] <id> <redirect_uri>...; first-party clients always get JMAP scopes.
@@ -66,7 +76,7 @@ async fn run() -> store::Result<()> {
             tracing::info!("listening on {listen}");
             axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | account <email> | password <email> | client [--first-party] <id> <redirect_uri>... | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | token <email>".into()),
     }
     Ok(())
 }

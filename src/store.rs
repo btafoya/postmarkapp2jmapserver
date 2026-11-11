@@ -39,7 +39,14 @@ struct Change {
 }
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT);
+CREATE TABLE IF NOT EXISTS domains (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+-- role: user or superadmin. Domain admins are rows in domain_admins. enabled=0 refuses mail and sign-in.
+CREATE TABLE IF NOT EXISTS accounts (
+  id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT,
+  domain_id INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT 'user', enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS domain_admins (account_id INTEGER, domain_id INTEGER, PRIMARY KEY (account_id, domain_id)) WITHOUT ROWID;
+-- address is local@domain, or *@domain for the catch-all; targets is a JSON array of account ids.
+CREATE TABLE IF NOT EXISTS aliases (address TEXT PRIMARY KEY, domain_id INTEGER NOT NULL, targets TEXT NOT NULL);
 -- kind: api (long-lived, CLI), access and refresh (OAuth). expires_at 0 = never.
 CREATE TABLE IF NOT EXISTS tokens (
   hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'api', expires_at INTEGER NOT NULL DEFAULT 0,
@@ -201,9 +208,15 @@ impl Store {
 
     pub fn create_account(&self, email: &str) -> Result<u32> {
         let email = email.to_lowercase();
+        let (_, domain) = crate::directory::split_email(&email).ok_or("invalid email address")?;
         self.txn(|t| {
+            t.tx.execute("INSERT OR IGNORE INTO domains (name) VALUES (?)", [domain])?;
+            let did: i64 = t.tx.query_row("SELECT id FROM domains WHERE name=?", [domain], |r| r.get(0))?;
+            if t.tx.query_row("SELECT EXISTS(SELECT 1 FROM aliases WHERE address=?)", [&email], |r| r.get::<_, bool>(0))? {
+                return Err(format!("{email} is already an alias").into());
+            }
             let id = t.next_id(0, K_ACCOUNT)? as u32;
-            t.tx.execute("INSERT INTO accounts (id, email) VALUES (?,?)", params![id, email])
+            t.tx.execute("INSERT INTO accounts (id, email, domain_id) VALUES (?,?,?)", params![id, email, did])
                 .map_err(|e| format!("account {email}: {e}"))?;
             for (name, role) in [("Inbox", "inbox"), ("Drafts", "drafts"), ("Sent", "sent"), ("Junk", "junk"), ("Trash", "trash")] {
                 let mid = t.next_id(id, TY_MAILBOX)?;

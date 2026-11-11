@@ -43,3 +43,27 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 **Goal**: run Bulwark/MailCraft against the server, log requested methods, fix gaps (incl. `x:` method list).
 **Status**: Complete (Bulwark 1.19.1; results and recipe in `docs/compat/bulwark.md`). MailCraft not run: it has no JMAP desktop client yet.
 **Skipped (ponytail)**: 2FA/passkeys at authorize and superadmin role limits (stage 3 with the web UI), app passwords (need `x:` methods), signing key encrypted at rest (stage 3 secrets).
+
+# Stage 3 — Web UI and domain automation
+
+## Stage 3.1: Domains, aliases, roles, routing
+**Goal**: `domains`, `aliases` (alias → 1..n accounts, per-domain catch-all), account roles (superadmin, domain admin, user) and enabled flag; inbound routing through aliases/catch-all with per-target dedupe; aliases usable as sending identities; `admin` CLI to promote a superadmin.
+**Tests**: `store`/`webhook` routing cases, Identity/get with aliases, From check for aliases.
+**Status**: Complete
+
+## Stage 3.2: Web UI shell and sessions
+**Goal**: Bootstrap 5.3 + htmx vendored and embedded, askama templates, cookie sessions with CSRF, login/logout, RBAC, domains/accounts/aliases pages, self-service password change.
+**Tests**: session, CSRF and RBAC refusals; domain admin cannot touch another domain.
+**Status**: Not Started
+
+## Stage 3.3: 2FA
+**Goal**: TOTP with recovery codes (required for superadmin), also at the OIDC authorize step; passkeys (WebAuthn) after.
+**Status**: Not Started
+
+## Stage 3.4: Secrets, Cloudflare, Postmark automation
+**Goal**: encrypted secrets store (Postmark Account token, Cloudflare token), Cloudflare DNS client, Postmark Account/Server API client, the add-domain wizard (idempotent, resumable, existing-MX stop), reconcile/drift view.
+**Status**: Not Started
+
+## Stage 3.5: Spam, quarantine, Sieve
+**Goal**: per-domain spam thresholds and Quarantine mailbox, Sieve scripts (editor, validate, activate, run at delivery), JMAP Sieve.
+**Status**: Not Started

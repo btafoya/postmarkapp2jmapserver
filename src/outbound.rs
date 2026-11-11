@@ -271,7 +271,7 @@ fn sub_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let rcpts: Vec<String> = serde_json::from_str(&r.get::<_, String>("rcpts")?).unwrap_or_default();
     let delivery: Value = serde_json::from_str(&r.get::<_, String>("delivery")?).unwrap_or(Value::Null);
     Ok(json!({
-        "id": id('s', r.get::<_, i64>("id")? as u64), "identityId": "i1", "emailId": id('e', r.get::<_, i64>("email_id")? as u64),
+        "id": id('s', r.get::<_, i64>("id")? as u64), "identityId": crate::directory::identity_id(&r.get::<_, String>("from_email")?), "emailId": id('e', r.get::<_, i64>("email_id")? as u64),
         "threadId": id('t', r.get::<_, i64>("thread_id")? as u64),
         "envelope": {"mailFrom": {"email": r.get::<_, String>("from_email")?, "parameters": null}, "rcptTo": rcpts.iter().map(|e| json!({"email": e, "parameters": null})).collect::<Vec<_>>()},
         "sendAt": rfc3339(r.get("send_at")?), "undoStatus": r.get::<_, String>("undo_status")?, "deliveryStatus": delivery,
@@ -312,12 +312,12 @@ pub fn submission_get(s: &Store, acct: u32, args: &Value) -> M {
 
 /// One EmailSubmission filter node as SQL: conditions (identityIds, emailIds, threadIds, undoStatus, before,
 /// after) or an AND/OR/NOT operator over nodes. Values always travel as parameters.
-fn sub_filter(f: &Value, p: &mut Vec<rusqlite::types::Value>) -> Result<String, MErr> {
+fn sub_filter(f: &Value, p: &mut Vec<rusqlite::types::Value>, idents: &[(String, String)]) -> Result<String, MErr> {
     use rusqlite::types::Value as Sql;
     let bad = |m: &str| MErr("invalidArguments", m.into());
     let o = f.as_object().ok_or_else(|| bad("filter must be an object"))?;
     if let Some(op) = o.get("operator") {
-        let parts = o["conditions"].as_array().ok_or_else(|| bad("conditions"))?.iter().map(|c| sub_filter(c, p)).collect::<Result<Vec<_>, _>>()?;
+        let parts = o["conditions"].as_array().ok_or_else(|| bad("conditions"))?.iter().map(|c| sub_filter(c, p, idents)).collect::<Result<Vec<_>, _>>()?;
         if parts.is_empty() {
             return Ok("1".into());
         }
@@ -345,9 +345,9 @@ fn sub_filter(f: &Value, p: &mut Vec<rusqlite::types::Value>) -> Result<String, 
                 p.extend(list.into_iter().map(Sql::Integer));
             }
             "identityIds" => {
-                if !v.as_array().is_some_and(|a| a.iter().any(|i| i == "i1")) {
-                    conds.push("0".into());
-                }
+                let emails: Vec<String> = v.as_array().into_iter().flatten().filter_map(|i| idents.iter().find(|(id, _)| Some(id.as_str()) == i.as_str()).map(|(_, e)| e.clone())).collect();
+                conds.push(if emails.is_empty() { "0".into() } else { format!("from_email IN ({})", vec!["?"; emails.len()].join(",")) });
+                p.extend(emails.into_iter().map(Sql::Text));
             }
             "before" | "after" => {
                 p.push(Sql::Integer(crate::jmap_mail::parse_rfc3339(v.as_str().unwrap_or("")).ok_or_else(|| bad("date"))?));
@@ -365,7 +365,7 @@ pub fn submission_query(s: &Store, acct: u32, args: &Value) -> M {
     let mut p = vec![Sql::Integer(acct as i64)];
     let filt = match &args["filter"] {
         Value::Null => "1".to_string(),
-        f => sub_filter(f, &mut p)?,
+        f => sub_filter(f, &mut p, &s.identities(acct)?)?,
     };
     let w = format!("account_id = ? AND {filt}");
     let col = match args["sort"][0]["property"].as_str() {
@@ -395,12 +395,12 @@ pub fn submission_changes(s: &Store, acct: u32, args: &Value) -> M {
     changes(s, acct, TY_SUBM, 's', args)
 }
 
-fn create_submission(s: &Store, acct: u32, account_email: &str, o: &Value) -> Result<(Value, u64), Value> {
+fn create_submission(s: &Store, acct: u32, o: &Value) -> Result<(Value, u64), Value> {
     let fail = |t: &str| json!({"type": t});
     let o = o.as_object().ok_or_else(|| invalid("*"))?;
-    if o.get("identityId").and_then(Value::as_str) != Some("i1") {
-        return Err(invalid("identityId"));
-    }
+    // The identity is a sending address of this account: its own, or an alias that delivers to it.
+    let identity = s.identities(acct).map_err(|_| fail("serverFail"))?.into_iter().find(|(id, _)| Some(id.as_str()) == o.get("identityId").and_then(Value::as_str)).ok_or_else(|| invalid("identityId"))?;
+    let account_email = identity.1.as_str();
     let eid = o.get("emailId").and_then(Value::as_str).and_then(|e| parse_id('e', e)).ok_or_else(|| invalid("emailId"))?;
     let m = mail::email(s, acct, eid).ok().flatten().ok_or_else(|| json!({"type": "invalidProperties", "properties": ["emailId"], "description": "no such email"}))?;
     let raw = s.blob(&m.blob_id).ok().flatten().ok_or_else(|| fail("serverFail"))?;
@@ -435,10 +435,9 @@ pub fn submission_set(s: &Store, acct: u32, args: &Value) -> M {
             return Err(MErr("stateMismatch", "state mismatch".into()));
         }
     }
-    let email = s.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get::<_, String>(0))?))?;
     let (mut created, mut not_created, mut email_of) = (Map::new(), Map::new(), HashMap::new());
     for (cid, o) in args["create"].as_object().into_iter().flatten() {
-        match create_submission(s, acct, &email, o) {
+        match create_submission(s, acct, o) {
             Ok((v, eid)) => {
                 email_of.insert(format!("#{cid}"), id('e', eid));
                 created.insert(cid.clone(), v);
@@ -763,7 +762,7 @@ mod tests {
         let on_success = json!({"onSuccessUpdateEmail": {"#s1": {"keywords/$draft": null, format!("mailboxIds/{}", id('m', sent)): true, format!("mailboxIds/{}", id('m', drafts)): null}}});
         let r = rpc(&app, &tok, json!([
             ["Email/set", {"accountId": acc, "create": {"d1": draft("bob@example.com", "alice@x.org", json!({"attachments": [{"blobId": up["blobId"], "type": "application/pdf", "name": "r.pdf"}]}))}}, "c1"],
-            ["EmailSubmission/set", send(json!({"s1": {"identityId": "i1", "emailId": "#d1"}}), on_success.clone()), "c2"],
+            ["EmailSubmission/set", send(json!({"s1": {"identityId": crate::directory::identity_id("bob@example.com"), "emailId": "#d1"}}), on_success.clone()), "c2"],
         ])).await;
         assert_eq!(r.len(), 3, "{r:?}"); // Email/set, EmailSubmission/set, implicit Email/set
         assert_eq!((r[1][0].as_str(), r[2][0].as_str(), r[2][2].as_str()), (Some("EmailSubmission/set"), Some("Email/set"), Some("c2")));
@@ -802,7 +801,7 @@ mod tests {
         // validation: wrong From and no recipients are refused at submission time
         let r = rpc(&app, &tok, json!([
             ["Email/set", {"accountId": acc, "create": {"d2": draft("eve@x.org", "alice@x.org", json!({})), "d3": draft("bob@example.com", "", json!({"bcc": []}))}}, "c1"],
-            ["EmailSubmission/set", send(json!({"s2": {"identityId": "i1", "emailId": "#d2"}, "s3": {"identityId": "i1", "emailId": "#d3"}}), json!({})), "c2"],
+            ["EmailSubmission/set", send(json!({"s2": {"identityId": crate::directory::identity_id("bob@example.com"), "emailId": "#d2"}, "s3": {"identityId": crate::directory::identity_id("bob@example.com"), "emailId": "#d3"}}), json!({})), "c2"],
         ])).await;
         assert_eq!((r[1][1]["notCreated"]["s2"]["type"].as_str(), r[1][1]["notCreated"]["s3"]["type"].as_str()), (Some("forbiddenFrom"), Some("noRecipients")));
 
@@ -810,7 +809,7 @@ mod tests {
         mock.script.lock().unwrap().extend([(429, json!({"ErrorCode": 0, "Message": "slow down"})), (422, json!({"ErrorCode": 406, "Message": "Inactive recipient"}))]);
         let r = rpc(&app, &tok, json!([
             ["Email/set", {"accountId": acc, "create": {"d1": draft("bob@example.com", "alice@x.org", json!({}))}}, "c1"],
-            ["EmailSubmission/set", send(json!({"s1": {"identityId": "i1", "emailId": "#d1"}}), json!({})), "c2"],
+            ["EmailSubmission/set", send(json!({"s1": {"identityId": crate::directory::identity_id("bob@example.com"), "emailId": "#d1"}}), json!({})), "c2"],
         ])).await;
         let sid2 = r[1][1]["created"]["s1"]["id"].as_str().unwrap().to_string();
         assert_eq!(send_due(&store, &pm, now()).await, 1);
@@ -827,7 +826,7 @@ mod tests {
         let before = mock.seen.lock().unwrap().len();
         let r = rpc(&app, &tok, json!([
             ["Email/set", {"accountId": acc, "create": {"d1": draft("bob@example.com", "alice@x.org", json!({}))}}, "c1"],
-            ["EmailSubmission/set", send(json!({"s1": {"identityId": "i1", "emailId": "#d1"}}), json!({})), "c2"],
+            ["EmailSubmission/set", send(json!({"s1": {"identityId": crate::directory::identity_id("bob@example.com"), "emailId": "#d1"}}), json!({})), "c2"],
         ])).await;
         let sid3 = r[1][1]["created"]["s1"]["id"].as_str().unwrap().to_string();
         let r = rpc(&app, &tok, json!([["EmailSubmission/set", {"accountId": acc, "destroy": [sid3, sid]}, "x"]])).await;
@@ -888,5 +887,30 @@ mod tests {
         for bad in [json!({"messageId": ["a b@x.org"]}), json!({"messageId": ["a@x.org>\r\nBcc: evil@x.org"]}), json!({"messageId": ["no-at-sign"]}), json!({"messageId": "str"}), json!({"sentAt": "yesterday"}), json!({"receivedAt": 5})] {
             assert_eq!(create_draft(&s, a, &draft(bad.clone())).unwrap_err()["type"], "invalidProperties", "{bad}");
         }
+    }
+
+    #[test]
+    fn sending_as_an_alias_is_allowed_only_for_its_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let (a, b) = (s.create_account("bob@example.com").unwrap(), s.create_account("eve@example.com").unwrap());
+        s.set_alias("sales@example.com", &["bob@example.com".into()]).unwrap();
+        s.set_alias("*@example.com", &["bob@example.com".into()]).unwrap(); // the catch-all is never a sending identity
+        let drafts = s.mailbox_by_role(a, "drafts").unwrap().unwrap().id;
+        let id_of = |email: &str| crate::directory::identity_id(email);
+        let draft = |from: &str| {
+            let d = json!({"mailboxIds": {id('m', drafts): true}, "from": [{"email": from}], "to": [{"email": "x@y.org"}], "subject": "s", "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "t"}}});
+            parse_id('e', create_draft(&s, a, &d).unwrap()["id"].as_str().unwrap()).unwrap()
+        };
+        let submit = |identity: &str, email: u64| create_submission(&s, a, &json!({"identityId": identity, "emailId": id('e', email)})).map(|_| ()).unwrap_err()["type"].clone();
+        let ok = |identity: &str, email: u64| create_submission(&s, a, &json!({"identityId": identity, "emailId": id('e', email)})).is_ok();
+
+        assert_eq!(s.identities(a).unwrap().iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["bob@example.com", "sales@example.com"]);
+        assert!(ok(&id_of("sales@example.com"), draft("sales@example.com"))); // From matches the alias identity
+        assert!(ok(&id_of("bob@example.com"), draft("bob@example.com")));
+        assert_eq!(submit(&id_of("sales@example.com"), draft("bob@example.com")), "forbiddenFrom"); // From must equal the chosen identity
+        assert_eq!(submit(&id_of("eve@example.com"), draft("eve@example.com")), "invalidProperties"); // someone else's address
+        assert_eq!(submit(&id_of("anything@example.com"), draft("bob@example.com")), "invalidProperties"); // catch-all is no identity
+        let _ = b;
     }
 }

@@ -79,20 +79,25 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
     let store = h.store.clone();
     // SQLite is blocking; keep it off the async workers.
     let res = tokio::task::spawn_blocking(move || -> crate::store::Result<StatusCode> {
-        let Some(acct) = store.account_by_email(&rcpt)? else {
+        // The recipient is an account, an alias (one or more accounts) or the domain catch-all.
+        let targets = store.resolve_recipient(&rcpt)?;
+        if targets.is_empty() {
             return Ok(StatusCode::FORBIDDEN); // permanent: Postmark stops retrying
-        };
-        let inbox = store.mailbox_by_role(acct, "inbox")?.ok_or("no inbox")?;
+        }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-        mail::deliver(&store, mail::Delivery {
-            acct,
-            raw: raw.as_bytes(),
-            mailbox_id: inbox.id,
-            received_at: now,
-            spam_score: spam,
-            keywords: vec![],
-            dedupe: Some(crate::store::hash(&[&p.message_id, &rcpt])),
-        })?;
+        for acct in targets {
+            let inbox = store.mailbox_by_role(acct, "inbox")?.ok_or("no inbox")?;
+            // Per target, so a retry after a partial failure delivers only to the targets still missing.
+            mail::deliver(&store, mail::Delivery {
+                acct,
+                raw: raw.as_bytes(),
+                mailbox_id: inbox.id,
+                received_at: now,
+                spam_score: spam,
+                keywords: vec![],
+                dedupe: Some(crate::store::hash(&[&p.message_id, &rcpt, &acct.to_string()])),
+            })?;
+        }
         Ok(StatusCode::OK)
     })
     .await;
@@ -158,5 +163,37 @@ mod tests {
         assert_eq!(m.preview.trim(), "hello there");
         assert!(store.blob(&m.blob_id).unwrap().is_some());
         assert_eq!(store.state(acct, crate::store::TY_EMAIL).unwrap(), 1); // duplicate wrote nothing
+    }
+
+    #[tokio::test]
+    async fn aliases_catch_all_and_disabled_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let [ann, bob, cat] = ["ann", "bob", "cat"].map(|n| store.create_account(&format!("{n}@example.com")).unwrap());
+        store.set_alias("team@example.com", &["ann@example.com".into(), "bob@example.com".into()]).unwrap();
+        store.set_alias("*@example.com", &["cat@example.com".into()]).unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let count = |a: u32| {
+            let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+            mail::query_mailbox(&store, a, inbox).unwrap().len()
+        };
+
+        // an alias delivers to every target; Postmark's retry of the same event adds nothing
+        assert_eq!(post(&app, Some("pm:secret"), payload("team@example.com")).await, StatusCode::OK);
+        assert_eq!(post(&app, Some("pm:secret"), payload("team@example.com")).await, StatusCode::OK);
+        assert_eq!((count(ann), count(bob), count(cat)), (1, 1, 0));
+        // the catch-all takes everything else in the domain; other domains are refused for good
+        assert_eq!(post(&app, Some("pm:secret"), payload("whoever@example.com")).await, StatusCode::OK);
+        assert_eq!(count(cat), 1);
+        assert_eq!(post(&app, Some("pm:secret"), payload("x@elsewhere.org")).await, StatusCode::FORBIDDEN);
+        // a disabled account gets nothing, directly or via the alias; the message still reaches the others
+        store.set_enabled("bob@example.com", false).unwrap();
+        let mut second = serde_json::from_str::<serde_json::Value>(&payload("team@example.com")).unwrap();
+        second["MessageID"] = "pm-2".into();
+        assert_eq!(post(&app, Some("pm:secret"), second.to_string()).await, StatusCode::OK);
+        assert_eq!((count(ann), count(bob)), (2, 1));
+        // mail addressed to the disabled mailbox itself is refused, not handed to the catch-all
+        assert_eq!(post(&app, Some("pm:secret"), payload("bob@example.com")).await, StatusCode::FORBIDDEN);
+        assert_eq!((count(bob), count(cat)), (1, 1));
     }
 }

@@ -140,7 +140,7 @@ pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Logi
         lim.refund(&key);
         return Ok(Login::Busy);
     };
-    let row: Option<(u32, Option<String>)> = store.read(|c| Ok(c.query_row("SELECT id, password_hash FROM accounts WHERE email=?", [&key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
+    let row: Option<(u32, Option<String>)> = store.read(|c| Ok(c.query_row("SELECT id, password_hash FROM accounts WHERE email=? AND enabled=1", [&key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
     let (id, stored) = match &row {
         Some((id, Some(h))) => (Some(*id), h.as_str()),
         _ => (None, dummy_hash()),
@@ -187,7 +187,7 @@ pub fn authenticate_header(store: &Store, lim: &Limiter, header: Option<&str>, n
         let row: Option<(u32, String, Option<String>)> = store
             .read(|c| {
                 Ok(c.query_row(
-                    "SELECT account_id, kind, scope FROM tokens WHERE hash=? AND kind IN ('api','access') AND (expires_at=0 OR expires_at>?)",
+                    "SELECT t.account_id, t.kind, t.scope FROM tokens t JOIN accounts a ON a.id=t.account_id WHERE t.hash=? AND t.kind IN ('api','access') AND (t.expires_at=0 OR t.expires_at>?) AND a.enabled=1",
                     params![crate::store::hash(&[cred]), now()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -300,5 +300,15 @@ mod tests {
         assert_eq!(authenticate_header(&s, &lim, Some(&format!("Bearer {old}")), Need::Jmap), Err(AuthFail::No));
         let refresh = s.issue_token(a, "refresh", 3600, Some("c"), Some("mail")).unwrap();
         assert_eq!(authenticate_header(&s, &lim, Some(&format!("Bearer {refresh}")), Need::Jmap), Err(AuthFail::No));
+        // a disabled account is locked out everywhere: password, api token and OAuth token
+        s.set_password("ann@example.com", "correct horse").unwrap();
+        let basic = format!("Basic {}", B64.encode("ann@example.com:correct horse"));
+        assert_eq!(authenticate_header(&s, &Limiter::default(), Some(&basic), Need::Jmap), Ok(a));
+        s.set_enabled("ann@example.com", false).unwrap();
+        for h in [basic.clone(), format!("Bearer {api}"), jmap.clone()] {
+            assert_eq!(authenticate_header(&s, &Limiter::default(), Some(&h), Need::Jmap), Err(AuthFail::No), "{h}");
+        }
+        s.set_enabled("ann@example.com", true).unwrap();
+        assert_eq!(authenticate_header(&s, &Limiter::default(), Some(&basic), Need::Jmap), Ok(a));
     }
 }
