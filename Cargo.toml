@@ -13,6 +13,8 @@ serde_json = "1"
 mail-parser = "1"
 mail-builder = "2"
 base64 = "0.22"
+argon2 = "0.6"
+p256 = { version = "0.14", features = ["ecdsa"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 sha2 = "0.10"
 tracing = "0.1"
@@ -25,3 +27,13 @@ tower = { version = "0.5", features = ["util"] }
 # Dependencies carry full DWARF by default and make target/ huge; line tables keep backtraces readable.
 [profile.dev]
 debug = "line-tables-only"
+
+# Password hashing and signatures are unusably slow unoptimized; optimize just those crates in dev builds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.p256]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3

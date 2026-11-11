@@ -26,3 +26,20 @@ Delete this file when all stages are complete.
 **Verify later**: Postmark rewrites Message-ID, so replies to sent mail may thread separately; check against a real account.
 
 Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as content-addressed files; hex ids with a type letter. Upgrade when profiling says so.
+
+# Stage 2 — Auth and sign-in for Bulwark/MailCraft
+
+## Stage 2.1: Passwords + Basic auth
+**Goal**: argon2 passwords, HTTP Basic on JMAP endpoints, login rate limit, `password` CLI.
+**Tests**: `auth::tests`, basic-auth cases in `jmap::tests`
+**Status**: Complete
+
+## Stage 2.2: OIDC provider
+**Goal**: discovery, authorize (login form), token (code+PKCE, refresh rotation), ID token (ES256) + JWKS, userinfo, revoke, logout; client registry via CLI.
+**Tests**: `oauth::tests` (full flow, PKCE and redirect_uri refusals, replay, rotation, revoke)
+**Status**: Not Started
+
+## Stage 2.3: Client compatibility pass
+**Goal**: run Bulwark/MailCraft against the server, log requested methods, fix gaps (incl. `x:` method list).
+**Status**: Not Started
+**Skipped (ponytail)**: 2FA/passkeys at authorize and superadmin role limits (stage 3 with the web UI), app passwords (need `x:` methods), signing key encrypted at rest (stage 3 secrets).

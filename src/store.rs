@@ -39,8 +39,16 @@ struct Change {
 }
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS tokens (hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT);
+-- kind: api (long-lived, CLI), access and refresh (OAuth). expires_at 0 = never.
+CREATE TABLE IF NOT EXISTS tokens (
+  hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'api', expires_at INTEGER NOT NULL DEFAULT 0,
+  client_id TEXT, scope TEXT);
+CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, redirect_uris TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
+  challenge TEXT NOT NULL, scope TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS counters (account_id INTEGER, kind INTEGER, next INTEGER NOT NULL, PRIMARY KEY (account_id, kind));
 CREATE TABLE IF NOT EXISTS mailboxes (
   account_id INTEGER, id INTEGER, name TEXT NOT NULL, role TEXT, PRIMARY KEY (account_id, id));
@@ -75,6 +83,13 @@ CREATE TABLE IF NOT EXISTS dedupe (key BLOB PRIMARY KEY, at INTEGER NOT NULL) WI
 
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// `n` random bytes from the OS as lowercase hex.
+pub fn random_hex(n: usize) -> Result<String> {
+    let mut b = vec![0u8; n];
+    std::io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 pub fn hash(parts: &[&str]) -> Vec<u8> {
@@ -182,7 +197,7 @@ impl Store {
         let email = email.to_lowercase();
         self.txn(|t| {
             let id = t.next_id(0, K_ACCOUNT)? as u32;
-            t.tx.execute("INSERT INTO accounts VALUES (?,?)", params![id, email])
+            t.tx.execute("INSERT INTO accounts (id, email) VALUES (?,?)", params![id, email])
                 .map_err(|e| format!("account {email}: {e}"))?;
             for (name, role) in [("Inbox", "inbox"), ("Drafts", "drafts"), ("Sent", "sent"), ("Junk", "junk"), ("Trash", "trash")] {
                 let mid = t.next_id(id, TY_MAILBOX)?;
@@ -209,17 +224,29 @@ impl Store {
         Ok(self.mailboxes(acct)?.into_iter().find(|m| m.role.as_deref() == Some(role)))
     }
 
-    /// Opaque bearer token; only its hash is stored.
+    /// Long-lived opaque bearer token (CLI, tests); only its hash is stored.
     pub fn create_token(&self, acct: u32) -> Result<String> {
-        let mut r = [0u8; 32];
-        std::io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut r)?;
-        let token: String = r.iter().map(|b| format!("{b:02x}")).collect();
-        self.read(|c| Ok(c.execute("INSERT INTO tokens VALUES (?,?)", params![hash(&[&token]), acct])?))?;
+        self.issue_token(acct, "api", 0, None, None)
+    }
+
+    /// Opaque token of `kind` valid for `ttl` seconds (0 = forever). Only the hash is stored.
+    pub fn issue_token(&self, acct: u32, kind: &str, ttl: i64, client: Option<&str>, scope: Option<&str>) -> Result<String> {
+        let token = random_hex(32)?;
+        let exp = if ttl == 0 { 0 } else { now() + ttl };
+        self.read(|c| Ok(c.execute("INSERT INTO tokens VALUES (?,?,?,?,?,?)", params![hash(&[&token]), acct, kind, exp, client, scope])?))?;
         Ok(token)
     }
 
+    /// Account for a live api or access token.
     pub fn authenticate(&self, token: &str) -> Result<Option<u32>> {
-        self.read(|c| Ok(c.query_row("SELECT account_id FROM tokens WHERE hash=?", [hash(&[token])], |r| r.get(0)).optional()?))
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT account_id FROM tokens WHERE hash=? AND kind IN ('api','access') AND (expires_at=0 OR expires_at>?)",
+                params![hash(&[token]), now()],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
     }
 }
 

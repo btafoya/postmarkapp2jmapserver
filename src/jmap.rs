@@ -28,6 +28,13 @@ pub struct Jmap {
     pub base: Arc<str>,
     /// Wakes the outbound worker when a submission is queued.
     pub notify: Arc<tokio::sync::Notify>,
+    pub limiter: Arc<crate::auth::Limiter>,
+}
+
+impl Jmap {
+    pub fn new(store: Arc<Store>, base: &str, notify: Arc<tokio::sync::Notify>) -> Jmap {
+        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default() }
+    }
 }
 
 pub fn account_id(a: u32) -> String {
@@ -70,17 +77,16 @@ fn problem(status: StatusCode, ty: &str, detail: &str) -> Response {
     (status, [(header::CONTENT_TYPE, "application/problem+json")], json!({"type": format!("urn:ietf:params:jmap:error:{ty}"), "status": status.as_u16(), "detail": detail}).to_string()).into_response()
 }
 
-/// Bearer token to account id. Basic and app passwords arrive with the auth stage.
+/// Account for the request: Bearer (api or OAuth access token) or Basic (email and password).
 async fn auth(j: &Jmap, h: &HeaderMap) -> Result<u32, Response> {
-    let token = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("").to_string();
-    let store = j.store.clone();
-    match blocking(move || if token.is_empty() { Ok(None) } else { store.authenticate(&token) }).await {
-        Ok(Some(a)) => Ok(a),
-        Ok(None) => Err((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "unauthorized").into_response()),
-        Err(e) => {
-            tracing::error!("auth: {e}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
-        }
+    use crate::auth::{AuthFail, authenticate_header};
+    let header = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(String::from);
+    let (store, lim) = (j.store.clone(), j.limiter.clone());
+    match blocking(move || authenticate_header(&store, &lim, header.as_deref())).await {
+        Ok(a) => Ok(a),
+        Err(AuthFail::No) => Err((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"postmark2jmap\", Bearer")], "unauthorized").into_response()),
+        Err(AuthFail::Locked(wait)) => Err((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())], "too many failed sign-ins").into_response()),
+        Err(AuthFail::Internal) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
 
@@ -388,7 +394,7 @@ mod tests {
         let (tok, eve) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
         let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
         mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_id: inbox, received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
-        let app = router(Jmap { store: store.clone(), base: "https://mail.test".into(), notify: Default::default() });
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
         let acc = account_id(a);
 
         // auth, session, CORS
@@ -481,7 +487,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let tok = store.create_token(store.create_account("bob@example.com").unwrap()).unwrap();
-        let app = router(Jmap { store, base: "https://mail.test".into(), notify: Default::default() });
+        let app = router(Jmap::new(store, "https://mail.test", Default::default()));
         let r = |id: &str| json!({"#y": {"resultOf": "e0", "name": "Core/echo", "path": "/x"}, "id": id});
         let r = rpc(&app, &tok, json!([
             ["Core/echo", {"x": "a".repeat(600_000)}, "e0"],
@@ -491,5 +497,27 @@ mod tests {
         ])).await;
         let ty = |i: usize| r[i][1]["type"].as_str().map(String::from);
         assert_eq!((r[1][0].as_str(), ty(2), ty(3)), (Some("Core/echo"), Some("requestTooLarge".into()), Some("requestTooLarge".into())));
+    }
+
+    #[tokio::test]
+    async fn basic_auth_works_and_locks_out_guessing() {
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        store.create_account("bob@example.com").unwrap();
+        store.set_password("bob@example.com", "correct horse").unwrap();
+        let app = router(Jmap::new(store, "https://mail.test", Default::default()));
+        let session = |user_pw: &str| Request::get("/jmap/session").header("authorization", format!("Basic {}", B64.encode(user_pw))).body(Body::empty()).unwrap();
+        let (st, _, body) = send(&app, None, session("Bob@Example.com:correct horse")).await;
+        assert_eq!((st, serde_json::from_slice::<Value>(&body).unwrap()["username"].as_str()), (StatusCode::OK, Some("bob@example.com")));
+        let (st, h, _) = send(&app, None, session("bob@example.com:wrong")).await;
+        assert_eq!((st, h["www-authenticate"].to_str().unwrap().contains("Basic")), (StatusCode::UNAUTHORIZED, true));
+        assert_eq!(send(&app, None, session("ghost@example.com:wrong")).await.0, StatusCode::UNAUTHORIZED);
+        for _ in 0..10 {
+            send(&app, None, session("bob@example.com:wrong")).await;
+        }
+        // locked: even the right password is refused, with a wait hint
+        let (st, h, _) = send(&app, None, session("bob@example.com:correct horse")).await;
+        assert_eq!((st, h.contains_key("retry-after")), (StatusCode::TOO_MANY_REQUESTS, true));
     }
 }

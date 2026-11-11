@@ -1,3 +1,4 @@
+mod auth;
 mod jmap;
 mod jmap_mail;
 mod mail;
@@ -17,6 +18,18 @@ async fn run() -> store::Result<()> {
     let store = Arc::new(store::Store::open(Path::new(&env::var("P2J_DATA").unwrap_or_else(|_| "data".into())))?);
     match (args.first().map(String::as_str), args.get(1)) {
         (Some("account"), Some(email)) => println!("created account {} (id {})", email, store.create_account(email)?),
+        (Some("password"), Some(email)) => {
+            // From the environment or stdin, never argv (visible in process lists).
+            let pw = match env::var("P2J_PASSWORD") {
+                Ok(p) => p,
+                Err(_) => std::io::read_to_string(std::io::stdin())?.trim_end_matches(['\n', '\r']).to_string(),
+            };
+            if pw.chars().count() < 8 {
+                return Err("password must be at least 8 characters".into());
+            }
+            store.set_password(email, &pw)?;
+            println!("password set for {email}");
+        }
         (Some("token"), Some(email)) => {
             let acct = store.account_by_email(email)?.ok_or("no such account")?;
             println!("{}", store.create_token(acct)?);
@@ -35,13 +48,13 @@ async fn run() -> store::Result<()> {
                 }
             });
             let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
-                .merge(jmap::router(jmap::Jmap { store, base: var("P2J_PUBLIC_URL")?.trim_end_matches('/').into(), notify }));
+                .merge(jmap::router(jmap::Jmap::new(store, &var("P2J_PUBLIC_URL")?, notify)));
             let listen = env::var("P2J_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!("listening on {listen}");
             axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | account <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | account <email> | password <email> | token <email>".into()),
     }
     Ok(())
 }
