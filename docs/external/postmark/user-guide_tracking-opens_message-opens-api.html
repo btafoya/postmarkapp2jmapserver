@@ -1,0 +1,1820 @@
+
+
+<!doctype html>
+
+  <html lang="en" class="no-js">
+
+<head>
+  
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<title>
+      Message opens API | Postmark Developer Documentation  </title>
+<meta name="description" content="Use the Postmark API for retrieve open tracking data.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="globalsign-domain-verification" content="F0n5fUwYguswb99EGyC5qD87O15uv5VBUiX9yRrxX6">
+<meta name="theme-color" content="#FFDE00">
+
+
+<script>dataLayer = [{'siteType': 'developer', 'visitorIP': '127.0.0.1'}];</script>
+
+  <link href="https://postmarkapp.com/dist/css/core.babc854957e59b3e6409.css" rel="stylesheet">
+  
+      <link href="https://postmarkapp.com/dist/css/postmark.051c6593bcd013deec2b.css" rel="stylesheet">
+      
+<link rel="dns-prefetch" href="https://ssl.google-analytics.com">
+<link rel="dns-prefetch" href="https://www.google-analytics.com">
+
+  <link rel="service-doc" href="/developer" title="Postmark API documentation">
+  <link rel="service-desc" href="/swagger/server.yml" type="application/yaml" title="Postmark Server API">
+  <link rel="service-desc" href="/swagger/account.yml" type="application/yaml" title="Postmark Account API">
+  <link rel="api-catalog" href="/.well-known/api-catalog" type="application/linkset+json" title="Postmark API catalog">
+  <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/ai-catalog+json" title="Postmark AI Catalog">
+  <link rel="related" href="/auth.md" type="text/markdown" title="Postmark agent authentication">
+
+
+
+<link rel="shortcut icon" href="/images/favicon.ico">
+<link rel="apple-touch-icon" href="/images/apple-touch-icon.png">
+
+
+
+
+      <link rel="canonical" href="https://postmarkapp.com/developer/user-guide/tracking-opens/message-opens-api">
+  <meta property="og:url" content="https://postmarkapp.com/developer/user-guide/tracking-opens/message-opens-api">
+
+  <meta property="og:type" content="website">
+  <meta property="fb:app_id" content="244883355940334">
+
+  <meta property="og:title" content="Message opens API | Postmark Developer Documentation">
+
+  <meta property="og:description" content="Use the Postmark API for retrieve open tracking data.">
+
+            
+
+
+                  <meta property="og:image" content="https://postmark-app.transforms.svdcdn.com/production/images/sharing-guide.png?w=1200&amp;h=630&amp;q=100&amp;auto=format&amp;fit=clip&amp;dm=1777233309&amp;s=e5bfa0581f1d3f065dd0a93e4cef7f72">
+    <meta property="og:image:type" content="image/png">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+  
+
+
+    <meta name="twitter:title" content="Message opens API | Postmark Developer Documentation">
+ 
+    <meta name="twitter:description" content="Use the Postmark API for retrieve open tracking data.">
+ 
+      <meta name="twitter:card" content="summary_large_image">
+        <meta name="twitter:image" content="https://postmark-app.transforms.svdcdn.com/production/images/sharing-guide.png?w=876&amp;h=440&amp;q=100&amp;fm=jpg&amp;fit=crop&amp;dm=1777233309&amp;s=af5c9665fcd8a3b4c470434b7576d435">
+  
+  <meta name="twitter:site" content="@postmarkapp">
+
+  <meta name="twitter:creator" content="@mattantwest">
+
+
+
+<meta name="slack-app-id" content="A8LSJN934">
+
+<script src="https://status.postmarkapp.com/script.js" data-polling-interval="60000" defer async></script>
+  <link href="https://postmarkapp.com/dist/css/developerDocs.6ee72682a452fef183bd.css" rel="stylesheet">
+      
+</head>
+
+<body id="api" class="docs-modern">
+
+  
+
+
+
+
+
+
+<header class="header header--full-width header--compact">
+  <div class="u-container header_container">
+
+    <div class="header_branding">
+      <a href="https://postmarkapp.com/" class="header_postmark-logo">Postmark</a>
+      <div class="header_actions">
+                  <a href="https://account.postmarkapp.com/login" class="header_login cta-btn cta-btn--small ">Log In</a>
+                  <button class="header_hamburger js-nav-mobile-button" aria-haspopup="true">
+            <span></span>
+            <span></span>
+            <span></span>
+          </button>
+      </div>
+    </div>
+
+    
+
+  
+
+
+<nav class="nav nav--header nav--desktop" role="navigation" aria-label="Main">
+
+      
+
+<ul class="nav_list">
+  
+  <li class="nav_item ">
+    <a href="https://postmarkapp.com/why" class="nav_link">Why Postmark?</a>
+  </li>
+  <li class="nav_item nav_item--dropdown">
+    <button class="nav_link js-nav-popup" aria-haspopup="true" aria-expanded="false" data-target=".js-dropdown-product">Product</button>
+
+    <div class="nav_dropdown js-dropdown-product">
+      <div class="nav_dropdown-wrapper nav_dropdown-wrapper--product">
+        <div class="nav_features">
+          <h2 class="nav_sub-heading nav_sub-heading--features">Features</h2>
+          <ul class="nav_list">
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/email-api" class="nav_link">
+                <span class="nav_icon nav_icon--email-api"></span>
+                <span class="nav_title">Email API</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/smtp-service" class="nav_link">
+                <span class="nav_icon nav_icon--smtp"></span>
+                <span class="nav_title">SMTP Service</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/message-streams" class="nav_link">
+                <span class="nav_icon nav_icon--streams"></span>
+                <span class="nav_title">Message Streams</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/transactional-email" class="nav_link">
+                <span class="nav_icon nav_icon--transactional"></span>
+                <span class="nav_title">Transactional Email</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/email-delivery" class="nav_link">
+                <span class="nav_icon nav_icon--delivery"></span>
+                <span class="nav_title">Email Delivery</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/email-templates" class="nav_link">
+                <span class="nav_icon nav_icon--templates"></span>
+                <span class="nav_title">Email Templates</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/inbound-email" class="nav_link">
+                <span class="nav_icon nav_icon--inbound"></span>
+                <span class="nav_title">Inbound Email</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/email-analytics" class="nav_link">
+                <span class="nav_icon nav_icon--insight"></span>
+                <span class="nav_title">Analytics & Retention</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/integrations" class="nav_link">
+                <span class="nav_icon nav_icon--integrations"></span>
+                <span class="nav_title">Integrations</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/bulk-api" class="nav_link">
+                <span class="nav_icon nav_icon--bulk-api"></span>
+                <span class="nav_title">Bulk API</span>
+                <span class="nav_label">New</span>
+              </a>
+            </li>
+          </ul>
+        </div>
+
+        <div class="nav_sub">
+          <h2 class="nav_sub-heading">
+            <span class="nav_icon nav_icon--for"></span>
+            <span class="nav_text">Postmark For</span>
+          </h2>
+          <ul class="nav_list">
+            <li><a href="https://postmarkapp.com/for/agencies" class="nav_sub-link">Agencies</a></li>
+            <li><a href="https://postmarkapp.com/for/enterprise" class="nav_sub-link">Enterprise</a></li>
+            <li><a href="https://postmarkapp.com/for/startups" class="nav_sub-link">Startups</a></li>
+            <li><a href="https://postmarkapp.com/for/bootstrapped-startups" class="nav_sub-link">Bootstrapped Startups</a></li>
+            <li><a href="https://postmarkapp.com/for/side-projects" class="nav_sub-link">Side Projects</a></li>
+          </ul>
+
+          <h2 class="nav_sub-heading u-pad-top--xs">
+            <span class="nav_icon nav_icon--versus"></span>
+            <span class="nav_text">Postmark vs.</span>
+          </h2>
+          <ul class="nav_list">
+            <li><a href="https://postmarkapp.com/compare/sendgrid-alternative" class="nav_sub-link">SendGrid</a></li>
+            <li><a href="https://postmarkapp.com/compare/mailgun-alternative" class="nav_sub-link">Mailgun</a></li>
+            <li><a href="https://postmarkapp.com/compare/amazon-ses-alternative" class="nav_sub-link">Amazon SES</a></li>
+            <li><a href="https://postmarkapp.com/compare/sparkpost-alternative" class="nav_sub-link">SparkPost</a></li>
+            <li><a href="https://postmarkapp.com/compare/mandrill-alternative" class="nav_sub-link">Mandrill</a></li>
+            <li>
+              <a href="https://postmarkapp.com/compare/resend-alternative" class="nav_sub-link">
+                <span>Resend</span>
+                <span class="nav_label">New</span>
+              </a>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </li>
+  <li class="nav_item">
+    <a href="https://postmarkapp.com/pricing" class="nav_link">Pricing</a>
+  </li>
+  <li class="nav_item nav_item--dropdown nav_item--current">
+    <button class="nav_link js-nav-popup" aria-haspopup="true" aria-expanded="false" data-target=".js-dropdown-resources">Resources</button>
+
+    <div class="nav_dropdown js-dropdown-resources">
+      <div class="nav_dropdown-wrapper">
+        <ul class="nav_list">
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/blog" class="nav_link">
+              <span class="nav_icon nav_icon--blog"></span>
+              <span class="nav_title">Blog</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/developer" class="nav_link">
+              <span class="nav_icon nav_icon--api-docs"></span>
+              <span class="nav_title">API Documentation</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/manual" class="nav_link">
+              <span class="nav_icon nav_icon--manual"></span>
+              <span class="nav_title">Getting Started</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/guides" class="nav_link">
+              <span class="nav_icon nav_icon--guides"></span>
+              <span class="nav_title">Email Guides</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/postmark-express" class="nav_link">
+              <span class="nav_icon nav_icon--comic"></span>
+              <span class="nav_title">Email Comic</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/webinars" class="nav_link">
+              <span class="nav_icon nav_icon--webinars"></span>
+              <span class="nav_title">Webinars</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/videos" class="nav_link">
+              <span class="nav_icon nav_icon--videos"></span>
+              <span class="nav_title">Videos</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/podcast" class="nav_link">
+              <span class="nav_icon nav_icon--podcast"></span>
+              <span class="nav_title">Podcast</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/labs" class="nav_link">
+              <span class="nav_icon nav_icon--labs"></span>
+              <span class="nav_title">Labs</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://dmarcdigests.com" target="_blank" rel="noopener" class="nav_link">
+              <span class="nav_icon nav_icon--dmarc"></span>
+              <span class="nav_title">DMARC Digests</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/glossary" class="nav_link">
+              <span class="nav_icon nav_icon--glossary"></span>
+              <span class="nav_title">Glossary</span>
+            </a>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </li>
+  <li class="nav_item nav_item--dropdown">
+    <button class="nav_link js-nav-popup" aria-haspopup="true" aria-expanded="false" data-target=".js-dropdown-help">Help</button>
+
+    <div class="nav_dropdown js-dropdown-help">
+      <div class="nav_dropdown-wrapper">
+        <ul class="nav_list">
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/support" class="nav_link">
+              <span class="nav_icon nav_icon--support"></span>
+              <span class="nav_title">Support Center</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/contact" class="nav_link">
+              <span class="nav_icon nav_icon--contact"></span>
+              <span class="nav_title">Contact Support</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/talk-to-sales" class="nav_link">
+              <span class="nav_icon nav_icon--contact-sales"></span>
+              <span class="nav_title">Talk to Sales</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://status.postmarkapp.com/" target="_blank" rel="noopener noreferrer" class="nav_link">
+              
+<img src="https://status.postmarkapp.com/badge.svg"
+     class="status-badge status-badge--nav"
+     width="18"
+     height="18"
+     alt=""
+     aria-hidden="true"
+     decoding="async">
+              <span class="nav_title">Status</span>
+            </a>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </li>
+
+  
+      <li class="nav_item nav_item--btn">
+      <a href="https://account.postmarkapp.com/login" id="nav-btn-log-in" class="nav_btn cta-btn ">Log in</a>
+    </li>
+    <li class="nav_item nav_item--btn">
+      <a href="https://account.postmarkapp.com/sign_up"
+         id="nav-btn-signup"
+         class="nav_btn cta-btn cta-btn--default js-signup"
+         data-track="Click"
+         data-category="Signup Button"
+         data-label="Header">Start free trial</a>
+    </li>
+  </ul>
+  
+</nav>
+
+    <div class="nav-mobile js-nav-mobile hidden--at-l-2">
+      <img src="/images/logo-stamp-simple.svg" class="nav-mobile_logo" />
+      
+
+  
+
+
+<nav class="nav nav--header nav--mobile" role="navigation" aria-label="Main">
+
+      
+
+<ul class="nav_list">
+  
+  <li class="nav_item ">
+    <a href="https://postmarkapp.com/why" class="nav_link">Why Postmark?</a>
+  </li>
+  <li class="nav_item nav_item--dropdown">
+    <button class="nav_link js-nav-popup" aria-haspopup="true" aria-expanded="false" data-target=".js-dropdown-product">Product</button>
+
+    <div class="nav_dropdown js-dropdown-product">
+      <div class="nav_dropdown-wrapper nav_dropdown-wrapper--product">
+        <div class="nav_features">
+          <h2 class="nav_sub-heading nav_sub-heading--features">Features</h2>
+          <ul class="nav_list">
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/email-api" class="nav_link">
+                <span class="nav_icon nav_icon--email-api"></span>
+                <span class="nav_title">Email API</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/smtp-service" class="nav_link">
+                <span class="nav_icon nav_icon--smtp"></span>
+                <span class="nav_title">SMTP Service</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/message-streams" class="nav_link">
+                <span class="nav_icon nav_icon--streams"></span>
+                <span class="nav_title">Message Streams</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/transactional-email" class="nav_link">
+                <span class="nav_icon nav_icon--transactional"></span>
+                <span class="nav_title">Transactional Email</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/email-delivery" class="nav_link">
+                <span class="nav_icon nav_icon--delivery"></span>
+                <span class="nav_title">Email Delivery</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/email-templates" class="nav_link">
+                <span class="nav_icon nav_icon--templates"></span>
+                <span class="nav_title">Email Templates</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/inbound-email" class="nav_link">
+                <span class="nav_icon nav_icon--inbound"></span>
+                <span class="nav_title">Inbound Email</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/email-analytics" class="nav_link">
+                <span class="nav_icon nav_icon--insight"></span>
+                <span class="nav_title">Analytics & Retention</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/integrations" class="nav_link">
+                <span class="nav_icon nav_icon--integrations"></span>
+                <span class="nav_title">Integrations</span>
+              </a>
+            </li>
+            <li class="nav_item">
+              <a href="https://postmarkapp.com/bulk-api" class="nav_link">
+                <span class="nav_icon nav_icon--bulk-api"></span>
+                <span class="nav_title">Bulk API</span>
+                <span class="nav_label">New</span>
+              </a>
+            </li>
+          </ul>
+        </div>
+
+        <div class="nav_sub">
+          <h2 class="nav_sub-heading">
+            <span class="nav_icon nav_icon--for"></span>
+            <span class="nav_text">Postmark For</span>
+          </h2>
+          <ul class="nav_list">
+            <li><a href="https://postmarkapp.com/for/agencies" class="nav_sub-link">Agencies</a></li>
+            <li><a href="https://postmarkapp.com/for/enterprise" class="nav_sub-link">Enterprise</a></li>
+            <li><a href="https://postmarkapp.com/for/startups" class="nav_sub-link">Startups</a></li>
+            <li><a href="https://postmarkapp.com/for/bootstrapped-startups" class="nav_sub-link">Bootstrapped Startups</a></li>
+            <li><a href="https://postmarkapp.com/for/side-projects" class="nav_sub-link">Side Projects</a></li>
+          </ul>
+
+          <h2 class="nav_sub-heading u-pad-top--xs">
+            <span class="nav_icon nav_icon--versus"></span>
+            <span class="nav_text">Postmark vs.</span>
+          </h2>
+          <ul class="nav_list">
+            <li><a href="https://postmarkapp.com/compare/sendgrid-alternative" class="nav_sub-link">SendGrid</a></li>
+            <li><a href="https://postmarkapp.com/compare/mailgun-alternative" class="nav_sub-link">Mailgun</a></li>
+            <li><a href="https://postmarkapp.com/compare/amazon-ses-alternative" class="nav_sub-link">Amazon SES</a></li>
+            <li><a href="https://postmarkapp.com/compare/sparkpost-alternative" class="nav_sub-link">SparkPost</a></li>
+            <li><a href="https://postmarkapp.com/compare/mandrill-alternative" class="nav_sub-link">Mandrill</a></li>
+            <li>
+              <a href="https://postmarkapp.com/compare/resend-alternative" class="nav_sub-link">
+                <span>Resend</span>
+                <span class="nav_label">New</span>
+              </a>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </li>
+  <li class="nav_item">
+    <a href="https://postmarkapp.com/pricing" class="nav_link">Pricing</a>
+  </li>
+  <li class="nav_item nav_item--dropdown nav_item--current">
+    <button class="nav_link js-nav-popup" aria-haspopup="true" aria-expanded="false" data-target=".js-dropdown-resources">Resources</button>
+
+    <div class="nav_dropdown js-dropdown-resources">
+      <div class="nav_dropdown-wrapper">
+        <ul class="nav_list">
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/blog" class="nav_link">
+              <span class="nav_icon nav_icon--blog"></span>
+              <span class="nav_title">Blog</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/developer" class="nav_link">
+              <span class="nav_icon nav_icon--api-docs"></span>
+              <span class="nav_title">API Documentation</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/manual" class="nav_link">
+              <span class="nav_icon nav_icon--manual"></span>
+              <span class="nav_title">Getting Started</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/guides" class="nav_link">
+              <span class="nav_icon nav_icon--guides"></span>
+              <span class="nav_title">Email Guides</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/postmark-express" class="nav_link">
+              <span class="nav_icon nav_icon--comic"></span>
+              <span class="nav_title">Email Comic</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/webinars" class="nav_link">
+              <span class="nav_icon nav_icon--webinars"></span>
+              <span class="nav_title">Webinars</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/videos" class="nav_link">
+              <span class="nav_icon nav_icon--videos"></span>
+              <span class="nav_title">Videos</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/podcast" class="nav_link">
+              <span class="nav_icon nav_icon--podcast"></span>
+              <span class="nav_title">Podcast</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/labs" class="nav_link">
+              <span class="nav_icon nav_icon--labs"></span>
+              <span class="nav_title">Labs</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://dmarcdigests.com" target="_blank" rel="noopener" class="nav_link">
+              <span class="nav_icon nav_icon--dmarc"></span>
+              <span class="nav_title">DMARC Digests</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/glossary" class="nav_link">
+              <span class="nav_icon nav_icon--glossary"></span>
+              <span class="nav_title">Glossary</span>
+            </a>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </li>
+  <li class="nav_item nav_item--dropdown">
+    <button class="nav_link js-nav-popup" aria-haspopup="true" aria-expanded="false" data-target=".js-dropdown-help">Help</button>
+
+    <div class="nav_dropdown js-dropdown-help">
+      <div class="nav_dropdown-wrapper">
+        <ul class="nav_list">
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/support" class="nav_link">
+              <span class="nav_icon nav_icon--support"></span>
+              <span class="nav_title">Support Center</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/contact" class="nav_link">
+              <span class="nav_icon nav_icon--contact"></span>
+              <span class="nav_title">Contact Support</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://postmarkapp.com/talk-to-sales" class="nav_link">
+              <span class="nav_icon nav_icon--contact-sales"></span>
+              <span class="nav_title">Talk to Sales</span>
+            </a>
+          </li>
+          <li class="nav_item">
+            <a href="https://status.postmarkapp.com/" target="_blank" rel="noopener noreferrer" class="nav_link">
+              
+<img src="https://status.postmarkapp.com/badge.svg"
+     class="status-badge status-badge--nav"
+     width="18"
+     height="18"
+     alt=""
+     aria-hidden="true"
+     decoding="async">
+              <span class="nav_title">Status</span>
+            </a>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </li>
+
+  
+      <li class="nav_item nav_item--btn">
+      <a href="https://account.postmarkapp.com/login" id="nav-btn-log-in" class="nav_btn cta-btn ">Log in</a>
+    </li>
+    <li class="nav_item nav_item--btn">
+      <a href="https://account.postmarkapp.com/sign_up"
+         id="nav-btn-signup"
+         class="nav_btn cta-btn cta-btn--default js-signup"
+         data-track="Click"
+         data-category="Signup Button"
+         data-label="Header">Start free trial</a>
+    </li>
+  </ul>
+  
+</nav>
+
+      <div class="nav-mobile_extras">
+                  <a href="https://account.postmarkapp.com/sign_up"
+             class="cta-btn cta-btn--default cta-btn--medium js-signup"
+             data-track="Click"
+             data-category="Signup Button"
+             data-label="Header (Mobile)">Start free trial</a>
+          <p class="nav-mobile_login">Already have an account? <a href="https://account.postmarkapp.com/login">Log in →</a></p>
+              </div>
+    </div>
+
+  </div>
+</header>
+
+<div class="page">
+    <div class="docs-toc docs-toc--mobile">
+  <button type="button" class="docs-search__button docs-search__button--mobile js-open-modal" data-modal="developer-search">
+    <svg class="docs-search__icon" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M7 13C10.3137 13 13 10.3137 13 7C13 3.68629 10.3137 1 7 1C3.68629 1 1 3.68629 1 7C1 10.3137 3.68629 13 7 13Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M15 15L11.5 11.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span class="docs-search__text">Search docs...</span>
+  </button>
+
+  <select>
+    <optgroup label="Overview">
+      <option value="/developer">Introduction</option>
+      <option value="/developer/get-started" >Get started</option>
+    </optgroup>
+    
+    <optgroup label="Integration">
+        <option value="https://postmarkapp.com/developer/integration/official-libraries" >Official libraries</option>
+  
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#typescript" >- TypeScript</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#python-sdk" >- Python SDK</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#rails-gem" >- Rails gem</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#ruby-gem" >- Ruby gem</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#dot-net" >- .NET</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#java" >- Java</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#php" >- PHP</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#postmark-craft-plugin" >- Craft plugin</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#node-js" >- Node.js</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#postmark-cli" >- CLI</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#wordpress" >- WordPress plugin</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#grunt" >- Grunt plugin</option>
+      <option value="https://postmarkapp.com/developer/integration/official-libraries#postmark-zapier-actions" >- Zapier Actions</option>
+    <option value="https://postmarkapp.com/developer/integration/community-libraries" >Community libraries</option>
+  
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#classic-asp" >- Classic ASP</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#clojure" >- Clojure</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#coldfusion" >- ColdFusion</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#django" >- Django</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#drupal-module" >- Drupal module</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#elixir" >- Elixir</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#erlang" >- Erlang</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#google-go" >- Google Go</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#grails-plugin" >- Grails plugin</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#haskell" >- Haskell</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#java" >- Java</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#laravel" >- Laravel</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#magento-extension" >- Magento extension</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#node-js" >- Node.js</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#objective-c" >- Objective-C</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#perl-wwwpostmark" >- Perl</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#pharo-smalltalk" >- Pharo Smalltalk</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#php-5" >- PHP 5</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#powershell-snap-in" >- PowerShell Snap-in</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#python" >- Python</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#scala" >- Scala</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#swift" >- Swift</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#wordpress-plugins" >- WordPress</option>
+      <option value="https://postmarkapp.com/developer/integration/community-libraries#zend" >- Zend</option>
+    <option value="https://postmarkapp.com/developer/integration/other-tools-and-integrations" >Tools and Integrations</option>
+  
+    <option value="https://postmarkapp.com/developer/integration/ai-prompts" >AI Prompts</option>
+  
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#integrate-postmark-with-node-js-express" >- Integrate Postmark with Node.js/Express</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#add-postmark-to-a-rails-application" >- Add Postmark to a Rails application</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#implement-postmark-in-laravel" >- Implement Postmark in Laravel</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#build-a-password-reset-flow-with-postmark" >- Build a password reset flow with Postmark</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#send-batch-notifications-with-failure-handling" >- Send batch notifications with failure handling</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#handle-delivery-and-bounce-webhooks" >- Handle delivery and bounce webhooks</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#set-up-email-notifications-for-user-actions" >- Set up email notifications for user actions</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#send-a-receipt-with-templates" >- Send a receipt with templates</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#handle-inbound-email-with-webhooks" >- Handle inbound email with webhooks</option>
+      <option value="https://postmarkapp.com/developer/integration/ai-prompts#integrate-with-better-auth" >- Integrate with Better Auth</option>
+      </optgroup>
+
+    <optgroup label="User guide">
+        <option value="https://postmarkapp.com/developer/user-guide/send-email-with-api" >Sending email with API</option>
+  
+      <option value="https://postmarkapp.com/developer/user-guide/send-email-with-api/send-a-single-email" >- Send a single email</option>
+      <option value="https://postmarkapp.com/developer/user-guide/send-email-with-api/batch-emails" >- Send batch emails</option>
+    <option value="https://postmarkapp.com/developer/user-guide/send-email-with-smtp" >Sending email with SMTP</option>
+  
+    <option value="https://postmarkapp.com/developer/user-guide/ip-allowlisting" >IP Allowlisting</option>
+  
+    <option value="https://postmarkapp.com/developer/user-guide/inbound" >Processing email</option>
+  
+      <option value="https://postmarkapp.com/developer/user-guide/inbound/configure-an-inbound-server" >- Configure an inbound server</option>
+      <option value="https://postmarkapp.com/developer/user-guide/inbound/inbound-domain-forwarding" >- Inbound domain forwarding</option>
+      <option value="https://postmarkapp.com/developer/user-guide/inbound/parse-an-email" >- Parse an email</option>
+      <option value="https://postmarkapp.com/developer/user-guide/inbound/configure-inbound-blocking" >- Configure inbound blocking</option>
+      <option value="https://postmarkapp.com/developer/user-guide/inbound/sample-inbound-workflow" >- Sample inbound workflow</option>
+    <option value="https://postmarkapp.com/developer/user-guide/tracking-opens" >Tracking opens</option>
+  
+      <option value="https://postmarkapp.com/developer/user-guide/tracking-opens/tracking-opens-per-message-stream" >- Tracking opens per Server</option>
+      <option value="https://postmarkapp.com/developer/user-guide/tracking-opens/tracking-opens-per-email" >- Tracking opens per email</option>
+      <option value="https://postmarkapp.com/developer/user-guide/tracking-opens/message-opens-api" selected>- Message opens API</option>
+    <option value="https://postmarkapp.com/developer/user-guide/tracking-links" >Tracking links</option>
+  
+    <option value="https://postmarkapp.com/developer/user-guide/managing-your-account" >Managing your account</option>
+  
+      <option value="https://postmarkapp.com/developer/user-guide/managing-your-account/managing-sender-signatures" >- Managing sender signatures</option>
+      <option value="https://postmarkapp.com/developer/user-guide/managing-your-account/managing-servers" >- Managing servers</option>
+    <option value="https://postmarkapp.com/developer/user-guide/sandbox-mode" >Sandbox mode</option>
+  
+      <option value="https://postmarkapp.com/developer/user-guide/sandbox-mode/server-sandbox-mode" >- Server sandbox mode</option>
+      <option value="https://postmarkapp.com/developer/user-guide/sandbox-mode/generate-fake-bounces" >- Generate fake bounces</option>
+      </optgroup>
+
+    <optgroup label="API reference">
+        <option value="https://postmarkapp.com/developer/api/overview" >Overview</option>
+  
+      <option value="https://postmarkapp.com/developer/api/overview#endpoint-url" >- Endpoint URL</option>
+      <option value="https://postmarkapp.com/developer/api/overview#authentication" >- Authentication</option>
+      <option value="https://postmarkapp.com/developer/api/overview#response-codes" >- HTTP response codes</option>
+      <option value="https://postmarkapp.com/developer/api/overview#error-codes" >- API error codes</option>
+    <option value="https://postmarkapp.com/developer/api/email-api" >Email</option>
+  
+      <option value="https://postmarkapp.com/developer/api/email-api#send-a-single-email" >- Send a single email</option>
+      <option value="https://postmarkapp.com/developer/api/email-api#send-batch-emails" >- Send batch emails</option>
+    <option value="https://postmarkapp.com/developer/api/bulk-email" >Bulk</option>
+  
+      <option value="https://postmarkapp.com/developer/api/bulk-email#send-bulk-emails" >- Send bulk emails</option>
+      <option value="https://postmarkapp.com/developer/api/bulk-email#get-a-bulk-send-status" >- Get the status/details of a bulk API request</option>
+      <option value="https://postmarkapp.com/developer/api/bulk-email#list-bulk-api-requests" >- List bulk API requests</option>
+      <option value="https://postmarkapp.com/developer/api/bulk-email#error-responses" >- Error responses</option>
+    <option value="https://postmarkapp.com/developer/api/bounce-api" >Bounce</option>
+  
+      <option value="https://postmarkapp.com/developer/api/bounce-api#delivery-stats" >- Get delivery stats</option>
+      <option value="https://postmarkapp.com/developer/api/bounce-api#bounces" >- Get bounces</option>
+      <option value="https://postmarkapp.com/developer/api/bounce-api#single-bounce" >- Get a single bounce</option>
+      <option value="https://postmarkapp.com/developer/api/bounce-api#bounce-dump" >- Get bounce dump</option>
+      <option value="https://postmarkapp.com/developer/api/bounce-api#activate-bounce" >- Activate a bounce</option>
+      <option value="https://postmarkapp.com/developer/api/bounce-api#bounce-types" >- Bounce types</option>
+      <option value="https://postmarkapp.com/developer/api/bounce-api#rebound-javascript-snippet-api" >- Rebound</option>
+    <option value="https://postmarkapp.com/developer/api/templates-api" >Templates</option>
+  
+      <option value="https://postmarkapp.com/developer/api/templates-api#email-with-template" >- Send email with template</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#send-batch-with-templates" >- Send batch with templates</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#send-a-receipt-with-templates" >- Send a receipt with templates</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#push-templates" >- Push templates to another server</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#get-template" >- Get a template</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#create-template" >- Create a template</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#edit-template" >- Edit a template</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#list-templates" >- List templates</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#delete-template" >- Delete a template</option>
+      <option value="https://postmarkapp.com/developer/api/templates-api#validate-template" >- Validate a template</option>
+    <option value="https://postmarkapp.com/developer/api/server-api" >Server</option>
+  
+      <option value="https://postmarkapp.com/developer/api/server-api#get-server" >- Get the server</option>
+      <option value="https://postmarkapp.com/developer/api/server-api#edit-server" >- Edit the server</option>
+    <option value="https://postmarkapp.com/developer/api/servers-api" >Servers</option>
+  
+      <option value="https://postmarkapp.com/developer/api/servers-api#get-server" >- Get a server</option>
+      <option value="https://postmarkapp.com/developer/api/servers-api#create-server" >- Create a server</option>
+      <option value="https://postmarkapp.com/developer/api/servers-api#edit-server" >- Edit a server</option>
+      <option value="https://postmarkapp.com/developer/api/servers-api#list-servers" >- List servers</option>
+      <option value="https://postmarkapp.com/developer/api/servers-api#delete-server" >- Delete a server</option>
+    <option value="https://postmarkapp.com/developer/api/message-streams-api" >Message Streams</option>
+  
+      <option value="https://postmarkapp.com/developer/api/message-streams-api#list-message-streams" >- List message streams</option>
+      <option value="https://postmarkapp.com/developer/api/message-streams-api#get-a-message-stream" >- Get a message stream</option>
+      <option value="https://postmarkapp.com/developer/api/message-streams-api#edit-a-message-stream" >- Edit a message stream</option>
+      <option value="https://postmarkapp.com/developer/api/message-streams-api#create-a-message-stream" >- Create a message stream</option>
+      <option value="https://postmarkapp.com/developer/api/message-streams-api#archive-a-message-stream" >- Archive a message stream</option>
+      <option value="https://postmarkapp.com/developer/api/message-streams-api#unarchive-a-stream" >- Unarchive a message stream</option>
+    <option value="https://postmarkapp.com/developer/api/messages-api" >Messages</option>
+  
+      <option value="https://postmarkapp.com/developer/api/messages-api#outbound-message-search" >- Outbound message search</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#outbound-message-details" >- Outbound message details</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#outbound-message-dump" >- Outbound message dump</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#inbound-message-search" >- Inbound message search</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#inbound-message-details" >- Inbound message details</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#inbound-message-bypass" >- Bypass rules for a blocked inbound message</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#inbound-message-retry" >- Retry a failed inbound message for processing</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#message-opens" >- Message opens</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#opens-for-message" >- Opens for a single message</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#message-clicks" >- Message clicks</option>
+      <option value="https://postmarkapp.com/developer/api/messages-api#clicks-for-message" >- Clicks for a single message</option>
+    <option value="https://postmarkapp.com/developer/api/domains-api" >Domains</option>
+  
+      <option value="https://postmarkapp.com/developer/api/domains-api#list-domains" >- List domains</option>
+      <option value="https://postmarkapp.com/developer/api/domains-api#domain" >- Get domain details</option>
+      <option value="https://postmarkapp.com/developer/api/domains-api#create-domain" >- Create domain</option>
+      <option value="https://postmarkapp.com/developer/api/domains-api#edit-domain" >- Edit domain</option>
+      <option value="https://postmarkapp.com/developer/api/domains-api#delete-domain" >- Delete domain</option>
+      <option value="https://postmarkapp.com/developer/api/domains-api#domains-verify-dkim" >- Verify DKIM</option>
+      <option value="https://postmarkapp.com/developer/api/domains-api#domains-verify-return-path" >- Verify Return-Path</option>
+      <option value="https://postmarkapp.com/developer/api/domains-api#verify-spf" >- Verify an SPF record</option>
+      <option value="https://postmarkapp.com/developer/api/domains-api#rotate-dkim" >- Rotate DKIM keys</option>
+    <option value="https://postmarkapp.com/developer/api/signatures-api" >Sender signatures</option>
+  
+      <option value="https://postmarkapp.com/developer/api/signatures-api#list-sender-signatures" >- List sender signatures</option>
+      <option value="https://postmarkapp.com/developer/api/signatures-api#sender-signature" >- Get sender signature</option>
+      <option value="https://postmarkapp.com/developer/api/signatures-api#create-signature" >- Create a signature</option>
+      <option value="https://postmarkapp.com/developer/api/signatures-api#edit-signature" >- Edit a signature</option>
+      <option value="https://postmarkapp.com/developer/api/signatures-api#delete-signature" >- Delete a signature</option>
+      <option value="https://postmarkapp.com/developer/api/signatures-api#resend-confirmation" >- Resend a confirmation</option>
+      <option value="https://postmarkapp.com/developer/api/signatures-api#verify-spf" >- Verify an SPF record</option>
+      <option value="https://postmarkapp.com/developer/api/signatures-api#request-dkim" >- Request a new DKIM</option>
+    <option value="https://postmarkapp.com/developer/api/stats-api" >Stats</option>
+  
+      <option value="https://postmarkapp.com/developer/api/stats-api#overview" >- Get outbound overview</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#sent-counts" >- Get sent counts</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#bounce-counts" >- Get bounce counts</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#spam-complaints" >- Get spam complaints</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#email-tracked-count" >- Get tracked email counts</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#email-open-counts" >- Get email open counts</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#email-platform-usage" >- Get email platform usage</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#email-client-usage" >- Get email client usage</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#click-counts" >- Get click counts</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#browser-usage" >- Get browser usage</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#browser-platform-usage" >- Get browser platform usage</option>
+      <option value="https://postmarkapp.com/developer/api/stats-api#click-location" >- Get click location</option>
+    <option value="https://postmarkapp.com/developer/api/inbound-rules-triggers-api" >Triggers: Inbound rules</option>
+  
+      <option value="https://postmarkapp.com/developer/api/inbound-rules-triggers-api#list-triggers" >- List inbound rule triggers</option>
+      <option value="https://postmarkapp.com/developer/api/inbound-rules-triggers-api#create-trigger" >- Create an inbound rule trigger</option>
+      <option value="https://postmarkapp.com/developer/api/inbound-rules-triggers-api#delete-single-trigger" >- Delete a single trigger</option>
+    <option value="https://postmarkapp.com/developer/api/webhooks-api" >Webhooks</option>
+  
+      <option value="https://postmarkapp.com/developer/api/webhooks-api#list-webhooks" >- List webhooks</option>
+      <option value="https://postmarkapp.com/developer/api/webhooks-api#get-a-webhook" >- Get a webhook</option>
+      <option value="https://postmarkapp.com/developer/api/webhooks-api#create-a-webhook" >- Create a webhook</option>
+      <option value="https://postmarkapp.com/developer/api/webhooks-api#edit-a-webhook" >- Edit a webhook</option>
+      <option value="https://postmarkapp.com/developer/api/webhooks-api#verify-a-webhook" >- Verify a webhook</option>
+      <option value="https://postmarkapp.com/developer/api/webhooks-api#delete-a-webhook" >- Delete a webhook</option>
+      <option value="https://postmarkapp.com/developer/api/webhooks-api#get-webhook-statistics" >- Get webhook statistics</option>
+    <option value="https://postmarkapp.com/developer/api/suppressions-api" >Suppressions</option>
+  
+      <option value="https://postmarkapp.com/developer/api/suppressions-api#suppression-dump" >- Suppression dump</option>
+      <option value="https://postmarkapp.com/developer/api/suppressions-api#create-a-suppression" >- Create a Suppression</option>
+      <option value="https://postmarkapp.com/developer/api/suppressions-api#delete-a-suppression" >- Delete a Suppression</option>
+    <option value="https://postmarkapp.com/developer/api/data-removals-api" >Data Removal</option>
+  
+      <option value="https://postmarkapp.com/developer/api/data-removals-api#create-a-data-removal-request" >- Create a Data Removal request</option>
+      <option value="https://postmarkapp.com/developer/api/data-removals-api#check-a-data-removal-request-status" >- Check a Data Removal request status</option>
+      </optgroup>
+
+    <optgroup label="Webhooks">
+        <option value="https://postmarkapp.com/developer/webhooks/webhooks-overview" >Webhooks overview</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/webhooks-overview#what-is-a-webhook" >- What is a webhook?</option>
+      <option value="https://postmarkapp.com/developer/webhooks/webhooks-overview#verifying-your-webhook" >- Verifying your webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/webhooks-overview#protecting-your-webhook" >- Protecting your webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/webhooks-overview#handle-delivery-and-bounce-events" >- Handle delivery and bounce events</option>
+      <option value="https://postmarkapp.com/developer/webhooks/webhooks-overview#testing-your-webhook" >- Testing your webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/webhooks-overview#retries" >- Retry attempts</option>
+      <option value="https://postmarkapp.com/developer/webhooks/webhooks-overview#webhook-health-notifications" >- Webhook health notifications</option>
+    <option value="https://postmarkapp.com/developer/webhooks/delivery-webhook" >Delivery webhook</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/delivery-webhook#what-is-a-delivery-webhook" >- What is a delivery webhook?</option>
+      <option value="https://postmarkapp.com/developer/webhooks/delivery-webhook#set-the-webhook-url" >- create webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/delivery-webhook#delivery-webhook-data" >- event data</option>
+      <option value="https://postmarkapp.com/developer/webhooks/delivery-webhook#testing-with-curl" >- Testing events</option>
+      <option value="https://postmarkapp.com/developer/webhooks/delivery-webhook#typescript-handle-delivery-events" >- code examples</option>
+    <option value="https://postmarkapp.com/developer/webhooks/bounce-webhook" >Bounce webhook</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/bounce-webhook#what-is-a-bounce-webhook" >- What is a bounce webhook?</option>
+      <option value="https://postmarkapp.com/developer/webhooks/bounce-webhook#set-the-webhook-url" >- create webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/bounce-webhook#bounce-webhook-data" >- Event data</option>
+      <option value="https://postmarkapp.com/developer/webhooks/bounce-webhook#testing-with-curl" >- Testing with curl</option>
+      <option value="https://postmarkapp.com/developer/webhooks/bounce-webhook#typescript-handle-bounce-events" >- Code examples</option>
+    <option value="https://postmarkapp.com/developer/webhooks/spam-complaint-webhook" >Spam complaint webhook</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/spam-complaint-webhook#what-is-a-spam-complaint" >- What is a spam complaint webhook?</option>
+      <option value="https://postmarkapp.com/developer/webhooks/spam-complaint-webhook#set-the-webhook-url" >- create webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/spam-complaint-webhook#spam-complaint-webhook-data" >- Event data</option>
+      <option value="https://postmarkapp.com/developer/webhooks/spam-complaint-webhook#testing-the-spam-complaint-webhook-with-curl" >- Testing events</option>
+    <option value="https://postmarkapp.com/developer/webhooks/open-tracking-webhook" >Open tracking webhook</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/open-tracking-webhook#what-is-an-open-webhook" >- What is an open webhook?</option>
+      <option value="https://postmarkapp.com/developer/webhooks/open-tracking-webhook#set-the-webhook-url" >- create webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/open-tracking-webhook#open-webhook-data" >- event data</option>
+      <option value="https://postmarkapp.com/developer/webhooks/open-tracking-webhook#testing-with-curl" >- testing events</option>
+    <option value="https://postmarkapp.com/developer/webhooks/click-webhook" >Click webhook</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/click-webhook#what-is-a-click-webhook" >- What is a click webhook?</option>
+      <option value="https://postmarkapp.com/developer/webhooks/click-webhook#set-the-webhook-url" >- create webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/click-webhook#click-webhook-data" >- event data</option>
+      <option value="https://postmarkapp.com/developer/webhooks/click-webhook#testing-with-curl" >- testing events</option>
+    <option value="https://postmarkapp.com/developer/webhooks/subscription-change-webhook" >Subscription change webhook</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/subscription-change-webhook#what-is-a-subscription-change" >- What is a subscription change?</option>
+      <option value="https://postmarkapp.com/developer/webhooks/subscription-change-webhook#set-the-subscription-change-webhook-url" >- create webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/subscription-change-webhook#subscription-change-webhook-data" >- event data</option>
+      <option value="https://postmarkapp.com/developer/webhooks/subscription-change-webhook#testing-the-subscription-change-webhook-with-curl" >- testing events</option>
+    <option value="https://postmarkapp.com/developer/webhooks/inbound-webhook" >Inbound webhook</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/inbound-webhook#what-is-an-inbound-webhook" >- What is an inbound webhook?</option>
+      <option value="https://postmarkapp.com/developer/webhooks/inbound-webhook#set-the-webhook-url" >- create webhook</option>
+      <option value="https://postmarkapp.com/developer/webhooks/inbound-webhook#inbound-webhook-data" >- event data</option>
+      <option value="https://postmarkapp.com/developer/webhooks/inbound-webhook#testing-with-curl" >- testing events</option>
+      <option value="https://postmarkapp.com/developer/webhooks/inbound-webhook#errors-and-retries" >- Errors and retries</option>
+    <option value="https://postmarkapp.com/developer/webhooks/smtp-api-error" >SMTP API Error</option>
+  
+      <option value="https://postmarkapp.com/developer/webhooks/smtp-api-error#what-is-an-smtp-api-error" >- What is an SMTP API Error</option>
+      <option value="https://postmarkapp.com/developer/webhooks/smtp-api-error#set-smtp-api-errors-for-a-server" >- Set SMTP API Errors for a Server</option>
+      <option value="https://postmarkapp.com/developer/webhooks/smtp-api-error#smtpi-api-error-data" >- SMTP API Error Data</option>
+      <option value="https://postmarkapp.com/developer/webhooks/smtp-api-error#testing-the-smtp-api-error" >- Testing the SMTP API Error</option>
+      <option value="https://postmarkapp.com/developer/webhooks/smtp-api-error#how-can-you-use-smtp-api-error" >- How can you use SMTP API Error</option>
+      </optgroup>
+  </select>
+</div>
+    <div class="docs-layout">
+      <section id="toc" class="docs-toc docs-toc--desktop">
+  <div class="docs-search">
+    <button type="button" class="docs-search__button js-open-modal" data-modal="developer-search">
+      <svg class="docs-search__icon" width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path d="M7 13C10.3137 13 13 10.3137 13 7C13 3.68629 10.3137 1 7 1C3.68629 1 1 3.68629 1 7C1 10.3137 3.68629 13 7 13Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M15 15L11.5 11.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span class="docs-search__text">Search docs...</span>
+      <kbd class="docs-search__kbd">⌘K</kbd>
+    </button>
+  </div>
+
+    <h3>Overview</h3>
+  <ul>
+    <li >
+      <a href="/developer">Introduction</a>
+    </li>
+    <li >
+      <a href="/developer/get-started">Get started</a>
+    </li>
+  </ul>
+
+  <h3>Integration</h3>
+  <ul>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/integration/official-libraries">
+        Official libraries
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/integration/community-libraries">
+        Community libraries
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/integration/other-tools-and-integrations">
+        Tools and Integrations
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/integration/ai-prompts">
+        AI Prompts
+      </a>
+          </li>
+  </ul>
+
+  <h3>User guide</h3>
+  <ul>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/user-guide/send-email-with-api">
+        Sending email with API
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/user-guide/send-email-with-smtp">
+        Sending email with SMTP
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/user-guide/ip-allowlisting">
+        IP Allowlisting
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/user-guide/inbound">
+        Processing email
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/user-guide/tracking-opens">
+        Tracking opens
+      </a>
+              <ul>
+                      <li class="">
+              <a href="https://postmarkapp.com/developer/user-guide/tracking-opens/tracking-opens-per-message-stream">
+                Tracking opens per Server
+                              </a>
+            </li>
+                      <li class="">
+              <a href="https://postmarkapp.com/developer/user-guide/tracking-opens/tracking-opens-per-email">
+                Tracking opens per email
+                              </a>
+            </li>
+                      <li class="active">
+              <a href="https://postmarkapp.com/developer/user-guide/tracking-opens/message-opens-api">
+                Message opens API
+                              </a>
+            </li>
+                  </ul>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/user-guide/tracking-links">
+        Tracking links
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/user-guide/managing-your-account">
+        Managing your account
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/user-guide/sandbox-mode">
+        Sandbox mode
+      </a>
+          </li>
+  </ul>
+
+  <h3>API reference</h3>
+  <ul>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/overview">
+        Overview
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/email-api">
+        Email
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/bulk-email">
+        Bulk
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/bounce-api">
+        Bounce
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/templates-api">
+        Templates
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/server-api">
+        Server
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/servers-api">
+        Servers
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/message-streams-api">
+        Message Streams
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/messages-api">
+        Messages
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/domains-api">
+        Domains
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/signatures-api">
+        Sender signatures
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/stats-api">
+        Stats
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/inbound-rules-triggers-api">
+        Triggers: Inbound rules
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/webhooks-api">
+        Webhooks
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/suppressions-api">
+        Suppressions
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/api/data-removals-api">
+        Data Removal
+      </a>
+          </li>
+  </ul>
+
+  <h3>Webhooks</h3>
+  <ul>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/webhooks-overview">
+        Webhooks overview
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/delivery-webhook">
+        Delivery webhook
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/bounce-webhook">
+        Bounce webhook
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/spam-complaint-webhook">
+        Spam complaint webhook
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/open-tracking-webhook">
+        Open tracking webhook
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/click-webhook">
+        Click webhook
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/subscription-change-webhook">
+        Subscription change webhook
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/inbound-webhook">
+        Inbound webhook
+      </a>
+          </li>
+      <li class="">
+      <a href="https://postmarkapp.com/developer/webhooks/smtp-api-error">
+        SMTP API Error
+      </a>
+          </li>
+  </ul>
+</section>
+
+      <div class="docs-layout__main">
+        
+      
+<section class="docs-content">
+  <div class="example-sidebar"></div>
+
+  <!-- Docs Section -->
+  <div class="docs-section docs-section--title">
+    <div class="docs-description">
+      <h1>Message opens API</h1>
+      
+    </div>
+  </div>
+  <!-- End Docs Section -->
+
+
+    
+
+    
+          
+<!-- Docs Section -->
+<div id="search-message-opens" class="docs-section " data-docs-entry="3381">
+    
+
+  <!-- Begin Row -->
+  <div class="docs-row docs-row--compact">
+    <div class="docs-description">
+      <!-- Section title with API Explorer and anchor links -->
+      <h3>
+        Search message opens
+                  <!-- API Explorer Button -->
+          <a href="https://postmarkapp.com/api-explorer?api-type=server#!/Messages_API/searchOpensForOutboundMessages" target="_blank" class="btn-try">Try &rarr;</a>
+                <!-- Anchor Link -->
+        <a class="content-anchor" href="#search-message-opens" title="Link to Search message opens">#</a>
+      </h3>
+
+      <!-- Early Access Callout -->
+      
+      
+    </div>
+  </div>
+
+  <div class="docs-example is-faded">
+    <!-- API Endpoint Information -->
+    <div class="api-info">
+      <span class="badge b-get">get</span>
+      <h3>/messages/outbound/opens</h3>
+    </div>
+  </div>
+
+  <!-- Developer Docs Matrix Blocks -->
+  
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+        <p>Query message opens according to the specified input criteria. Opens are sorted by ReceivedAt in descending order. Open events are retained for your retention period, which is 45 days&nbsp;by default&nbsp;(and <a href="https://postmarkapp.com/support/article/how-does-the-retention-add-on-work">retention can be customized</a> from 7 to 365 days). Events older than your retention period&nbsp;will not be available via the API.</p>
+  </div>
+    <div class="docs-example docs-example--standalone is-faded">
+          <h4>Example request with curl</h4>      <pre><code class="bash">curl &quot;https://api.postmarkapp.com/messages/outbound/opens?recipient=john.doe@yahoo.com&amp;tag=welcome-user&amp;count=25&amp;offset=0&quot; \
+  -X GET \
+  -H &quot;Accept: application/json&quot; \
+  -H &quot;X-Postmark-Server-Token: server token&quot;</code></pre>
+      </div>
+  </div>
+<!-- End Row -->
+  
+
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+    <h4>Authentication headers</h4>    <p>Message opens belong to servers, which means that requests for message opens should use the&nbsp;<code>X-Postmark-Server-Token</code>&nbsp;header for authentication and authorization.</p>
+<p>The header name and value are case insensitive. Should you execute the request with wrong or missing headers, you will receive an HTTP response with a status code of 401 (Unauthorized).</p>
+  </div>
+    <div class="docs-example  is-faded">
+          <h4>Example header</h4>      <pre><code class="bash">X-Postmark-Server-Token: server token</code></pre>
+      </div>
+  </div>
+<!-- End Row -->
+  
+
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+    <h4>Querystring parameters</h4>
+
+    <table class="params">
+            <tr>
+        <th>count</th>
+        <td>
+                    <span class="badge b-req">required</span><br>          <p>Limit the number of message opens to return per request, max of 500.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>offset</th>
+        <td>
+                    <span class="badge b-req">required</span><br>          <p>Specify the number of messages to skip.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>recipient</th>
+        <td>
+                              <p>Filter by the value of the To, Cc, or Bcc fields.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>tag</th>
+        <td>
+                              <p>Filter by tag.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>client_name</th>
+        <td>
+                              <p>Filter by the client name, i.e. Outlook, Gmail.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>client_company</th>
+        <td>
+                              <p>Filter by the client company, i.e. Microsoft, Apple, Google.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>client_family</th>
+        <td>
+                              <p>Filter by the client family, i.e. OS X, Chrome.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>os_name</th>
+        <td>
+                              <p>Filter by the full OS name and specific version, i.e. OS X 10.9 Mavericks, Windows 7.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>os_family</th>
+        <td>
+                              <p>Filter by the kind of OS used without specific version, i.e. OS X, Windows.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>os_company</th>
+        <td>
+                              <p>Filter by the company which produced the OS, i.e. Apple Computer, Inc., Microsoft Corporation.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>platform</th>
+        <td>
+                              <p>Filter by the platform, i.e. webmail, desktop, mobile.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>country</th>
+        <td>
+                              <p>Filter by the country messages were opened in, i.e. Denmark, Russia.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>region</th>
+        <td>
+                              <p>Filter by the full name of region messages were opened in, i.e. Hauts-de-Seine, Pennsylvania.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>city</th>
+        <td>
+                              <p>Filter by the full name of city messages were opened in, i.e. Minneapolis, Philadelphia.</p>
+
+        </td>
+      </tr>
+          </table>
+
+  </div>
+  </div>
+<!-- End Row -->
+  
+
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+    <h4>Response</h4>
+    <p>If all goes well, you will get back a JSON document in the same format as the example.</p>
+<h5>Consistent fields</h5>
+<p>These fields will always be returned.</p>
+
+    <table class="params params--with-type">
+            <tr>
+        <th>TotalCount</th>
+        <td>integer</td>
+        <td>
+                    <p>Indicates how many opens match the search criteria you specified. This can be more than what is fetched by a single call.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>Opens</th>
+        <td>array</td>
+        <td>
+                    <p>Contains an array of objects that each represent a single email open. Note that an open is unique to a recipient, so if the same message was sent to two recipients and both of them opened it, that will be represented by two entries in this array.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>FirstOpen</th>
+        <td>boolean</td>
+        <td>
+                    <p>Indicates if the open was first open for the unique combination of email and recipient. Any subsequent opens of the same email by the same recipient will show false in this field. Postmark only saves first opens to its store, while all opens are available via Open webhooks.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>UserAgent</th>
+        <td>string</td>
+        <td>
+                    <p>Contains the full user-agent header passed by the client software to Postmark. Postmark will fill in the Platform Client and OS fields based on this.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>MessageID</th>
+        <td>string</td>
+        <td>
+                    <p>Contains the unique ID of an email.</p>
+
+        </td>
+      </tr>
+          </table>
+
+  </div>
+    <div class="docs-example is-faded">
+    <h4>Example response</h4>
+    <pre><code class="json">HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  &quot;TotalCount&quot;: 1,
+  &quot;Opens&quot;: [
+    {
+      &quot;FirstOpen&quot;: true,
+      &quot;Client&quot;: {
+        &quot;Name&quot;: &quot;Chrome 34.0.1847.131&quot;,
+        &quot;Company&quot;: &quot;Google Inc.&quot;,
+        &quot;Family&quot;: &quot;Chrome&quot;
+      },
+      &quot;OS&quot;: {
+        &quot;Name&quot;: &quot;OS X 10.7 Lion&quot;,
+        &quot;Company&quot;: &quot;Apple Computer, Inc.&quot;,
+        &quot;Family&quot;: &quot;OS X&quot;
+      },
+      &quot;Platform&quot;: &quot;WebMail&quot;,
+      &quot;UserAgent&quot;: &quot;Mozilla/5.0 (Macintosh; Intel Mac OS X 10_7_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/34.0.1847.131 Safari/537.36&quot;,
+      &quot;Geo&quot;: {
+        &quot;City&quot;: &quot;Chicago&quot;,
+        &quot;Zip&quot;: &quot;60604&quot;,
+        &quot;Region&quot;: &quot;Illinois&quot;,
+        &quot;RegionISOCode&quot;: &quot;IL&quot;,
+        &quot;Country&quot;: &quot;United States&quot;,
+        &quot;CountryISOCode&quot;: &quot;US&quot;,
+        &quot;IP&quot;: &quot;50.31.208.163&quot;,
+        &quot;Coords&quot;: &quot;41.8776,-87.6272&quot;
+      },
+      &quot;MessageID&quot;: &quot;927e56d4-dc66-4070-bbf0-1db76c2ae14b&quot;,
+      &quot;ReceivedAt&quot;: &quot;2014-04-30T05:04:23.8768746-04:00&quot;,
+      &quot;Tag&quot;: &quot;welcome-user&quot;,
+      &quot;Recipient&quot;: &quot;john.doe@yahoo.com&quot;
+    }
+  ]
+}</code></pre>
+  </div>
+  </div>
+<!-- End Row -->
+  
+
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+    <h4>Additional Fields</h4>
+    <p>When reading the resulting JSON, please allow for any of the following fields to be missing. If Postmark could not obtain that part of the information, the field will not be present in the resulting JSON.</p>
+
+    <table class="params params--with-type">
+            <tr>
+        <th>Client</th>
+        <td>object</td>
+        <td>
+                    <p>Contains the email client (or browser) used to open the email. Name companyand familyare described in the parameters specification for this endpoint.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>OS</th>
+        <td>object</td>
+        <td>
+                    <p>Contains the operating system used to open the email.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>Platform</th>
+        <td>string</td>
+        <td>
+                    <p>Contains what platform was used to open the email, i.e. WebMail, Desktop, Mobile, Unknown.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>Geo</th>
+        <td>object</td>
+        <td>
+                    <p>Contains IP of the recipient’s machine where the email was opened and the information based on that IP - Coords and Country, Region, City, and Zip.</p>
+
+        </td>
+      </tr>
+          </table>
+
+  </div>
+  </div>
+<!-- End Row -->
+  
+
+  <!-- Pagination (if applicable) -->
+  
+</div>
+<!-- End Docs Section -->
+    
+  
+          
+<!-- Docs Section -->
+<div id="opens-for-a-single-message" class="docs-section " data-docs-entry="3387">
+    
+
+  <!-- Begin Row -->
+  <div class="docs-row docs-row--compact">
+    <div class="docs-description">
+      <!-- Section title with API Explorer and anchor links -->
+      <h3>
+        Opens for a single message
+                  <!-- API Explorer Button -->
+          <a href="https://postmarkapp.com/api-explorer?api-type=server#!/Messages_API/getClicksForSingleOutboundMessage" target="_blank" class="btn-try">Try &rarr;</a>
+                <!-- Anchor Link -->
+        <a class="content-anchor" href="#opens-for-a-single-message" title="Link to Opens for a single message">#</a>
+      </h3>
+
+      <!-- Early Access Callout -->
+      
+      
+    </div>
+  </div>
+
+  <div class="docs-example is-faded">
+    <!-- API Endpoint Information -->
+    <div class="api-info">
+      <span class="badge b-get">get</span>
+      <h3>/messages/outbound/opens/{messageid}</h3>
+    </div>
+  </div>
+
+  <!-- Developer Docs Matrix Blocks -->
+  
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+        <p>Fetches all opens that occurred for a specified message. Opens are sorted by&nbsp;<code>ReceivedAt</code> in descending order.</p>
+  </div>
+    <div class="docs-example docs-example--standalone is-faded">
+          <h4>Example request with curl</h4>      <pre><code class="bash">curl &quot;https://api.postmarkapp.com/messages/outbound/opens/:messageid?count=10&amp;offset=0&quot; \
+  -X GET \
+  -H &quot;Accept: application/json&quot; \
+  -H &quot;X-Postmark-Server-Token: server token&quot;</code></pre>
+      </div>
+  </div>
+<!-- End Row -->
+  
+
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+    <h4>Authentication headers</h4>    <p>Message opens belong to servers, which means that requests for message opens should use the&nbsp;<code>X-Postmark-Server-Token</code>&nbsp;header for authentication and authorization.</p>
+<p>The header name and value are case insensitive. Should you execute the request with wrong or missing headers, you will receive an HTTP response with a status code of 401 (Unauthorized).</p>
+  </div>
+    <div class="docs-example  is-faded">
+          <h4>Example header</h4>      <pre><code class="bash">X-Postmark-Server-Token: server token</code></pre>
+      </div>
+  </div>
+<!-- End Row -->
+  
+
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+    <h4>Querystring parameters</h4>
+
+    <table class="params">
+            <tr>
+        <th>count</th>
+        <td>
+                    <span class="badge b-req">required</span><br>          <p>Limit the number of message opens to return per request, max of 500.</p>
+
+        </td>
+      </tr>
+            <tr>
+        <th>offset</th>
+        <td>
+                    <span class="badge b-req">required</span><br>          <p>Specify the number of messages to skip.</p>
+
+        </td>
+      </tr>
+          </table>
+
+  </div>
+  </div>
+<!-- End Row -->
+  
+
+      <!-- Begin Row -->
+<div class="docs-row">
+  <div class="docs-description">
+    <p>This response format is identical to the search opens call above. Check out the&nbsp;<a href="/developer/api/messages-api">Messages API reference</a>&nbsp;for all the details about this endpoint.</p>
+  </div>
+</div>
+<!-- End Row -->
+  
+
+  <!-- Pagination (if applicable) -->
+      <div class="docs-row">
+      <div class="docs-description">
+        <nav class="docs-nav">
+
+      <a href="https://postmarkapp.com/developer/user-guide/tracking-opens/tracking-opens-per-email" class="prev">← Tracking opens per email</a>
+  
+  
+</nav>
+      </div>
+    </div>
+  
+</div>
+<!-- End Docs Section -->
+    
+  
+</section>
+  
+
+                <footer class="docs-footer">
+          <div class="u-grid u-grid--full u-grid--1of3-at-large footer_lower">
+  <div class="u-grid-cell">
+    <div class="footer_ac">
+      Made with <span class="footer_love">♥</span> at <a href="https://www.activecampaign.com?utm_source=postmark&utm_medium=referral&utm_campaign=postmark_web&utm_content=postmark_footer" class="footer_ac-logo" target="_blank" rel="noopener">ActiveCampaign</a></a>
+    </div>
+  </div>
+  <div class="u-grid-cell u-grid-cell--2of3">
+    <div class="nav nav--legal">
+      <ul class="nav_list nav_list--legal">
+        <li class="nav_item">
+          <a href="https://www.activecampaign.com/legal/privacy-policy" target="_blank" class="nav_link">Privacy Policy &#x2197;</a>
+        </li>
+        <li class="nav_item">
+          <a href="https://postmarkapp.com/terms-of-service" class="nav_link">Terms of Service</a>
+        </li>
+        <li class="nav_item">
+          <a href="https://postmarkapp.com/eu-privacy" class="nav_link">EU Data Protection</a>
+        </li>
+        <li class="nav_item">
+          <a href="https://postmarkapp.com/cookie-policy" class="nav_link">Cookie Policy</a>
+        </li>
+        <li class="nav_item">
+          <!-- OneTrust cookies settings button start -->
+          <button id="ot-sdk-btn" class="ot-sdk-show-settings">Cookie settings</button>
+          <!-- OneTrust cookies settings button end -->
+        </li>
+        <li class="nav_item">&copy; ActiveCampaign, <abbr>LLC</abbr>, 2026.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+        </footer>
+      </div>
+
+      
+
+<aside class="docs-outline js-docs-outline" aria-label="On this page">
+  <div class="docs-outline__inner">
+    <p class="docs-outline__title js-docs-outline-title">On this page</p>
+    <nav class="docs-outline__nav js-docs-outline-nav mb-4"></nav>
+
+        <div class="">
+      <p class="docs-outline__title">Use this page with AI</p>
+
+      <a
+        class="flex items-center gap-2 mb-1.5 rounded-md border border-grey-200 bg-white px-2.5 py-2 text-sm text-grey-700! no-underline transition-colors hover:border-grey-300 hover:bg-grey-50 hover:text-grey-900!"
+        href="https://chatgpt.com/?q=Read%20https%3A%2F%2Fpostmarkapp.com%2Fdeveloper%2Fuser-guide%2Ftracking-opens%2Fmessage-opens-api%20from%20the%20Postmark%20developer%20documentation%20so%20I%20can%20ask%20questions%20about%20it."
+        target="_blank"
+        rel="noopener"
+      >
+        <svg class="h-4 w-4 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 1l1.6 4.4L14 7l-4.4 1.6L8 13l-1.6-4.4L2 7l4.4-1.6L8 1z" fill="currentColor" />
+        </svg>
+        Open in ChatGPT
+      </a>
+
+      <a
+        class="flex items-center gap-2 rounded-md border border-grey-200 bg-white px-2.5 py-2 text-sm text-grey-700! no-underline transition-colors hover:border-grey-300 hover:bg-grey-50 hover:text-grey-900!"
+        href="https://claude.ai/new?q=Read%20https%3A%2F%2Fpostmarkapp.com%2Fdeveloper%2Fuser-guide%2Ftracking-opens%2Fmessage-opens-api%20from%20the%20Postmark%20developer%20documentation%20so%20I%20can%20ask%20questions%20about%20it."
+        target="_blank"
+        rel="noopener"
+      >
+        <svg class="h-4 w-4 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 1l1.6 4.4L14 7l-4.4 1.6L8 13l-1.6-4.4L2 7l4.4-1.6L8 1z" fill="currentColor" />
+        </svg>
+        Open in Claude
+      </a>
+    </div>
+  </div>
+</aside>
+    </div>
+</div>
+
+<div class="modal modal--search hidden" data-id="developer-search">
+  <div class="modal-container modal-container--search">
+    <form action="/search/results" method="get" class="developer-search-form" id="developer-search-form">
+      <input type="hidden" name="categories" value="apiReference,integration,userGuide,webhooks">
+      <div class="developer-search-form__wrapper">
+        <svg class="developer-search-form__icon" width="20" height="20" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M7 13C10.3137 13 13 10.3137 13 7C13 3.68629 10.3137 1 7 1C3.68629 1 1 3.68629 1 7C1 10.3137 3.68629 13 7 13Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M15 15L11.5 11.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <input 
+          type="search" 
+          name="query" 
+          placeholder="Search developer documentation..." 
+          class="developer-search-form__input" 
+          id="developer-search-input"
+          autocomplete="off"
+          required
+        >
+        <button type="button" class="developer-search-form__close js-close-modal" data-modal="developer-search" aria-label="Close search">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M12 4L4 12M4 4L12 12" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+      <div class="developer-search-form__hint">
+        Press <kbd>Enter</kbd> to search or <kbd>Esc</kbd> to close
+      </div>
+    </form>
+  </div>
+</div>
+
+
+
+  <script
+  src="https://solve-widget.forethought.ai/embed.js"
+  id="forethought-widget-embed-script"
+  data-api-key="2310ff96-9b16-4a77-9601-827429c9507c"
+  data-ft-Workflow-Tag="postmark"
+></script>
+
+  <script src="https://postmarkapp.com/dist/js/landing.fd1b430579cb8004a477.js"></script>
+
+<script type="text/javascript">
+  window['GoogleAnalyticsObject'] = 'ga';
+  window['ga'] = window['ga'] || function() {
+    (window['ga'].q = window['ga'].q || []).push(arguments)
+  };
+</script>
+
+<!-- Google Tag Manager -->
+<noscript><iframe src="//www.googletagmanager.com/ns.html?id=GTM-PWV3TKM" width="0" height="0" style="display:none; visibility:hidden"></iframe></noscript>
+<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src='//www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);})(window,document,'script','dataLayer','GTM-PWV3TKM');</script>
+<script src="https://postmarkapp.com/dist/js/agentTools.40c0c4a861ddb1979269.js"></script>
+<script src="https://postmarkapp.com/dist/js/developerDocs.c2a8921d3b9f58bffb12.js"></script>
+
+
+<script type="application/ld+json">
+{
+  "@context": "http://schema.org",
+  "@type": "Organization",
+  "url": "https://postmarkapp.com",
+  "logo": "https://postmarkapp.com/images/logo-stamp-social.png",
+  "name": "Postmark",
+  "founder": [
+    {
+      "@type": "Person",
+      "name": "Jason VandeBoom",
+      "jobTitle": "CEO"
+    }
+  ],
+  "foundingLocation": {
+    "@type": "Place",
+    "address": {
+      "@type": "PostalAddress",
+      "streetAddress": "1 North Dearborn St, 5th Floor",
+      "addressLocality": "Chicago",
+      "addressRegion": "IL",
+      "postalCode": "60602",
+      "addressCountry": "US"
+    }
+  },
+  "location": {
+    "@type": "Place",
+    "address": {
+      "@type": "PostalAddress",
+      "streetAddress": "1 North Dearborn St, 5th Floor",
+      "addressLocality": "Chicago",
+      "addressRegion": "IL",
+      "postalCode": "60602",
+      "addressCountry": "US"
+    }
+  },
+  "sameAs": [
+    "https://x.com/postmarkapp",
+    "https://discord.com/invite/cHzm4PYmvs",
+    "https://www.linkedin.com/company/postmarkapp/",
+    "https://www.youtube.com/@Postmarkapp"
+  ]
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "http://schema.org",
+  "@type": "WebSite",
+  "name": "Postmark",
+  "url": "https://postmarkapp.com"
+}
+</script>
+
+</body>
+</html>

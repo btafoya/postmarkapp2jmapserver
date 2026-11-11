@@ -1,0 +1,1613 @@
+---
+title: IMAP Extension for Object Identifiers
+abbrev: IMAP OBJECTID+
+docname: draft-ietf-mailmaint-imap-objectid-bis-08
+submissionType: IETF
+category: std
+updates: RFC3501, RFC9051, RFC9698
+obsoletes: RFC8474
+ipr: trust200902
+keyword: Internet-Draft
+stand_alone: yes
+workgroup: mailmaint
+pi: [toc, sortrefs, symrefs]
+
+author:
+ -
+    ins: B. Gondwana
+    name: Bron Gondwana
+    org: Fastmail
+    abbrev: Fastmail
+    street: Level 2, 114 William St
+    city: Melbourne
+    region: VIC 3000
+    country: Australia
+    email: brong@fastmailteam.com
+    uri: https://www.fastmail.com
+ -
+    ins: M. De Gennaro
+    name: Mauro De Gennaro
+    org: Stalwart Labs LLC
+    abbrev: Stalwart Labs
+    street: 1309 Coffeen Avenue, Suite 1200
+    city: Sheridan
+    region: WY
+    code: 82801
+    country: USA
+    email: mauro@stalw.art
+    uri: https://stalw.art
+
+normative:
+    RFC3501: RFC3501
+    RFC4466: RFC4466
+    RFC5234: RFC5234
+    RFC5256: RFC5256
+    RFC5258: RFC5258
+    RFC5819: RFC5819
+    RFC6851: RFC6851
+    RFC8474: RFC8474
+    RFC8620: RFC8620
+    RFC8621: RFC8621
+    RFC9051: RFC9051
+    RFC9698: RFC9698
+    RFC5161: RFC5161
+
+informative:
+    RFC2342: RFC2342
+    RFC4122: RFC4122
+    RFC4315: RFC4315
+    RFC4648: RFC4648
+    RFC5465: RFC5465
+    RFC6154: RFC6154
+    RFC7377: RFC7377
+    RFC9042: RFC9042
+    RFC9586: RFC9586
+
+--- abstract
+
+This document defines the OBJECTID+ extension for IMAP, which
+obsoletes {{RFC8474}}.  OBJECTID+ introduces a compound OBJECTID
+response format that bundles object identifiers into key-value
+pairs, an ACCOUNTID identifier for account-level context, OBJECTID
+response codes for the RENAME command, and identifier-based mailbox
+selection via SELECT and EXAMINE. The OBJECTID+ extension is
+activated implicitly when a client uses any OBJECTID+-specific
+feature, ensuring backward compatibility with clients that only
+support {{RFC8474}}.  This document also updates {{RFC9698}}: when
+JMAPACCESS is advertised alongside OBJECTID+, ACCOUNTID values MUST
+correspond to JMAP accountIds.
+
+--- middle
+
+# Introduction
+
+This document obsoletes {{RFC8474}} and defines persistent
+identifiers on mailboxes and messages to allow clients to more
+efficiently reuse cached data when resources have changed location
+on the server.  It also updates {{RFC9698}}: when JMAPACCESS is
+advertised alongside OBJECTID+, ACCOUNTID values MUST correspond
+to JMAP accountIds.
+
+The OBJECTID+ extension builds upon the identifier framework
+established by {{RFC8474}} and introduces several new capabilities.
+It defines a compound OBJECTID response format that bundles multiple
+identifiers into a parenthesized list of key-value pairs; identifiers
+that the server does not support are simply omitted from the response.
+This compound format is used uniformly across SELECT, EXAMINE,
+CREATE, RENAME, STATUS, LIST, and FETCH responses once the extension
+has been activated.
+
+Four types of object identifiers may appear within the compound
+OBJECTID response.  MAILBOXID is a server-allocated identifier for
+each mailbox that persists across renames, allowing clients to detect
+that a mailbox has been renamed rather than deleted and recreated.
+EMAILID is an identifier for message content that persists across
+COPY and MOVE operations, allowing clients to avoid redownloading
+messages that have changed location.  THREADID is an optional
+identifier grouping related messages, allowing clients to display
+conversations.  ACCOUNTID is a new identifier for account-level
+context, enabling disambiguation of mailboxes in environments where
+multiple accounts are accessible through a single IMAP session.
+
+The extension also introduces identifier-based mailbox selection via
+the OBJECTID parameter on SELECT and EXAMINE, allowing clients to
+reliably reselect mailboxes after renames.  Additionally, the RENAME
+command now returns an OBJECTID response code, providing the
+server-allocated identifiers for the renamed mailbox.
+
+All identifier types are optional within the compound OBJECTID
+response; a server that does not support a particular identifier
+simply omits it.  The empty compound response "OBJECTID ()" is
+valid and indicates that the server supports the OBJECTID+ extension
+but does not have any identifiers to return in the current context.
+
+## Notational Conventions
+
+{::boilerplate bcp14-tagged}
+
+# CAPABILITY Identification
+
+## OBJECTID and OBJECTID+ Capabilities
+
+This document obsoletes {{RFC8474}} and defines the OBJECTID+
+capability.  The OBJECTID+ capability is independent of the OBJECTID
+capability defined in {{RFC8474}}: a server MAY advertise OBJECTID+
+alone, or it MAY advertise both OBJECTID and OBJECTID+ to provide
+backward compatibility with clients that only support {{RFC8474}}.
+
+A server that advertises both capabilities MUST behave as defined in
+{{RFC8474}} until the client activates OBJECTID+ ({{activation}}).
+A server that advertises only OBJECTID+ is not required to support
+the individual MAILBOXID, EMAILID, or THREADID attributes defined
+in {{RFC8474}}.
+
+The OBJECTID+ extension adds the ACCOUNTID identifier
+({{accountid}}), the compound OBJECTID response format
+({{objectid-compound}}), the OBJECTID SELECT/EXAMINE parameter
+({{select-objectid}}), the OBJECTID FETCH data item
+({{fetch-objectid}}), the OBJECTID STATUS attribute
+({{status-objectid}}), the OBJECTID LIST return option and
+extended data item ({{list-objectid}}), the OBJECTID response code
+on CREATE ({{create-objectid}}) and RENAME ({{rename-objectid}}),
+and the JMAPACCESS capability and GETJMAPACCESS command ({{jmapaccess}}).
+
+## Activation of OBJECTID+ {#activation}
+
+A client activates the OBJECTID+ extension by using any
+OBJECTID+-specific feature. The server MUST NOT send
+OBJECTID+-specific responses until the extension has been
+activated.
+
+The extension is activated by any of the following:
+
+* The client issues ENABLE OBJECTID+ ({{RFC5161}})
+* The client uses the OBJECTID parameter on SELECT or EXAMINE ({{select-objectid}})
+* The client requests the OBJECTID status attribute ({{status-objectid}})
+* The client requests the OBJECTID LIST return option ({{list-objectid}})
+* The client requests the OBJECTID FETCH data item ({{fetch-objectid}})
+
+When the extension is activated by any mechanism other than
+ENABLE, the server MUST send an untagged ENABLED response
+listing OBJECTID+ before any response that is affected by
+the activation:
+
+~~~
+* ENABLED OBJECTID+
+~~~
+
+The extension is activated when the server recognizes an
+OBJECTID+-specific feature in a command, even if the command
+subsequently fails.  A client that receives the untagged ENABLED
+response MUST treat the extension as active, regardless of the
+tagged response to the command.
+
+Once activated, the OBJECTID+ extension remains active for the
+duration of the IMAP session. Activation MUST NOT be reversed.
+
+Once OBJECTID+ is activated, the server MUST use the compound
+OBJECTID response code ({{objectid-compound}}) in place of the
+MAILBOXID response code in all subsequent SELECT, EXAMINE,
+CREATE, and RENAME responses.
+
+# OBJECTID Compound Format {#objectid-compound}
+
+The OBJECTID+ extension introduces a compound OBJECTID format: a
+parenthesized list of key-value pairs that bundles multiple
+identifiers.  The same syntax is used by the server in response
+codes, STATUS attribute values, and FETCH data item values, and by
+the client when supplying identifiers as an argument to the OBJECTID
+parameter on SELECT and EXAMINE ({{select-objectid}}).
+
+Each key identifies the type of object identifier (e.g., MAILBOXID,
+ACCOUNTID, EMAILID, THREADID), and each value is the corresponding
+ObjectID. Keys that the server does not support or that are not
+applicable in a given context are simply omitted from the response.
+An empty compound response "OBJECTID ()" is valid and indicates that
+the server supports the OBJECTID+ extension but does not have any
+identifiers to return in the current context.
+
+Once OBJECTID+ has been activated, the compound OBJECTID format is
+used as a response code in SELECT and EXAMINE untagged OK responses,
+as a response code in tagged OK responses to CREATE and RENAME, as
+a STATUS attribute, as a LIST extended data item, and as a FETCH
+data item.
+
+The contents of the compound OBJECTID vary by context:
+
+* For mailbox context (SELECT, EXAMINE, CREATE, RENAME, STATUS,
+  LIST): a server that supports MAILBOXID SHOULD include it for
+  every selectable mailbox, and MUST include it for every
+  selectable mailbox that is visible as a JMAP Mailbox object.
+  For a selectable mailbox that is not visible through JMAP, the
+  server MAY return the empty compound "OBJECTID ()" instead.
+  Whenever the server includes MAILBOXID, it MUST also include
+  ACCOUNTID.  A
+  mailbox name that cannot be selected (\Noselect, \NonExistent,
+  or the \NoAccess attribute of {{RFC5465}}) need not have any
+  identifiers; for such a name the server MAY return the empty
+  compound "OBJECTID ()".
+
+* For message context (FETCH): the server SHOULD include EMAILID
+  and THREADID. ACCOUNTID is not included in FETCH OBJECTID
+  responses because the account context is already established by
+  the SELECT or EXAMINE response for the current mailbox.
+
+Identifiers that the server does not support are omitted rather
+than returned as NIL. This allows the compound format to
+self-describe the server's capabilities without requiring clients
+to handle placeholder values.
+
+Clients MUST ignore any unrecognised key-value pairs in a compound
+OBJECTID response. This allows future extensions to add new
+identifier types without breaking existing clients.
+
+# ACCOUNTID Object Identifier {#accountid}
+
+The ACCOUNTID is a server-allocated identifier that specifies the
+account to which a mailbox belongs. When used in conjunction
+with MAILBOXID, the ACCOUNTID provides complete disambiguation of
+mailboxes in environments where multiple accounts are accessible
+through a single IMAP session.
+
+The ACCOUNTID is represented as an opaque string using the same
+character set and syntactic constraints as other object identifiers
+defined in this specification (see {{objectid-syntax}}).
+
+The server MUST return the same ACCOUNTID for all mailboxes that
+belong to the same account. Conversely, the server MUST NOT return
+the same ACCOUNTID for mailboxes that belong to different accounts,
+even if accessed within the same IMAP session.
+
+When a server advertises both JMAPACCESS and OBJECTID+, the
+ACCOUNTID for each mailbox MUST correspond to the JMAP accountId
+for that account (see {{jmapaccess}}).
+
+For a mailbox that is not visible through JMAP (for example, one
+accessible only through IMAP), the server MAY omit all identifiers
+({{objectid-compound}}).  If the server returns a MAILBOXID for
+such a mailbox, it MUST also return an ACCOUNTID, which need not
+correspond to any JMAP accountId.
+
+A mailbox in a shared namespace might not be owned by any user.
+If the server returns identifiers for such a mailbox, its
+ACCOUNTID MUST differ from the ACCOUNTID of every user.
+
+The ACCOUNTID is immutable for a given account within an
+IMAP session. However, if the underlying account is deleted or the
+user's access to that account is revoked, the associated mailboxes will
+no longer be accessible via IMAP, and their ACCOUNTIDs become
+irrelevant.
+
+When OBJECTID+ has been activated ({{activation}}), the server
+returns ACCOUNTID within the compound OBJECTID response code for
+SELECT, EXAMINE, CREATE, and RENAME commands, and within the
+compound OBJECTID STATUS attribute.  ACCOUNTID is not exposed as a
+standalone attribute; it is only available through the compound
+OBJECTID format.
+
+# MAILBOXID Object Identifier {#mailboxid}
+
+The MAILBOXID is a server-allocated unique identifier for each
+mailbox.
+
+This document relaxes the uniqueness requirement from {{RFC8474}},
+which required MAILBOXID to be unique across the entire server;
+MAILBOXID is now only required to be unique within the scope of
+a single ACCOUNTID.
+
+The server MUST return the same MAILBOXID for a mailbox with the same
+name and UIDVALIDITY.
+
+The server MUST NOT report the same (ACCOUNTID, MAILBOXID) pair for
+two different mailboxes at the same time.
+
+{{RFC3501}} defines the invariants that a mailbox keeps while its
+name and UIDVALIDITY do not change.  If a mailbox does not keep all
+of those invariants, the server MUST NOT reuse its MAILBOXID.
+
+The server SHOULD keep the same MAILBOXID for the source and
+destination when renaming a mailbox in a way that keeps the same
+messages (but see {{RFC3501}} for the special case regarding the
+renaming of INBOX, which is treated as creating a new mailbox and
+moving the messages).
+
+When OBJECTID+ has been activated ({{activation}}), the server
+returns MAILBOXID within the compound OBJECTID response code for
+SELECT, EXAMINE, CREATE, and RENAME commands, within the compound
+OBJECTID STATUS attribute, and within the OBJECTID extended data
+item of the LIST response.  Servers that also advertise
+the OBJECTID capability continue to support the standalone
+MAILBOXID attribute as defined in {{RFC8474}}.
+
+# EMAILID Object Identifier and THREADID Correlator {#emailid}
+
+## EMAILID Identifier for Identical Messages
+
+The EMAILID data item is an ObjectID that uniquely identifies the
+content of a single message.  Anything that must remain immutable on
+a {mailbox name, uidvalidity, uid} triple must also be the same
+between messages with the same EMAILID.
+
+EMAILID uniqueness is scoped to a single ACCOUNTID; the same EMAILID
+value MAY appear in different accounts referring to different messages.
+
+The server MUST return the same EMAILID for the same {mailbox name,
+uidvalidity, uid} triple; hence, EMAILID is immutable.
+
+Messages with the same EMAILID MUST have identical immutable
+content.  Messages with identical content SHOULD have the same
+EMAILID, but the server is not required to detect content
+duplication.
+
+All flags on a message, except \Recent and \Deleted, MUST be the
+same on all messages that have the same EMAILID.  These are the
+flags that a client can see through JMAP as keywords.  Therefore,
+if the server changes one of these keyword flags on one message
+(for example, with a STORE command), the server MUST make the same
+change on all other messages that have the same EMAILID.
+
+\Recent and \Deleted have no JMAP keyword and thus are not subject
+to this constraint.  \Recent is maintained per message and may
+differ between copies that share an EMAILID.  A change to \Deleted
+on one message MUST NOT be propagated to other messages that share
+the same EMAILID; each such message keeps its own independent
+\Deleted state.  See {{deleted-flag}} for the reasoning behind this
+rule.
+
+A COPY or MOVE command {{RFC6851}} is allowed to create a new
+EMAILID for the destination message.  The server SHOULD preserve
+the EMAILID when the source and destination mailboxes have the
+same ACCOUNTID, but is not required to do so.
+
+The server MAY assign the same EMAILID as an existing message upon
+APPEND (e.g., if it detects that the new message has exactly
+identical content to that of an existing message).
+
+NOTE: A server can give each message a different EMAILID, so that no
+two messages have the same EMAILID.  For example, the server
+calculates the EMAILID from the {MAILBOXID, UID} pair.  Then the
+server does not have to keep the flags the same across copies of
+identical content.  This is allowed because two messages with
+identical content are not required to have the same EMAILID.  The
+opposite constraint stays: within one ACCOUNTID, two messages with
+different content MUST NOT have the same EMAILID.  This document does
+not specify a way to STORE by EMAILID.  When the server also
+advertises JMAPACCESS, see {{jmapaccess}} for how the flags of
+messages with the same EMAILID map to the JMAP keywords of the
+Email.
+
+## THREADID Identifier for Related Messages {#threadid}
+
+The THREADID data item is an ObjectID that uniquely identifies a set
+of messages that the server believes should be grouped together when
+presented.
+
+THREADID uniqueness is scoped to a single ACCOUNTID, the same as
+EMAILID.
+
+THREADID calculation is generally based on some combination of
+References, In-Reply-To, and Subject, but the exact logic is left up
+to the server implementation.  {{RFC5256}} describes some algorithms
+that could be used; however, this specification does not mandate any
+particular strategy.
+
+The server MUST return the same THREADID for all messages with the
+same EMAILID.
+
+The server SHOULD return the same THREADID for related messages, even
+if they are in different mailboxes; for example, messages that would
+appear in the same thread if they were in the same mailbox SHOULD
+have the same THREADID, even if they are in different mailboxes.
+
+The server MUST NOT change the THREADID of a message once reported.
+
+THREADID is OPTIONAL; if the server does not support THREADID, it
+omits THREADID from the compound OBJECTID response in FETCH.  A
+SEARCH for THREADID MUST NOT match any messages when the server does
+not support THREADID.
+
+Within a compound OBJECTID FETCH response, the server MUST NOT
+return the same ObjectID value as both the EMAILID and the THREADID
+for different messages.  If they are stored with the same value
+internally, the server can generate prefixed values (as shown in the
+examples below with M and T prefixes) to avoid collisions.
+
+Servers that also advertise the OBJECTID capability continue to
+support the standalone EMAILID and THREADID FETCH data items as
+defined in {{RFC8474}}.
+
+# OBJECTID+ Extensions to Existing Commands
+
+## OBJECTID Parameter on SELECT and EXAMINE {#select-objectid}
+
+This document extends SELECT and EXAMINE to accept an OBJECTID
+parameter in the optional parameters list, as defined in
+{{RFC4466}}.
+
+The OBJECTID parameter has two forms:
+
+1. Without arguments: `SELECT "mailbox" (OBJECTID)` activates
+   the OBJECTID+ extension ({{activation}}) and requests the
+   compound OBJECTID response code in place of the MAILBOXID
+   response code.
+
+2. With arguments: `SELECT "mailbox" (OBJECTID (MAILBOXID id
+   ACCOUNTID id))` additionally requests that the server select
+   the mailbox identified by the given MAILBOXID and ACCOUNTID
+   rather than by name.  The mailbox name serves as a fallback
+   if no mailbox matches the given identifiers.
+
+In the second form, the parenthesized list after OBJECTID
+contains the same key-value pairs that the server returns in
+its compound OBJECTID response ({{objectid-compound}}).  The
+client SHOULD include all identifiers that the server provided
+in the most recent compound OBJECTID response for the mailbox.
+If that response was empty, the client sends an empty list; the
+server MUST treat `SELECT "mailbox" (OBJECTID ())` the same as the
+first form.
+
+When the server receives the second form, it MUST attempt to
+locate a mailbox matching the provided identifiers.  If a match
+is found, the server selects that mailbox regardless of whether
+the mailbox name in the command still refers to it.  If no
+match is found, the server falls back to selecting the mailbox
+by name, following the normal SELECT semantics.
+
+A mailbox matches if each identifier in the list that the server
+supports is equal to the corresponding identifier of that mailbox.
+The server MUST ignore keys that it does not support.  If the list
+does not contain MAILBOXID, the server selects the mailbox by
+name.  If the list
+contains MAILBOXID but not ACCOUNTID, the server MUST interpret
+the MAILBOXID as belonging to the account of the authenticated
+user's personal namespace.
+
+The server MUST NOT match a mailbox that the client is not
+permitted to select by name, for example because the client lacks
+the necessary access rights.  In that case, the server selects the
+mailbox by name, so that the response does not reveal whether a
+mailbox with those identifiers exists.
+
+This mechanism allows clients to reliably reselect a mailbox
+after it has been renamed by another client, following the same
+pattern as the Sieve `:mailboxid` extension in {{RFC9042}}.
+
+Example (activation only, no ID-based selection):
+
+~~~
+C: 27 select "foo" (OBJECTID)
+S: * ENABLED OBJECTID+
+[...]
+S: * OK [OBJECTID (MAILBOXID F2212ea87-6097-4256-9d51-71338625 \
+        ACCOUNTID u1a48e8e3)] Ok
+[...]
+S: 27 OK [READ-WRITE] Completed
+~~~
+
+Example (ID-based selection after a rename):
+
+~~~
+C: 28 select "foo" (OBJECTID (MAILBOXID \
+        F2212ea87-6097-4256-9d51-71338625 \
+        ACCOUNTID u1a48e8e3))
+[...]
+S: * OK [OBJECTID (MAILBOXID F2212ea87-6097-4256-9d51-71338625 \
+        ACCOUNTID u1a48e8e3)] Ok
+[...]
+S: 28 OK [READ-WRITE] Completed
+~~~
+
+Here the mailbox was previously named "foo" but may have been
+renamed.  The server locates it by MAILBOXID and ACCOUNTID
+regardless of its current name.
+
+Example (ID-based selection, fallback to name):
+
+~~~
+C: 29 select "foo" (OBJECTID (MAILBOXID \
+        Fno-longer-exists ACCOUNTID u1a48e8e3))
+[...]
+S: * OK [OBJECTID (MAILBOXID F9999new-id-for-foo \
+        ACCOUNTID u1a48e8e3)] Ok
+[...]
+S: 29 OK [READ-WRITE] Completed
+~~~
+
+The MAILBOXID did not match any mailbox, so the server fell
+back to selecting "foo" by name.  The response contains the
+actual OBJECTID of the selected mailbox.
+
+When the server selects a mailbox via the provided identifiers
+and the mailbox name in the command no longer refers to that
+mailbox, the response identifies the mailbox by its OBJECTID but
+does not directly convey its current name.  Clients can determine
+the current name using LIST: in IMAP4rev2 ({{RFC9051}}), the
+OLDNAME extended data item on the LIST response (Section 6.3.9.7
+of {{RFC9051}}) reports the former name alongside the current
+one, allowing the client to correlate its cached name with the
+renamed mailbox.  Clients implementing only IMAP4rev1
+({{RFC3501}}) can reissue LIST with an appropriate reference and
+pattern and match the result by MAILBOXID via the OBJECTID return
+option ({{list-objectid}}) or the OBJECTID STATUS attribute.
+
+Example (shared mailbox with different ACCOUNTID):
+
+~~~
+C: 30 select "shared/team"
+[...]
+S: * OK [OBJECTID (MAILBOXID F8839dca12-3ef8-4a72-b63d-54f9e8a1 \
+        ACCOUNTID u2b59f9f4)] Ok
+[...]
+S: 30 OK [READ-WRITE] Completed
+~~~
+
+Note that in this example, the server does not send ENABLED
+again because the extension was already activated.  The shared
+mailbox has a different ACCOUNTID, indicating it belongs to a
+different account.
+
+## OBJECTID Response Code for CREATE {#create-objectid}
+
+When OBJECTID+ has been activated ({{activation}}), the server
+MUST include the compound OBJECTID response code in the tagged OK
+response to successful CREATE commands.
+
+Example:
+
+~~~
+C: 3 create foo
+S: 3 OK [OBJECTID (MAILBOXID \
+        F2212ea87-6097-4256-9d51-71338625 \
+        ACCOUNTID u1a48e8e3)] Completed
+C: 4 create bar
+S: 4 OK [OBJECTID (MAILBOXID \
+        F6352ae03-b7f5-463c-896f-d8b48ee3 \
+        ACCOUNTID u1a48e8e3)] Completed
+C: 5 create shared/team
+S: 5 OK [OBJECTID (MAILBOXID \
+        F8839dca12-3ef8-4a72-b63d-54f9e8a1 \
+        ACCOUNTID u2b59f9f4)] Completed
+~~~
+
+If the CREATE command does not result in a selectable mailbox, for
+example when the mailbox name ends with the hierarchy separator and
+the server creates only a \Noselect name, the server MAY return the
+empty compound "OBJECTID ()" ({{objectid-compound}}):
+
+~~~
+C: 6 create noselect/
+S: 6 OK [OBJECTID ()] Completed
+~~~
+
+## OBJECTID Response Code for RENAME {#rename-objectid}
+
+When OBJECTID+ has been activated ({{activation}}), the server
+MUST include the compound OBJECTID response code in the tagged OK
+response to successful RENAME commands.
+
+The MAILBOXID in the response SHOULD be the same as the source
+mailbox when the rename preserves all mailbox invariants.  The
+ACCOUNTID reflects the account to which the mailbox belongs after
+the rename.
+
+When a mailbox is renamed within the same account, the server
+SHOULD return the same MAILBOXID and ACCOUNTID as the source
+mailbox.
+
+When a mailbox is renamed across account boundaries (for example,
+from a personal namespace to a shared namespace belonging to a
+different account), the server MAY return a different ACCOUNTID,
+a different MAILBOXID, or both, reflecting the new account context
+and any server-specific identifier allocation policy.
+
+Example (local rename, identifiers preserved):
+
+~~~
+C: 8 rename foo renamed
+S: 8 OK [OBJECTID (MAILBOXID \
+        F2212ea87-6097-4256-9d51-71338625 \
+        ACCOUNTID u1a48e8e3)] Completed
+~~~
+
+Example (cross-account rename, new identifiers issued):
+
+~~~
+C: 13 rename bar "Other Users.shared.bar"
+S: 13 OK [OBJECTID (MAILBOXID \
+        Fa77c2e19-84d3-4b0f-9e12-67df5c8a \
+        ACCOUNTID u2b59f9f4)] Completed
+~~~
+
+## OBJECTID Attribute for STATUS {#status-objectid}
+
+The OBJECTID STATUS attribute requests the compound OBJECTID
+response, which includes the MAILBOXID and ACCOUNTID for the
+queried mailbox (when supported by the server).
+
+Syntax: "OBJECTID"
+
+Requesting the OBJECTID STATUS attribute activates the OBJECTID+
+extension ({{activation}}).
+
+Example:
+
+~~~
+C: 6 status foo (objectid)
+S: * ENABLED OBJECTID+
+S: * STATUS foo (OBJECTID (MAILBOXID \
+        F2212ea87-6097-4256-9d51-71338625 \
+        ACCOUNTID u1a48e8e3))
+S: 6 OK Completed
+
+C: 7 status bar (objectid)
+S: * STATUS bar (OBJECTID (MAILBOXID \
+        F6352ae03-b7f5-463c-896f-d8b48ee3 \
+        ACCOUNTID u1a48e8e3))
+S: 7 OK Completed
+
+C: 8 status shared/team (objectid)
+S: * STATUS shared/team (OBJECTID (MAILBOXID \
+        F8839dca12-3ef8-4a72-b63d-54f9e8a1 \
+        ACCOUNTID u2b59f9f4))
+S: 8 OK Completed
+~~~
+
+Servers that also advertise the OBJECTID capability continue to
+support the standalone MAILBOXID STATUS attribute as defined in
+{{RFC8474}}.
+
+When the LIST-STATUS IMAP capability defined in {{RFC5819}} is also
+available, the STATUS command can be combined with the LIST command.
+
+Example:
+
+~~~
+C: 11 list "" "*" return (status (objectid))
+S: * ENABLED OBJECTID+
+S: * LIST (\HasNoChildren) "." INBOX
+S: * STATUS INBOX (OBJECTID (MAILBOXID \
+        Ff8e3ead4-9389-4aff-adb1-d8d89efd8cbf \
+        ACCOUNTID u1a48e8e3))
+S: * LIST (\HasNoChildren) "." bar
+S: * STATUS bar (OBJECTID (MAILBOXID \
+        F6352ae03-b7f5-463c-896f-d8b48ee3 \
+        ACCOUNTID u1a48e8e3))
+S: * LIST (\HasNoChildren) "." "Other Users.other.sub.folder"
+S: * STATUS "Other Users.other.sub.folder" (OBJECTID ( \
+        MAILBOXID F8839dca12-3ef8-4a72-b63d-54f9e8a1 \
+        ACCOUNTID u2b59f9f4))
+S: 11 OK Completed (0.001 secs 3 calls)
+~~~
+
+This example demonstrates how clients can efficiently retrieve
+object identifiers for multiple mailboxes, including mailboxes
+belonging to different accounts, using the extended LIST command
+with STATUS return option.
+
+## OBJECTID Return Option for LIST {#list-objectid}
+
+The OBJECTID return option for the extended LIST command
+({{RFC5258}}; Section 6.3.9 of {{RFC9051}}) requests that each
+LIST response carry an OBJECTID extended data item.  The item
+holds the MAILBOXID and ACCOUNTID of the listed mailbox (when
+supported by the server), in the same key-value format as the
+compound OBJECTID response ({{objectid-compound}}).
+
+Syntax: "OBJECTID"
+
+Requesting the OBJECTID return option activates the OBJECTID+
+extension ({{activation}}).
+
+Example:
+
+~~~
+C: 12 list "" "*" return (objectid)
+S: * ENABLED OBJECTID+
+S: * LIST (\HasChildren) "." INBOX ("OBJECTID" \
+        (MAILBOXID Ff8e3ead4-9389-4aff-adb1-d8d89efd8cbf \
+        ACCOUNTID u1a48e8e3))
+S: * LIST (\Noselect \HasChildren) "." INBOX.projects \
+        ("OBJECTID" (MAILBOXID F0b3c5e71-2d4a-4f8e-9c1b-7a6d5e4f \
+        ACCOUNTID u1a48e8e3))
+S: * LIST (\HasNoChildren) "." INBOX.projects.alpha \
+        ("OBJECTID" (MAILBOXID F6352ae03-b7f5-463c-896f-d8b48ee3 \
+        ACCOUNTID u1a48e8e3))
+S: * LIST (\HasNoChildren) "." "Other Users.other.sub.folder" \
+        ("OBJECTID" (MAILBOXID F8839dca12-3ef8-4a72-b63d-54f9e8a1 \
+        ACCOUNTID u2b59f9f4))
+S: 12 OK Completed
+~~~
+
+The OBJECTID extended data item is returned for every mailbox
+name in the LIST response.  Unlike the OBJECTID STATUS attribute,
+it is not restricted to mailboxes the client could STATUS, and it
+is returned for \Noselect, \NonExistent, and \NoAccess names.
+
+As specified in {{objectid-compound}}, a server that supports
+MAILBOXID SHOULD include it for every selectable mailbox, and MUST
+include it for every selectable mailbox that is visible through
+JMAP.  A name that cannot be selected need not have identifiers,
+and the server MAY return the empty item "OBJECTID ()" for it, for
+example for a
+\NonExistent name reported only because it has matching children,
+or for a \Noselect name for which the server stores no metadata.
+A server MAY nevertheless return identifiers for such a name, as in
+the "INBOX.projects" example above, where the server also
+represents that name as a JMAP Mailbox object.
+
+A client MAY request both the OBJECTID return option and the
+OBJECTID STATUS attribute via the STATUS return option in the same
+LIST command.  The identifiers in the LIST extended data item and
+in the STATUS response for the same mailbox MUST be identical.
+
+Once OBJECTID+ is active, the server MUST include the OBJECTID
+extended data item in every unsolicited LIST response, such as
+those sent for MailboxName events by the NOTIFY extension
+({{RFC5465}}) or on a denormalized mailbox name (Section 6.3.9.7
+of {{RFC9051}}).  This is the only way to convey the identifiers
+of a mailbox that no longer exists, since no STATUS response can
+be returned for it:
+
+~~~
+S: * LIST (\NonExistent) "." INBOX.old ("OBJECTID" \
+        (MAILBOXID F2212ea87-6097-4256-9d51-71338625 \
+        ACCOUNTID u1a48e8e3))
+~~~
+
+## OBJECTID Data Item for FETCH {#fetch-objectid}
+
+The OBJECTID FETCH data item causes the server to return a compound
+OBJECTID response containing the EMAILID and, if supported, the
+THREADID for each message.
+
+Syntax: "OBJECTID"
+
+Requesting the OBJECTID FETCH data item activates the OBJECTID+
+extension ({{activation}}).
+
+ACCOUNTID is not included in the FETCH OBJECTID response because
+the account context is already established by the SELECT or EXAMINE
+response for the current mailbox.
+
+Example:
+
+~~~
+C: 30 fetch 1:* (objectid)
+S: * ENABLED OBJECTID+
+S: * 1 FETCH (OBJECTID (EMAILID M6d99ac3275bb4e \
+        THREADID T64b478a75b7ea9))
+S: * 2 FETCH (OBJECTID (EMAILID M5fdc09b49ea703 \
+        THREADID T11863d02dd95b5))
+S: 30 OK Completed (0.000 sec)
+~~~
+
+Example (no THREADID support):
+
+~~~
+C: 31 fetch 1:* (objectid)
+S: * 1 FETCH (OBJECTID (EMAILID M00000001))
+S: * 2 FETCH (OBJECTID (EMAILID M00000002))
+S: 31 OK Completed (0.000 sec)
+~~~
+
+Example (server supports no message identifiers):
+
+~~~
+C: 32 fetch 1:* (objectid)
+S: * 1 FETCH (OBJECTID ())
+S: * 2 FETCH (OBJECTID ())
+S: 32 OK Completed (0.000 sec)
+~~~
+
+Servers that also advertise the OBJECTID capability continue to
+support the individual EMAILID and THREADID FETCH data items as
+defined in {{RFC8474}}.
+
+# New Filters on SEARCH Command
+
+This document defines the filters EMAILID and THREADID on the SEARCH
+command.
+
+Syntax: "EMAILID" SP objectid
+
+Messages whose EMAILID is exactly the specified ObjectID.
+
+Syntax: "THREADID" SP objectid
+
+Messages whose THREADID is exactly the specified ObjectID.
+
+A SEARCH for an EMAILID or THREADID that the server has not
+assigned to any message, including a value that the server would
+never assign, MUST NOT match any messages.  The server MUST NOT
+return a NO or BAD response for a syntactically valid ObjectID.
+
+When using the MULTISEARCH extension defined in {{RFC7377}} to search
+across multiple mailboxes, clients SHOULD only search for EMAILID or
+THREADID across mailboxes that share the same ACCOUNTID. Since object
+identifiers are only guaranteed to be unique within the scope of a
+single ACCOUNTID, searching across mailboxes with different ACCOUNTIDs
+may produce incorrect results if identifiers from different accounts
+happen to collide.
+
+Example:
+
+~~~
+C: 27 search emailid M6d99ac3275bb4e
+S: * SEARCH 1
+S: 27 OK Completed (1 msgs in 0.000 secs)
+C: 28 search threadid T64b478a75b7ea9
+S: * SEARCH 1 2
+S: 28 OK Completed (2 msgs in 0.000 secs)
+~~~
+
+# Additional Conditions for JMAPACCESS {#jmapaccess}
+
+The JMAPACCESS capability and GETJMAPACCESS command are defined in
+{{RFC9698}}.  This document updates those semantics: when a server
+advertises both JMAPACCESS and OBJECTID+, it additionally asserts
+that the IMAP ACCOUNTID for each mailbox corresponds directly to the
+JMAP accountId for that account, as defined in
+{{Section 1.6.2 of RFC8620}}.
+
+A server that advertises both JMAPACCESS and OBJECTID+ is not
+required to also advertise OBJECTID ({{RFC8474}}); OBJECTID+ is
+sufficient to satisfy the capability prerequisite for JMAPACCESS.
+
+Clients that encounter JMAPACCESS without OBJECTID+ should interpret
+it as defined in {{RFC9698}}.
+
+## Message Keywords and JMAP Keywords
+
+When a server advertises both JMAPACCESS and OBJECTID+, all IMAP
+messages that have the same EMAILID are the same JMAP Email object
+({{Section 4.1.1 of RFC8621}}).  These messages can appear in more
+than one mailbox.
+
+As specified in {{emailid}}, all messages that have the same EMAILID
+have the same flags, except \Recent and \Deleted.  Therefore the
+Email object has one clear "keywords" set.  This set is the common
+set of flags, mapped to JMAP keywords as defined in {{Section 4.1.1
+of RFC8621}} (for example, "\Flagged" maps to "$flagged" and "\Seen"
+maps to "$seen").  \Recent and \Deleted have no JMAP keyword and do
+not appear in "keywords".
+
+When a client sets a keyword on an Email through JMAP (Email/set),
+the server MUST set the related IMAP flag on all messages that have
+the same EMAILID.  When a client removes a keyword, the server MUST
+clear that flag on all these messages.  An IMAP STORE command that
+changes one of these flags also applies to all messages that have
+the same EMAILID, as specified in {{emailid}}.
+
+Note that {{Section 2 of RFC8621}} requires the user to hold the
+"maySetSeen" right on all mailboxes that contain an Email before the
+user can change "$seen" through JMAP.
+
+# Formal Syntax {#objectid-syntax}
+
+The following syntax specification uses the Augmented Backus-Naur
+Form (ABNF) {{RFC5234}} notation.  Elements not defined here can be
+found in the formal syntax of the ABNF {{RFC5234}}, IMAP {{RFC3501}},
+IMAP ABNF extensions {{RFC4466}}, and IMAP ENABLE {{RFC5161}}
+specifications.
+
+Except as noted otherwise, all alphabetic characters are case
+insensitive.  The use of uppercase or lowercase characters to define
+token strings is for editorial clarity only.  Implementations MUST
+accept these strings in a case-insensitive fashion.
+
+Please note specifically that ObjectID values are case sensitive.
+
+~~~
+capability =/ "OBJECTID+"
+        ; the "OBJECTID" capability token's syntax is
+        ; defined in [RFC8474]
+
+enable-data =/ "OBJECTID+"
+        ; extends the enable-data production from [RFC5161]
+
+objectid = 1*255(ALPHA / DIGIT / "_" / "-")
+        ; characters in object identifiers are case
+        ; significant
+
+objectid-key = "MAILBOXID" / "ACCOUNTID" / "EMAILID" / "THREADID"
+             / atom
+        ; future extensions may define additional keys
+        ; clients MUST ignore unrecognised keys
+
+objectid-kvpair = objectid-key SP objectid
+
+objectid-compound = "OBJECTID" SP "(" [objectid-kvpair
+        *(SP objectid-kvpair)] ")"
+        ; space-separated key-value pairs of identifiers
+        ; keys not supported by the server are omitted
+        ; an empty list "OBJECTID ()" is valid
+
+; --- OBJECTID+ extensions to SELECT/EXAMINE ---
+
+select-param =/ "OBJECTID" [SP "(" [objectid-kvpair
+        *(SP objectid-kvpair)] ")"]
+        ; without arguments or with an empty list:
+        ;   activation only
+        ; with arguments: ID-based mailbox selection
+        ;   with fallback to the mailbox name
+
+; --- OBJECTID+ extensions to FETCH ---
+
+fetch-att =/ "OBJECTID"
+
+msg-att-static =/ objectid-compound
+
+; --- OBJECTID+ extensions to STATUS ---
+
+status-att =/ "OBJECTID"
+
+status-att-val =/ "OBJECTID" SP "(" [objectid-kvpair
+        *(SP objectid-kvpair)] ")"
+        ; follows tagged-ext production from [RFC4466]
+
+; --- OBJECTID+ extensions to LIST ---
+
+return-option =/ "OBJECTID"
+        ; extends the return-option production from [RFC5258]
+
+objectid-extended-item = "OBJECTID" SP "(" [objectid-kvpair
+        *(SP objectid-kvpair)] ")"
+        ; Extended data item (mbox-list-extended-item)
+        ; returned when the OBJECTID return option is
+        ; specified.  The OBJECTID tag can be returned
+        ; with or without surrounding quotes, as per the
+        ; mbox-list-extended-item-tag production in [RFC5258]
+
+; --- OBJECTID+ response code ---
+
+resp-text-code =/ objectid-compound
+
+; --- OBJECTID+ extensions to SEARCH ---
+
+search-key =/ "EMAILID" SP objectid
+        ; matches messages whose EMAILID is exactly
+        ; the specified ObjectID
+
+search-key =/ "THREADID" SP objectid
+        ; matches messages whose THREADID is exactly
+        ; the specified ObjectID
+~~~
+
+# Implementation Considerations
+
+## Assigning Object Identifiers
+
+All ObjectID values are allocated by the server.
+
+ObjectIDs use a safe subset of byte values to reduce encoding
+mistakes.  They also have a limited length, so that clients can
+allocate storage.
+
+An ObjectID is a string of 1 to 255 characters from the following set
+of 64 codepoints: a-z, A-Z, 0-9, _, -.  These characters are safe to
+use in almost any context (e.g., filesystems, URIs, IMAP atoms).
+These are the same characters defined as base64url in {{RFC4648}}.
+
+For maximum safety, servers should also follow defensive allocation
+strategies to avoid creating risks where glob completion or data type
+detection may be present (e.g., on filesystems or in spreadsheets).
+In particular, it is wise to avoid:
+
+* IDs starting with a dash
+
+* IDs starting with digits
+
+* IDs that contain only digits
+
+* IDs that differ only by ASCII case (for example, A vs. a)
+
+* the specific sequence of three characters NIL in any case (because
+  this sequence can be confused with the IMAP protocol expression of
+  the null value)
+
+A good solution to these issues is to prefix every ID with a single
+alphabetical character.
+
+## Interaction with Special Cases
+
+The case of RENAME INBOX may need special handling because it has
+special behavior, as defined in {{Section 6.3.5 of RFC3501}}.
+
+As an implementation convenience, object identifier values can be
+globally unique, but this is not required.  A proxy may aggregate
+several independent backend servers.  Such a proxy MUST return a
+different ACCOUNTID for each set of mailboxes from a different
+backend, unless it can guarantee that all object identifiers are
+unique across those backends.  This lets clients rely on the
+combination of ACCOUNTID and any other object identifier being
+unique within the IMAP session, even when the backends assign
+identifiers independently and those identifiers might otherwise
+collide.
+
+## Client Usage
+
+Servers that implement both {{RFC6154}} and this specification should
+optimize their execution of commands like UID SEARCH OR EMAILID 1234
+EMAILID 4321.
+
+Clients can assume that searching the all-mail mailbox using OR/
+EMAILID or OR/THREADID is a fast way to find messages again if some
+other client has moved them out of the mailbox where they were
+previously seen.
+
+Clients that cache data offline should fetch the EMAILID of all new
+messages to avoid redownloading already-cached message details.
+
+Clients should fetch the MAILBOXID for any new mailboxes before
+discarding cache data for any mailbox that is no longer present on
+the server so that they can detect renames and avoid redownloading
+data.
+
+Clients that support both IMAP and JMAP SHOULD use the ACCOUNTID when
+available to maintain accurate mappings between IMAP mailboxes and
+JMAP Mailbox objects. This is particularly important for clients that
+use JMAP Email Delivery Push notifications, as these notifications
+include the accountId property. By correlating the accountId from a
+push notification with the ACCOUNTID, clients can efficiently
+determine which IMAP mailbox corresponds to a newly delivered message
+without requiring additional synchronization operations.
+
+## Interaction with the OBJECTID Capability
+
+A server MAY advertise both OBJECTID and OBJECTID+ to provide
+backward compatibility with clients that only support {{RFC8474}}.
+When both capabilities are advertised, the server MUST behave as
+defined in {{RFC8474}} until the client activates OBJECTID+
+({{activation}}).  Once OBJECTID+ has been activated, the server
+MUST use compound OBJECTID response codes in place of MAILBOXID
+response codes for CREATE, RENAME, SELECT, and EXAMINE commands,
+and MUST support the OBJECTID STATUS attribute and FETCH data item.
+
+A server that advertises only OBJECTID+ is not required to support
+the individual MAILBOXID, EMAILID, or THREADID attributes defined
+in {{RFC8474}}.  Such a server uses exclusively the compound
+OBJECTID format defined in this specification.
+
+When a server advertises both capabilities, the OBJECTID compound
+is functionally equivalent to requesting each of its constituent
+identifiers individually.  The server MUST return the same value
+for a given identifier whether it is requested individually (as
+defined in {{RFC8474}}) or as part of an OBJECTID compound.  For
+example, the MAILBOXID returned within an OBJECTID STATUS response
+MUST be identical to the MAILBOXID returned when requested as a
+standalone STATUS attribute.  The compound is provided as a
+convenience for clients that wish to retrieve all available
+identifiers in a single request without enumerating each attribute
+separately.
+
+## Interaction with IMAP4rev2
+
+This specification is written in terms of {{RFC3501}} (IMAP4rev1) but
+applies equally to {{RFC9051}} (IMAP4rev2). IMAP4rev2 incorporates
+the ENABLE command and the MOVE extension natively, so no separate
+capability negotiation is needed for those features.
+
+The formal syntax in this document extends the ABNF productions
+defined in {{RFC3501}}. Servers implementing IMAP4rev2 SHOULD apply
+the same extensions to the corresponding productions in {{RFC9051}}.
+
+## Interaction with MOVE
+
+The MOVE command {{RFC6851}} atomically moves messages between
+mailboxes. As specified in {{emailid}}, MOVE is allowed to create
+new EMAILIDs and THREADIDs for the destination messages.  The
+server SHOULD preserve the EMAILID when the source and destination
+mailboxes share the same ACCOUNTID, but is not required to do so.
+
+The MOVE command does not receive an OBJECTID response code. The
+COPYUID response code {{RFC4315}} already provides the UID mapping
+between source and destination.
+
+## Interaction with the \Deleted Flag {#deleted-flag}
+
+As specified in {{emailid}}, the \Deleted flag is exempt from the
+rule that requires flags to be identical across all messages that
+share an EMAILID.  A server MUST NOT propagate a change to the
+\Deleted flag to other messages that share the same EMAILID.
+
+Clients frequently move a message between mailboxes at the IMAP
+level by copying it to the destination and then setting \Deleted on
+the source copy followed by an EXPUNGE; this is the traditional
+alternative to the MOVE command {{RFC6851}}.  A client performing
+such a move has no way to know that the source and destination
+copies share an EMAILID.  If the server were to apply \Deleted to
+every copy sharing that EMAILID, the destination copy would also be
+marked \Deleted and could be expunged, destroying the very message
+the client intended to preserve.
+
+## Interaction with NAMESPACE
+
+The NAMESPACE extension {{RFC2342}} exposes that a single IMAP
+connection may provide access to mailboxes from different
+namespaces, including personal, other users', and shared namespaces.
+
+The ACCOUNTID returned for a mailbox SHOULD reflect the account
+that owns the mailbox data, not the account of the authenticated
+user accessing it. For example:
+
+* Mailboxes in the personal namespace have the authenticated
+  user's ACCOUNTID.
+
+* Mailboxes in the "Other Users" namespace that belong to a
+  different user SHOULD have that other user's ACCOUNTID.
+
+* Mailboxes in a shared namespace SHOULD have the ACCOUNTID of
+  the account that owns the shared data.  See {{accountid}} for
+  shared data that is not owned by any user.
+
+This ensures that ACCOUNTID provides meaningful account-level
+disambiguation and, when JMAPACCESS is advertised, correctly
+correlates with the JMAP accountId that owns the corresponding
+Mailbox objects.
+
+## Interaction with UIDONLY
+
+When the UIDONLY extension {{RFC9586}} is active, FETCH responses
+are replaced with UIDFETCH responses. The OBJECTID FETCH data
+item works identically in UIDFETCH responses. A server that
+supports both OBJECTID+ and UIDONLY MUST include the OBJECTID
+data item in UIDFETCH responses when requested.
+
+## Interaction with SORT and THREAD
+
+The THREAD command defined in {{RFC5256}} computes thread
+relationships algorithmically based on message headers and returns
+a thread structure for display purposes. The THREADID defined in
+this document is a persistent identifier assigned by the server
+to group related messages.
+
+THREADID and the THREAD command are independent. A server MAY use
+different algorithms for THREAD responses and THREADID assignment,
+and the thread groupings need not correlate. Clients MUST NOT
+assume that messages sharing a THREADID will appear in the same
+thread structure returned by the THREAD command, or vice versa.
+
+## Advice to Client Implementers
+
+In cases of server failure and disaster recovery, or misbehaving
+servers, it is possible that a client will be sent invalid
+information, e.g., identical ObjectIDs or ObjectIDs that have changed
+where they MUST NOT change according to this document.
+
+In a case where a client detects inconsistent ObjectID responses from
+a server, it SHOULD fall back to relying on the guarantees of
+{{RFC3501}}.  For simplicity, a client MAY instead choose to discard its
+entire cache and resync all state from the server.
+
+Client authors protecting against server misbehavior MUST ensure that
+their design cannot get into an infinite loop of discarding cache and
+fetching the same data repeatedly without user interaction.
+
+# Future Considerations
+
+This extension is intentionally defined to be compatible with the
+data model in JMAP for Mail.
+
+A future extension to the Sieve `:mailboxid` extension {{RFC9042}}
+could add ACCOUNTID support for multi-account environments.
+
+An extension to allow fetching message content directly via EMAILID
+and message listings by THREADID could be proposed.
+
+# IANA Considerations
+
+## IMAP Capabilities Registry
+
+IANA is requested to add the following entry to the "IMAP Capabilities"
+registry located at <https://www.iana.org/assignments/imap-capabilities>:
+
+| Capability | Reference     |
+|------------|---------------|
+| OBJECTID+  | This document |
+
+IANA is requested to update the reference for the existing
+"JMAPACCESS" entry in the "IMAP Capabilities" registry from
+{{RFC9698}} to this document.
+
+The existing "OBJECTID" entry registered by {{RFC8474}} remains
+unchanged. Servers MAY advertise OBJECTID alongside OBJECTID+ for
+backward compatibility as described in this document.
+
+## IMAP Response Codes Registry
+
+IANA is requested to add the following entry to the "IMAP Response
+Codes" registry located at
+<https://www.iana.org/assignments/imap-response-codes>:
+
+| Response Code | Reference     |
+|---------------|---------------|
+| OBJECTID      | This document |
+
+The existing "MAILBOXID" entry in the "IMAP Response Codes" registry,
+registered by {{RFC8474}}, remains unchanged.
+
+## LIST-EXTENDED Options Registry
+
+IANA is requested to add the following entry to the "LIST-EXTENDED
+options" registry defined in {{RFC5258}} and located at
+<https://www.iana.org/assignments/imap-list-extended>:
+
+LIST-EXTENDED option name: OBJECTID
+
+LIST-EXTENDED option type: RETURN
+
+LIST-EXTENDED option description: Causes the LIST command to return
+the OBJECTID extended data item for each listed mailbox.
+
+Published specification: This document, {{list-objectid}}
+
+Security considerations: This document, Security Considerations
+
+Intended usage: COMMON
+
+Person and email address to contact for further information:
+Authors of this document
+
+Owner/Change controller: IESG <iesg@ietf.org>
+
+## LIST-EXTENDED Extended Data Items Registry
+
+IANA is requested to add the following entry to the "LIST-EXTENDED
+extended data items" registry defined in {{RFC5258}} and located at
+<https://www.iana.org/assignments/imap-list-extended>:
+
+LIST-EXTENDED extended data item tag: OBJECTID
+
+LIST-EXTENDED extended data item description: Carries the MAILBOXID
+and ACCOUNTID of the listed mailbox as a compound OBJECTID.
+
+Which LIST-EXTENDED option(s) (and their types) causes this extended
+data item to be returned (if any): OBJECTID return option
+
+Published specification: This document, {{list-objectid}}
+
+Security considerations: This document, Security Considerations
+
+Intended usage: COMMON
+
+Person and email address to contact for further information:
+Authors of this document
+
+Owner/Change controller: IESG <iesg@ietf.org>
+
+# Security Considerations
+
+## Object Identifier Generation
+
+It is strongly advised that servers generate ObjectIDs that are safe
+to use as filesystem names and unlikely to be autodetected as
+numbers.  See implementation considerations.
+
+If a digest is used for ID generation, it must have a collision-
+resistant property, so server implementations are advised to monitor
+current security research and choose secure digests.  As the IDs are
+generated by the server, it will be possible to migrate to a new hash
+by just using the new algorithm when creating new IDs.  This is
+particularly true if a prefix is used on each ID, which can be
+changed when the algorithm changes.
+
+The use of a digest for ID generation may be used as proof that a
+particular sequence of bytes was seen by the server.  However, this
+is only a risk if IDs are leaked to clients who don't have permission
+to fetch the data directly.  Servers that are expected to handle
+highly sensitive data should consider this when choosing how to
+create IDs.
+
+See also the security considerations in {{Section 11 of RFC3501}}.
+
+## Account Identifier Exposure
+
+The ACCOUNTID reveals information about the account structure of the
+server and which mailboxes belong to which accounts. While this
+information is generally not considered sensitive in the context of an
+authenticated IMAP session, servers that wish to minimize information
+disclosure MAY choose to generate account identifiers using
+unpredictable values (such as UUIDs) rather than sequential numbers
+or other patterns that might reveal information about account creation
+order or the total number of accounts on the server.
+
+## Identifiers of Unselectable Mailboxes
+
+The OBJECTID extended data item on the LIST response
+({{list-objectid}}) reveals the MAILBOXID and ACCOUNTID of every
+mailbox the client is permitted to list, including mailboxes it
+cannot select or STATUS.  An identifier conveys nothing about the
+contents of a mailbox, and the client already learns the name
+from the same response, so this does not widen what a LIST
+discloses beyond the identifiers themselves.
+
+## Selecting by Identifier
+
+The OBJECTID parameter on SELECT and EXAMINE ({{select-objectid}})
+allows a client to identify a mailbox by its identifiers rather
+than by name.  If a server selected a mailbox that the client is
+not permitted to select by name, or responded differently for such
+a mailbox, a client could use this parameter to discover the
+identifiers of mailboxes it has no access to.  For this reason,
+{{select-objectid}} requires the server to select such a mailbox
+only by name.
+
+## Cross-Account Information Leakage
+
+Servers MUST ensure that the ACCOUNTID mechanism does not inadvertently
+grant users access to information about accounts they are not authorized
+to access. In particular, servers MUST NOT return account identifiers
+for accounts that the authenticated user does not have permission to
+access, even if such accounts exist on the server.
+
+## Consistency with JMAP Authentication
+
+A server MUST NOT advertise JMAPACCESS unless the authentication
+credentials used for the IMAP session are sufficient to also
+authenticate via JMAP.  Inconsistencies in authentication or
+authorization between IMAP and JMAP could lead to situations where
+a client receives account identifiers that it cannot subsequently use
+to access the corresponding JMAP resources, potentially revealing the
+existence of accounts the user cannot access.
+
+The JMAP session URL returned by GETJMAPACCESS is available to any
+authenticated IMAP client.  This reveals that a JMAP server exists
+for the user, but since an authenticated client with valid credentials
+could discover this independently via {{RFC8620}} Section 2.2, this
+does not represent a meaningful increase in exposure.
+
+## Privacy in Multi-Tenant Environments
+
+In multi-tenant or hosted environments, servers SHOULD generate account
+identifiers in a manner that does not reveal relationships between
+accounts or organizational structures that users should not be aware of.
+For example, if multiple accounts belong to the same organization, the
+account identifier generation mechanism should not use patterns that
+would allow users to infer these relationships unless such information
+is explicitly intended to be visible.
+
+--- back
+
+# Ideas for Implementing Object Identifiers
+
+Ideas for calculating account identifiers:
+
+* Universally Unique Identifier (UUID) {{RFC4122}}
+* Server-assigned sequence number (guaranteed not to be reused)
+* Hash of the JMAP accountId (if JMAP integration is provided)
+
+Ideas for calculating mailbox identifiers:
+
+* Universally Unique Identifier (UUID) {{RFC4122}}
+* Server-assigned sequence number (guaranteed not to be reused)
+
+Ideas for implementing EMAILID:
+
+* Digest of message content (RFC822 bytes) -- expensive unless
+  cached
+* UUID {{RFC4122}}
+* Server-assigned sequence number (guaranteed not to be reused)
+
+Ideas for implementing THREADID:
+
+* Derive from EMAILID of first seen message in the thread.
+* UUID {{RFC4122}}
+* Server-assigned sequence number (guaranteed not to be reused)
+
+There is a need to index and look up reference/in-reply-to data at
+message creation to efficiently find matching messages for threading.
+Threading may be either across mailboxes or within each mailbox only.
+The server has significant leeway here.
+
+# Changes from RFC 8474 and RFC 9698
+
+This document obsoletes {{RFC8474}}, updates {{RFC9698}}, and
+introduces the following changes:
+
+The OBJECTID+ capability and extension is defined as an independent
+extension that may be advertised alongside or in place of the
+OBJECTID capability from {{RFC8474}}.  Servers that advertise only
+OBJECTID+ are not required to support the individual MAILBOXID,
+EMAILID, or THREADID attributes defined in {{RFC8474}}.
+
+The compound OBJECTID response format is introduced, using
+key-value pairs where unsupported identifiers are omitted rather
+than returned as NIL.  This compound format is used uniformly for
+SELECT, EXAMINE, CREATE, RENAME, STATUS, LIST, and FETCH responses.
+
+The ACCOUNTID identifier is defined for account-level context,
+enabling disambiguation of mailboxes in environments where
+multiple accounts are accessible through a single IMAP session.
+
+The RENAME command now returns an OBJECTID response code containing
+the identifiers of the renamed mailbox, which is new behavior not
+present in {{RFC8474}}.
+
+The OBJECTID SELECT/EXAMINE parameter is introduced, supporting
+both activation of the OBJECTID+ extension and identifier-based
+mailbox selection with fallback to the mailbox name.
+
+An implicit activation model replaces mandatory ENABLE: OBJECTID+
+is activated when the client uses any OBJECTID+-specific feature
+(OBJECTID in SELECT, EXAMINE, FETCH, STATUS, or LIST RETURN, or
+ENABLE OBJECTID+), with an untagged ENABLED response to signal
+activation.
+
+The OBJECTID FETCH data item provides EMAILID and THREADID in
+compound form.  The OBJECTID STATUS attribute and the OBJECTID
+LIST return option provide MAILBOXID and ACCOUNTID in compound
+form.
+
+The JMAPACCESS capability and GETJMAPACCESS command defined in
+{{RFC9698}} are updated: when a server advertises both JMAPACCESS
+and OBJECTID+, it additionally asserts that IMAP ACCOUNTIDs
+correspond directly to JMAP accountIds.
+
+Security considerations are added for account identifier exposure,
+cross-account information leakage, JMAP authentication consistency,
+and privacy in multi-tenant environments.
+
+IANA registrations are updated to include the OBJECTID+ capability,
+JMAPACCESS capability, OBJECTID response code, and the OBJECTID
+LIST-EXTENDED return option and extended data item.
+
+# Acknowledgements
+
+The authors would like to thank the members of the IETF mailmaint
+working group for their contributions to this specification.
+
+# Changes
+
+\[\[This section to be removed by RFC Editor\]\]
+
+**draft-ietf-mailmaint-imap-objectid-bis-08**
+
+* Allowed an empty identifier list in the OBJECTID parameter on
+  SELECT and EXAMINE ({{select-objectid}}), equivalent to the
+  parameter without arguments, so that a client can return an
+  empty compound OBJECTID response unchanged
+* Specified how the OBJECTID parameter on SELECT and EXAMINE
+  matches a mailbox: unsupported keys are ignored, MAILBOXID is
+  required, a missing ACCOUNTID refers to the personal namespace,
+  and a mailbox that the client is not permitted to select by name
+  is never selected by identifier; added a corresponding security
+  consideration
+* Specified that activation takes effect even if the activating
+  command fails ({{activation}})
+* Allowed the empty compound for \NoAccess names, in addition to
+  \Noselect and \NonExistent
+* Required a distinct ACCOUNTID for mailboxes in a shared namespace
+  that is not owned by any user ({{accountid}})
+* Relaxed the requirement to include MAILBOXID for every selectable
+  mailbox to a SHOULD, keeping the MUST for mailboxes that are
+  visible through JMAP; for a mailbox that is not visible through
+  JMAP the server MAY omit all identifiers, but if it returns a
+  MAILBOXID it MUST also return an ACCOUNTID ({{objectid-compound}}, {{accountid}})
+* Specified that SEARCH EMAILID and THREADID with an ObjectID that
+  the server has not assigned to any message do not match any
+  messages, rather than returning an error
+
+**draft-ietf-mailmaint-imap-objectid-bis-07**
+
+* Added the OBJECTID LIST return option and extended data item
+  ({{list-objectid}}), returning MAILBOXID and ACCOUNTID inline
+  in LIST responses, including \Noselect mailboxes, and required
+  in every unsolicited LIST response once OBJECTID+ is active;
+  requesting it activates OBJECTID+; added the corresponding ABNF, IANA
+  LIST-EXTENDED registrations, and a security consideration;
+  added RFC 5258 as a normative reference and RFC 5465 as an
+  informative reference
+* Required in {{objectid-compound}} that a server supporting
+  MAILBOXID include it for every selectable mailbox, and that
+  ACCOUNTID be included wherever MAILBOXID is; allowed
+  the empty compound "OBJECTID ()" for \Noselect and \NonExistent
+  names in LIST and CREATE responses (for example
+  "CREATE noselect/")
+* Added LIST to the mailbox-context lists in {{objectid-compound}},
+  the extension overview, and the summary of changes from RFC 8474
+
+**draft-ietf-mailmaint-imap-objectid-bis-06**
+
+* Required in {{emailid}} that all flags except \Recent and
+  \Deleted be identical across messages that share an EMAILID, with
+  a note that a server MAY assign a distinct EMAILID per message
+  (for example, from the {MAILBOXID, UID} pair) to avoid keeping
+  flags synchronized; added the {{jmapaccess}} subsection on how
+  this common flag set maps to the JMAP keywords of the
+  corresponding Email when JMAPACCESS and OBJECTID+ are both
+  advertised; added RFC 8621 as a normative reference
+* Added implementation guidance that a server MUST NOT propagate a
+  \Deleted flag change to other messages sharing an EMAILID, to
+  avoid destroying the destination copy when a client moves a
+  message via COPY plus \Deleted plus EXPUNGE
+* Editorial: reworded the MAILBOXID reuse requirement in
+  {{mailboxid}}, the ObjectID byte-value and length restrictions,
+  and the proxy ACCOUNTID guidance for aggregating backend servers
+  for readability
+
+**draft-ietf-mailmaint-imap-objectid-bis-05**
+
+* Added {{jmapaccess}} subsection specifying how the per-message IMAP 
+  flags of messages sharing an EMAILID relate to the single JMAP 
+  keywords set of the corresponding Email when JMAPACCESS and 
+  OBJECTID+ are both advertised; added RFC 8621 as a normative 
+  reference and a cross-reference from the EMAILID note
+
+**draft-ietf-mailmaint-imap-objectid-bis-04**
+
+* Unified wording for the empty compound "OBJECTID ()" across the
+  introduction and {{objectid-compound}} ("in the current context")
+* Clarified in {{objectid-compound}} that the compound format is
+  used both by the server (in responses) and by the client (as
+  the argument to the OBJECTID parameter on SELECT/EXAMINE)
+* Moved the "Relationship to Individual Attributes" content from
+  {{objectid-compound}} into the OBJECTID-capability interaction
+  section, scoping the equivalence to servers that advertise both
+  capabilities
+* Added a paragraph to {{accountid}} describing how ACCOUNTID is
+  returned in compound OBJECTID responses, mirroring the
+  corresponding paragraph for MAILBOXID in {{mailboxid}}
+* Clarified the {name, uidvalidity, uid} triple in {{emailid}} as
+  {mailbox name, uidvalidity, uid}
+* Added guidance in {{select-objectid}} on how clients can
+  determine the current name of a mailbox selected by identifier
+  after a rename (the OLDNAME extended data item from
+  Section 6.3.9.7 of {{RFC9051}} for IMAP4rev2; LIST plus OBJECTID
+  STATUS for IMAP4rev1)
+* Aligned the CREATE response-code phrasing in {{create-objectid}}
+  with the RENAME phrasing in {{rename-objectid}}, dropping the
+  "instead of MAILBOXID" comparison
+* Removed a duplicated LIST-STATUS example from
+  {{status-objectid}}
+* Restricted the formal-syntax capability production in
+  {{objectid-syntax}} to "OBJECTID+" only; "OBJECTID" remains
+  defined by {{RFC8474}}
+
+**draft-ietf-mailmaint-imap-objectid-bis-03**
+
+* Relaxed uniqueness scope for MAILBOXID, EMAILID, and THREADID
+  from server-wide ({{RFC8474}}) to within a single ACCOUNTID
+* Updated JMAPACCESS ({{RFC9698}}): when advertised with OBJECTID+,
+  server additionally asserts ACCOUNTID corresponds to JMAP accountId
+
+**draft-ietf-mailmaint-imap-objectid-bis-02**
+
+* Extended SELECT/EXAMINE OBJECTID parameter to support ID-based
+  mailbox selection with fallback to mailbox name, following the
+  pattern established by {{RFC9042}}
+* Removed restatement of {{RFC8474}} behavior for MAILBOXID,
+  EMAILID, and THREADID; this document now references {{RFC8474}}
+  for base OBJECTID behavior and focuses on OBJECTID+ extensions
+* Reduced introduction length
+* Clients MUST ignore unrecognised key-value pairs in compound
+  OBJECTID responses (extensibility)
+* ABNF objectid-key extended to allow future keys via atom
+* Clarified COPY/MOVE EMAILID semantics: COPY/MOVE MAY create
+  new EMAILIDs; same EMAILID MUST have same content; same
+  content SHOULD have same EMAILID
+
+**draft-ietf-mailmaint-imap-objectid-bis-01**
+
+* Replaced mandatory ENABLE with implicit activation model:
+  OBJECTID+ is activated when the client uses any
+  OBJECTID+-specific feature (OBJECTID in SELECT/FETCH/STATUS,
+  or ENABLE OBJECTID+)
+* Changed compound OBJECTID format from positional with NIL to
+  key-value pairs where unsupported identifiers are omitted
+* Removed ACCOUNTID from FETCH OBJECTID (redundant with SELECT)
+* Removed standalone ACCOUNTID STATUS attribute, FETCH data item,
+  and SEARCH filter; ACCOUNTID is only available through compound
+  OBJECTID responses
+* Added OBJECTID parameter for SELECT/EXAMINE as an activation
+  trigger
+* MAILBOXID reverted to single objectid format in individual
+  items (compatible with RFC 8474)
+* Renamed capability from OBJECTIDBIS to OBJECTID+
+* Clarified that object identifiers only need to be unique within
+  the scope of a single ACCOUNTID; proxies MUST assign different
+  ACCOUNTIDs for different backends
+
+**draft-ietf-mailmaint-imap-objectid-bis-00**
+
+* Initial version
+
