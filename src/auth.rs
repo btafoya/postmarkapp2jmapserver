@@ -39,14 +39,26 @@ const MAX_FAILS: u32 = 10;
 const WINDOW: i64 = 900;
 /// Password hashes running at once (each needs ~19 MiB). Extra attempts are refused, never queued: waiting
 /// would park threads of the shared blocking pool that the database work also needs.
-const MAX_HASHING: usize = 4;
+const MAX_HASHING: usize = 8;
+/// Clients such as Bulwark send Basic credentials on every request, often in parallel. A verified
+/// (email, password) pair is remembered this long so only the first request pays for argon2.
+/// ponytail: a password changed from the CLI is accepted until this expires; per-process memory only.
+const CACHE_TTL: i64 = 60;
 
-/// Failed-login counter per account plus the hashing gate. ponytail: in memory and per account, so a restart
+/// Failed-login counter per account, the hashing gate, and the short-lived cache of verified logins. ponytail: in memory and per account, so a restart
 /// resets it and an attacker can lock a victim out for 15 minutes; add per-IP limits once X-Forwarded-For is trusted.
-#[derive(Default)]
 pub struct Limiter {
     tries: Mutex<HashMap<String, (u32, i64)>>,
     hashing: AtomicUsize,
+    /// HMAC-style key (random per process) so cache entries are not plain hashes of passwords.
+    secret: Vec<u8>,
+    verified: Mutex<HashMap<Vec<u8>, (u32, i64)>>,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Limiter { tries: Default::default(), hashing: Default::default(), secret: random_bytes(32).expect("os randomness"), verified: Default::default() }
+    }
 }
 
 pub struct Slot<'a>(&'a AtomicUsize);
@@ -83,6 +95,20 @@ impl Limiter {
             e.0 = e.0.saturating_sub(1);
         }
     }
+    fn cache_key(&self, email: &str, pw: &str) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        Sha256::new().chain_update(&self.secret).chain_update((email.len() as u64).to_be_bytes()).chain_update(email).chain_update(pw).finalize().to_vec()
+    }
+    fn cached(&self, k: &[u8], t: i64) -> Option<u32> {
+        self.verified.lock().unwrap_or_else(|e| e.into_inner()).get(k).filter(|(_, exp)| *exp > t).map(|(id, _)| *id)
+    }
+    fn remember(&self, k: Vec<u8>, id: u32, t: i64) {
+        let mut m = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() > 10_000 {
+            m.retain(|_, (_, exp)| *exp > t);
+        }
+        m.insert(k, (id, t + CACHE_TTL));
+    }
     fn try_enter(&self) -> Option<Slot<'_>> {
         if self.hashing.fetch_add(1, Ordering::SeqCst) >= MAX_HASHING {
             self.hashing.fetch_sub(1, Ordering::SeqCst);
@@ -103,6 +129,10 @@ pub enum Login {
 
 pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Login> {
     let (key, t) = (email.trim().to_lowercase(), now());
+    let ck = lim.cache_key(&key, pw);
+    if let Some(id) = lim.cached(&ck, t) {
+        return Ok(Login::Ok(id));
+    }
     if let Err(wait) = lim.begin(&key, t) {
         return Ok(Login::Locked(wait)); // checked first, so locked accounts cost no hashing
     }
@@ -117,6 +147,7 @@ pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Logi
     };
     if verify_password(pw, stored) && id.is_some() {
         lim.clear(&key);
+        lim.remember(ck, id.unwrap(), t);
         Ok(Login::Ok(id.unwrap()))
     } else {
         Ok(Login::Invalid)
@@ -200,11 +231,18 @@ mod tests {
         assert_eq!(login(&s, &lim, " ANN@example.com ", "correct horse").unwrap(), Login::Ok(a));
         assert_eq!(login(&s, &lim, "ann@example.com", "wrong").unwrap(), Login::Invalid);
         assert_eq!(login(&s, &lim, "ghost@example.com", "wrong").unwrap(), Login::Invalid);
-        // ten failures lock the account, even for the right password, until the window passes
+        // ten failures lock an account with no verified login: even the right password is refused until the window passes
+        s.create_account("cat@example.com").unwrap();
+        s.set_password("cat@example.com", "tr0ub4dor&3").unwrap();
+        for _ in 0..MAX_FAILS {
+            login(&s, &lim, "cat@example.com", "wrong").unwrap();
+        }
+        assert!(matches!(login(&s, &lim, "cat@example.com", "tr0ub4dor&3").unwrap(), Login::Locked(w) if w > 0 && w <= WINDOW));
+        // ...but a login already verified in the last minute keeps working while guesses pile up against it
         for _ in 0..MAX_FAILS {
             login(&s, &lim, "ann@example.com", "wrong").unwrap();
         }
-        assert!(matches!(login(&s, &lim, "ann@example.com", "correct horse").unwrap(), Login::Locked(w) if w > 0 && w <= WINDOW));
+        assert_eq!(login(&s, &lim, "ann@example.com", "correct horse").unwrap(), Login::Ok(a));
         assert_eq!(lim.begin("ann@example.com", now() + WINDOW), Ok(())); // the window passes
         // attempts are reserved before verification, so a burst cannot exceed the limit
         let burst = Limiter::default();

@@ -41,5 +41,5 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 
 ## Stage 2.3: Client compatibility pass
 **Goal**: run Bulwark/MailCraft against the server, log requested methods, fix gaps (incl. `x:` method list).
-**Status**: Not Started
+**Status**: Complete (Bulwark 1.19.1; results and recipe in `docs/compat/bulwark.md`). MailCraft not run: it has no JMAP desktop client yet.
 **Skipped (ponytail)**: 2FA/passkeys at authorize and superadmin role limits (stage 3 with the web UI), app passwords (need `x:` methods), signing key encrypted at rest (stage 3 secrets).

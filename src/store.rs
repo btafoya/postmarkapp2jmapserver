@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS tokens (
   hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'api', expires_at INTEGER NOT NULL DEFAULT 0,
   client_id TEXT, scope TEXT);
-CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, redirect_uris TEXT NOT NULL);
+-- first_party: the operator's own app (Bulwark). Its tokens always carry JMAP scopes; third-party clients must request them.
+CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, redirect_uris TEXT NOT NULL, first_party INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS oauth_codes (
   hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
   challenge TEXT NOT NULL, scope TEXT NOT NULL, nonce TEXT, expires_at INTEGER NOT NULL);
@@ -225,7 +226,7 @@ impl Store {
             }
         }
         let json = serde_json::to_string(redirect_uris)?;
-        self.read(|c| Ok(c.execute("INSERT OR REPLACE INTO oauth_clients VALUES (?,?)", params![client_id, json])?))?;
+        self.read(|c| Ok(c.execute("INSERT OR REPLACE INTO oauth_clients (client_id, redirect_uris) VALUES (?,?)", params![client_id, json])?))?;
         Ok(())
     }
 

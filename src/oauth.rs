@@ -214,6 +214,21 @@ struct Grant {
     nonce: Option<String>,
 }
 
+/// First-party clients always get JMAP access; the token response lists what was actually granted.
+fn effective_scope(o: &Oauth, client: &str, scope: &str) -> String {
+    let first_party: bool = o.j.store.read(|c| Ok(c.query_row("SELECT first_party FROM oauth_clients WHERE client_id=?", [client], |r| r.get::<_, i64>(0)).optional()?)).ok().flatten().is_some_and(|v| v != 0);
+    if !first_party {
+        return scope.to_string();
+    }
+    let mut s: Vec<&str> = scope.split_whitespace().collect();
+    for j in ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"] {
+        if !s.contains(&j) {
+            s.push(j);
+        }
+    }
+    s.join(" ")
+}
+
 fn grant_code(o: &Oauth, f: &HashMap<String, String>) -> StoreResult<Result<Grant, &'static str>> {
     let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
     let row = o.j.store.txn(|t| {
@@ -261,11 +276,12 @@ async fn token(State(o): State<Oauth>, Form(f): Form<HashMap<String, String>>) -
             Ok(g) => g,
             Err(e) => return Ok(Err((StatusCode::BAD_REQUEST, e))),
         };
-        let scopes: Vec<&str> = g.scope.split_whitespace().collect();
+        let granted = effective_scope(&o, &g.client, &g.scope);
+        let scopes: Vec<&str> = granted.split_whitespace().collect();
         let s = &o.j.store;
         let mut out = json!({
-            "access_token": s.issue_token(g.acct, "access", ACCESS_TTL, Some(&g.client), Some(&g.scope))?,
-            "token_type": "Bearer", "expires_in": ACCESS_TTL, "scope": g.scope,
+            "access_token": s.issue_token(g.acct, "access", ACCESS_TTL, Some(&g.client), Some(&granted))?,
+            "token_type": "Bearer", "expires_in": ACCESS_TTL, "scope": granted,
         });
         if scopes.contains(&"offline_access") {
             out["refresh_token"] = json!(s.issue_token(g.acct, "refresh", REFRESH_TTL, Some(&g.client), Some(&g.scope))?);
@@ -496,9 +512,18 @@ mod tests {
         assert_eq!((tok["refresh_token"].is_null(), tok["id_token"].is_null(), tok["access_token"].is_string()), (true, true, true));
         assert_eq!(call(&t.app, bearer("/jmap/session", tok["access_token"].as_str().unwrap())).await.0, StatusCode::OK); // JMAP scope granted
 
-        // an identity-only token (openid email) can read userinfo but is refused by JMAP
-        let code = sign_in(&t, "&scope=openid%20email").await;
+        // Bulwark asks for just "openid email profile"; as the operator's own (first-party) app it still gets JMAP access
+        let code = sign_in(&t, "&scope=openid%20email%20profile").await;
         let (_, tok) = json_of(call(&t.app, exchange(&code, VERIFIER, "")).await).await;
+        assert!(tok["scope"].as_str().unwrap().contains("urn:ietf:params:jmap:core"));
+        assert_eq!(call(&t.app, bearer("/jmap/session", tok["access_token"].as_str().unwrap())).await.0, StatusCode::OK);
+
+        // a third-party client with an identity-only scope can read userinfo but is refused by JMAP
+        t.o.j.store.register_client("limited", &[CB.to_string()]).unwrap();
+        t.o.j.store.read(|c| Ok(c.execute("UPDATE oauth_clients SET first_party=0 WHERE client_id='limited'", [])?)).unwrap();
+        let code = sign_in(&t, "&client_id=limited&scope=openid%20email").await;
+        let (_, tok) = json_of(call(&t.app, exchange(&code, VERIFIER, "&client_id=limited")).await).await;
+        assert!(!tok["scope"].as_str().unwrap().contains("jmap"));
         let ident = tok["access_token"].as_str().unwrap();
         let (st, h, _) = call(&t.app, bearer("/jmap/session", ident)).await;
         assert_eq!((st, h["www-authenticate"].to_str().unwrap().contains("insufficient_scope")), (StatusCode::FORBIDDEN, true));

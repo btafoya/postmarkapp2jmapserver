@@ -251,6 +251,12 @@ fn filter_sql(f: &Value, p: &mut Vec<Sql>) -> Result<String, MErr> {
             "from" => text(p, &["e.from_addrs"], v)?,
             "to" => text(p, &["e.to_addrs"], v)?,
             "cc" => text(p, &["e.cc_addrs"], v)?,
+            "inMailboxOtherThan" => {
+                let ids: Vec<u64> = v.as_array().filter(|a| a.len() <= MAX_OBJECTS).ok_or_else(|| bad("inMailboxOtherThan"))?.iter().filter_map(|x| x.as_str().and_then(|s| parse_id('m', s))).collect();
+                let not_in = if ids.is_empty() { String::new() } else { format!(" AND m.mailbox_id NOT IN ({})", vec!["?"; ids.len()].join(",")) };
+                p.extend(ids.iter().map(|i| Sql::Integer(*i as i64)));
+                format!("EXISTS (SELECT 1 FROM email_mailboxes m WHERE m.account_id=e.account_id AND m.email_id=e.id{not_in})")
+            }
             "subject" => text(p, &["e.subject"], v)?,
             _ => return Err(MErr("unsupportedFilter", format!("unsupported filter {k}"))),
         });
@@ -606,6 +612,7 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "Thread/get" => thread_get(s, acct, args),
         "Thread/changes" => changes(s, acct, TY_THREAD, 't', args),
         "Identity/get" => identity_get(s, acct, args),
+        "EmailSubmission/query" => crate::outbound::submission_query(s, acct, args),
         "EmailSubmission/get" => crate::outbound::submission_get(s, acct, args),
         "EmailSubmission/set" => crate::outbound::submission_set(s, acct, args),
         "EmailSubmission/changes" => crate::outbound::submission_changes(s, acct, args),

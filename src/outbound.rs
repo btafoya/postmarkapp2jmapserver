@@ -1,7 +1,7 @@
 //! Outbound mail: draft creation, EmailSubmission, the Postmark send worker, delivery events.
 use crate::{
     jmap::load_blob,
-    jmap_mail::{MErr, M, changes, email_set, id, parse_id, rfc3339},
+    jmap_mail::{MAX_OBJECTS, MErr, M, changes, email_set, id, parse_id, rfc3339},
     mail,
     store::{Kind, Result as StoreResult, Store, TY_SUBM, Txn, hash, now},
 };
@@ -22,7 +22,12 @@ const BACKOFF: [i64; 5] = [30, 120, 600, 3600, 21600];
 
 // ---- drafts: Email/set create ----
 
-const DRAFT_PROPS: [&str; 14] = ["mailboxIds", "keywords", "from", "to", "cc", "bcc", "replyTo", "subject", "inReplyTo", "references", "bodyValues", "textBody", "htmlBody", "attachments"];
+const DRAFT_PROPS: [&str; 18] = ["mailboxIds", "keywords", "from", "to", "cc", "bcc", "replyTo", "sender", "subject", "inReplyTo", "references", "messageId", "sentAt", "receivedAt", "bodyValues", "textBody", "htmlBody", "attachments"];
+
+/// A client-supplied Message-ID (without angle brackets): atext, dots and one @, so it cannot smuggle headers.
+fn valid_msgid(s: &str) -> bool {
+    s.len() <= 255 && s.matches('@').count() == 1 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+/=?^_`{|}~.@-".contains(&b))
+}
 
 fn invalid(p: &str) -> Value {
     json!({"type": "invalidProperties", "properties": [p]})
@@ -74,15 +79,23 @@ pub fn create_draft(s: &Store, acct: u32, o: &Value) -> Result<Value, Value> {
     if !known.iter().any(|m| m.id == mailbox) {
         return Err(invalid("mailboxIds"));
     }
-    let mut mid = [0u8; 12];
-    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").map_err(|_| json!({"type": "serverFail"}))?, &mut mid).map_err(|_| json!({"type": "serverFail"}))?;
+    let date = |key: &str| -> Result<i64, Value> {
+        match o.get(key) {
+            None => Ok(now()),
+            Some(v) => v.as_str().and_then(crate::jmap_mail::parse_rfc3339).filter(|t| *t >= 0).ok_or_else(|| invalid(key)),
+        }
+    };
+    let (sent_at, received_at) = (date("sentAt")?, date("receivedAt")?);
     let from = addrs(&o.get("from").cloned().unwrap_or(Value::Null)).map_err(|_| invalid("from"))?;
     let domain = o.get("from").and_then(|f| f[0]["email"].as_str()).and_then(|e| e.split_once('@')).map(|(_, d)| d.to_string()).unwrap_or_else(|| "localhost".into());
     let mut b = MessageBuilder::new()
-        .message_id(format!("{}@{domain}", mid.iter().map(|x| format!("{x:02x}")).collect::<String>()))
-        .date(now() as u64)
+        .message_id(match o.get("messageId") {
+            Some(v) => v.as_array().and_then(|a| a.first()).and_then(Value::as_str).filter(|s| valid_msgid(s)).ok_or_else(|| invalid("messageId"))?.to_string(),
+            None => format!("{}@{domain}", crate::store::random_hex(12).map_err(|_| json!({"type": "serverFail"}))?),
+        })
+        .date(sent_at as u64)
         .subject(o.get("subject").and_then(Value::as_str).unwrap_or("").to_string());
-    for (key, set) in [("from", 0), ("to", 1), ("cc", 2), ("bcc", 3), ("replyTo", 4)] {
+    for (key, set) in [("from", 0), ("to", 1), ("cc", 2), ("bcc", 3), ("replyTo", 4), ("sender", 5)] {
         let l = addrs(&o.get(key).cloned().unwrap_or(Value::Null)).map_err(|_| invalid(key))?;
         if l.is_empty() {
             continue;
@@ -92,7 +105,8 @@ pub fn create_draft(s: &Store, acct: u32, o: &Value) -> Result<Value, Value> {
             1 => b.to(Address::new_list(l)),
             2 => b.cc(Address::new_list(l)),
             3 => b.bcc(Address::new_list(l)),
-            _ => b.reply_to(Address::new_list(l)),
+            4 => b.reply_to(Address::new_list(l)),
+            _ => b.sender(Address::new_list(l)),
         };
     }
     let _ = from;
@@ -132,7 +146,7 @@ pub fn create_draft(s: &Store, acct: u32, o: &Value) -> Result<Value, Value> {
         Some(k) => k.iter().filter(|(_, v)| *v == &json!(true)).map(|(k, _)| k.to_lowercase()).collect(),
         None => vec!["$draft".into()],
     };
-    let eid = mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_id: mailbox, received_at: now(), spam_score: None, keywords: kws, dedupe: None })
+    let eid = mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_id: mailbox, received_at, spam_score: None, keywords: kws, dedupe: None })
         .map_err(|e| json!({"type": "serverFail", "description": e.to_string()}))?
         .ok_or_else(|| json!({"type": "serverFail"}))?;
     let m = mail::email(s, acct, eid).ok().flatten().ok_or_else(|| json!({"type": "serverFail"}))?;
@@ -294,6 +308,87 @@ pub fn submission_get(s: &Store, acct: u32, args: &Value) -> M {
         v
     }).collect();
     Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_SUBM)?.to_string(), "list": list, "notFound": not_found}))
+}
+
+/// One EmailSubmission filter node as SQL: conditions (identityIds, emailIds, threadIds, undoStatus, before,
+/// after) or an AND/OR/NOT operator over nodes. Values always travel as parameters.
+fn sub_filter(f: &Value, p: &mut Vec<rusqlite::types::Value>) -> Result<String, MErr> {
+    use rusqlite::types::Value as Sql;
+    let bad = |m: &str| MErr("invalidArguments", m.into());
+    let o = f.as_object().ok_or_else(|| bad("filter must be an object"))?;
+    if let Some(op) = o.get("operator") {
+        let parts = o["conditions"].as_array().ok_or_else(|| bad("conditions"))?.iter().map(|c| sub_filter(c, p)).collect::<Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            return Ok("1".into());
+        }
+        return Ok(match op.as_str() {
+            Some("AND") => format!("({})", parts.join(" AND ")),
+            Some("OR") => format!("({})", parts.join(" OR ")),
+            Some("NOT") => format!("NOT ({})", parts.join(" OR ")),
+            _ => return Err(bad("operator")),
+        });
+    }
+    let mut conds: Vec<String> = vec![];
+    for (k, v) in o {
+        let ids = |prefix: char| -> Result<Vec<i64>, MErr> {
+            let a = v.as_array().filter(|a| a.len() <= MAX_OBJECTS).ok_or_else(|| bad("expected an array of ids"))?;
+            Ok(a.iter().filter_map(|x| x.as_str().and_then(|s| parse_id(prefix, s))).map(|n| n as i64).collect())
+        };
+        match k.as_str() {
+            "undoStatus" => {
+                p.push(Sql::Text(v.as_str().unwrap_or("").to_string()));
+                conds.push("undo_status = ?".into());
+            }
+            "emailIds" | "threadIds" => {
+                let (col, list) = if k == "emailIds" { ("email_id", ids('e')?) } else { ("thread_id", ids('t')?) };
+                conds.push(if list.is_empty() { "0".into() } else { format!("{col} IN ({})", vec!["?"; list.len()].join(",")) });
+                p.extend(list.into_iter().map(Sql::Integer));
+            }
+            "identityIds" => {
+                if !v.as_array().is_some_and(|a| a.iter().any(|i| i == "i1")) {
+                    conds.push("0".into());
+                }
+            }
+            "before" | "after" => {
+                p.push(Sql::Integer(crate::jmap_mail::parse_rfc3339(v.as_str().unwrap_or("")).ok_or_else(|| bad("date"))?));
+                conds.push(format!("send_at {} ?", if k == "after" { ">=" } else { "<" }));
+            }
+            _ => return Err(MErr("unsupportedFilter", format!("unsupported filter {k}"))),
+        }
+    }
+    Ok(if conds.is_empty() { "1".into() } else { format!("({})", conds.join(" AND ")) })
+}
+
+/// EmailSubmission/query.
+pub fn submission_query(s: &Store, acct: u32, args: &Value) -> M {
+    use rusqlite::{params_from_iter, types::Value as Sql};
+    let mut p = vec![Sql::Integer(acct as i64)];
+    let filt = match &args["filter"] {
+        Value::Null => "1".to_string(),
+        f => sub_filter(f, &mut p)?,
+    };
+    let w = format!("account_id = ? AND {filt}");
+    let col = match args["sort"][0]["property"].as_str() {
+        None | Some("sentAt") => "send_at",
+        Some("emailId") => "email_id",
+        Some("threadId") => "thread_id",
+        _ => return Err(MErr("unsupportedSort", "unsupported sort property".into())),
+    };
+    let d = if args["sort"][0]["isAscending"].as_bool().unwrap_or(false) { "ASC" } else { "DESC" };
+    let (pos, limit) = (args["position"].as_i64().unwrap_or(0).max(0), args["limit"].as_u64().unwrap_or(MAX_OBJECTS as u64).min(MAX_OBJECTS as u64));
+    let (ids, total): (Vec<u64>, i64) = s.read(|c| {
+        let total = c.query_row(&format!("SELECT COUNT(*) FROM submissions WHERE {w}"), params_from_iter(p.iter()), |r| r.get(0))?;
+        let mut q = p.clone();
+        q.extend([Sql::Integer(limit as i64), Sql::Integer(pos)]);
+        let mut st = c.prepare(&format!("SELECT id FROM submissions WHERE {w} ORDER BY {col} {d}, id {d} LIMIT ? OFFSET ?"))?;
+        let rows = st.query_map(params_from_iter(q.iter()), |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        Ok((rows.collect::<std::result::Result<_, _>>()?, total))
+    })?;
+    let mut out = json!({"accountId": args["accountId"], "queryState": s.state(acct, TY_SUBM)?.to_string(), "canCalculateChanges": false, "position": pos, "ids": ids.into_iter().map(|i| id('s', i)).collect::<Vec<_>>()});
+    if args["calculateTotal"].as_bool().unwrap_or(false) {
+        out["total"] = json!(total);
+    }
+    Ok(out)
 }
 
 pub fn submission_changes(s: &Store, acct: u32, args: &Value) -> M {
@@ -685,6 +780,11 @@ mod tests {
         let s = &get().await[0][1]["list"][0];
         assert_eq!((s["undoStatus"].as_str(), s["deliveryStatus"]["alice@x.org"]["delivered"].as_str(), s["deliveryStatus"]["alice@x.org"]["smtpReply"].as_str()), (Some("final"), Some("queued"), Some("250 2.0.0 queued by Postmark")));
         assert_eq!(send_due(&store, &pm, now()).await, 0); // nothing left to send
+        let r = rpc(&app, &tok, json!([
+            ["EmailSubmission/query", {"accountId": acc, "filter": {"emailIds": [eid], "undoStatus": "final"}, "calculateTotal": true}, "q"],
+            ["EmailSubmission/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "EmailSubmission/query", "path": "/ids"}, "properties": ["emailId"]}, "g"],
+        ])).await;
+        assert_eq!((r[0][1]["total"].as_i64(), r[1][1]["list"][0]["emailId"].as_str()), (Some(1), Some(eid.as_str())));
 
         // delivery and bounce events (auth enforced; unknown messages ignored)
         assert_eq!(event(&app, "pm:wrong", json!({"RecordType": "Delivery"})).await, StatusCode::UNAUTHORIZED);
@@ -765,5 +865,28 @@ mod tests {
             assert_eq!(create_draft(&s, a, &d).unwrap_err()["type"], "tooLarge", "{n} copies");
         }
         assert_eq!(mail::query_mailbox(&s, a, drafts).unwrap().len(), before);
+    }
+
+    #[test]
+    fn draft_accepts_client_message_id_and_dates_but_not_header_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = s.create_account("bob@example.com").unwrap();
+        let drafts = s.mailbox_by_role(a, "drafts").unwrap().unwrap().id;
+        let draft = |extra: Value| {
+            let mut d = json!({"mailboxIds": {id('m', drafts): true}, "from": [{"email": "bob@example.com"}], "to": [{"email": "a@x.org"}],
+                "subject": "s", "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "t"}}});
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            d
+        };
+        let ok = create_draft(&s, a, &draft(json!({"messageId": ["abc.123@client.example"], "sentAt": "2025-11-11T08:00:00Z", "receivedAt": "2025-11-11T08:00:05Z", "sender": [{"email": "bob@example.com"}]}))).unwrap();
+        let m = mail::email(&s, a, parse_id('e', ok["id"].as_str().unwrap()).unwrap()).unwrap().unwrap();
+        assert_eq!((m.message_id.as_deref(), m.received_at), (Some("abc.123@client.example"), 1762848005));
+        let raw = String::from_utf8(s.blob(&m.blob_id).unwrap().unwrap()).unwrap();
+        assert!(raw.contains("Message-ID: <abc.123@client.example>") && raw.contains("Date: Tue, 11 Nov 2025 08:00:00 +0000"), "{raw}");
+        // anything that could break out of the header, or is not a date, is refused
+        for bad in [json!({"messageId": ["a b@x.org"]}), json!({"messageId": ["a@x.org>\r\nBcc: evil@x.org"]}), json!({"messageId": ["no-at-sign"]}), json!({"messageId": "str"}), json!({"sentAt": "yesterday"}), json!({"receivedAt": 5})] {
+            assert_eq!(create_draft(&s, a, &draft(bad.clone())).unwrap_err()["type"], "invalidProperties", "{bad}");
+        }
     }
 }

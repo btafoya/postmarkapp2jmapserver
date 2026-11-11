@@ -46,6 +46,7 @@ pub fn router(j: Jmap) -> Router {
         .route("/.well-known/jmap", get(|| async { Redirect::permanent("/jmap/session") }))
         .route("/jmap/session", get(session))
         .route("/jmap", post(api))
+        .route("/jmap/", post(api)) // some clients post to the API URL with a trailing slash
         .route("/jmap/upload/{account}", post(upload))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
@@ -174,6 +175,10 @@ fn resolve_refs(args: &Value, done: &[Value], budget: &mut usize) -> Result<Valu
     Ok(Value::Object(o))
 }
 
+fn done_status(resp: &Value) -> String {
+    if resp[0] == "error" { format!("error {}: {}", resp[1]["type"].as_str().unwrap_or("?"), resp[1]["description"].as_str().unwrap_or("")) } else { "ok".into() }
+}
+
 /// Creation-id references (`#draft`) in id positions, resolved from earlier calls in the same request.
 fn substitute(a: &mut Value, m: &HashMap<String, String>) {
     let sub = |s: &mut String| {
@@ -242,6 +247,7 @@ fn run(s: &Store, acct: u32, calls: &[Value]) -> Vec<Value> {
             resp = json!(["error", {"type": "requestTooLarge", "description": "response size limit reached"}, c[2]]);
             extra.clear();
         }
+        tracing::info!(target: "jmap", "{name} -> {}", done_status(&resp));
         done.push(resp);
         done.extend(extra);
     }
@@ -411,6 +417,9 @@ mod tests {
         assert_eq!(h["access-control-allow-origin"], "*");
         let (st, h, _) = send(&app, None, Request::builder().method("OPTIONS").uri("/jmap").body(Body::empty()).unwrap()).await;
         assert_eq!((st, h["access-control-expose-headers"].to_str().unwrap()), (StatusCode::NO_CONTENT, "Retry-After"));
+        let echo = r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Core/echo",{"a":1},"e"]]}"#;
+        let (st, _, _) = send(&app, Some(&tok), Request::post("/jmap/").header("content-type", "application/json").body(Body::from(echo)).unwrap()).await;
+        assert_eq!(st, StatusCode::OK); // the API URL with a trailing slash
 
         // Mailbox/get counts
         let r = rpc(&app, &tok, json!([["Mailbox/get", {"accountId": acc, "ids": null}, "m"]])).await;
@@ -436,6 +445,14 @@ mod tests {
         // text filter finds it, a miss does not
         let r = rpc(&app, &tok, json!([["Email/query", {"accountId": acc, "filter": {"operator": "NOT", "conditions": [{"text": "there"}]}}, "q"]])).await;
         assert_eq!(r[0][1]["ids"].as_array().unwrap().len(), 0);
+
+        // inMailboxOtherThan: in some mailbox outside the list (the email lives only in the inbox)
+        let trash = id('m', store.mailbox_by_role(a, "trash").unwrap().unwrap().id);
+        let r = rpc(&app, &tok, json!([
+            ["Email/query", {"accountId": acc, "filter": {"inMailboxOtherThan": [trash]}}, "q"],
+            ["Email/query", {"accountId": acc, "filter": {"inMailboxOtherThan": [inbox_id]}}, "q2"],
+        ])).await;
+        assert_eq!((r[0][1]["ids"].as_array().unwrap().len(), r[1][1]["ids"].as_array().unwrap().len()), (1, 0));
 
         // mark read: unread count drops; /changes reports the update and the mailbox counts change
         let r = rpc(&app, &tok, json!([
@@ -512,6 +529,8 @@ mod tests {
         let store = Arc::new(Store::open(dir.path()).unwrap());
         store.create_account("bob@example.com").unwrap();
         store.set_password("bob@example.com", "correct horse").unwrap();
+        store.create_account("cat@example.com").unwrap();
+        store.set_password("cat@example.com", "other secret").unwrap();
         let app = router(Jmap::new(store, "https://mail.test", Default::default()));
         let session = |user_pw: &str| Request::get("/jmap/session").header("authorization", format!("Basic {}", B64.encode(user_pw))).body(Body::empty()).unwrap();
         let (st, _, body) = send(&app, None, session("Bob@Example.com:correct horse")).await;
@@ -521,10 +540,10 @@ mod tests {
         assert_eq!((st, h["www-authenticate"].to_str().unwrap().contains("Basic")), (StatusCode::UNAUTHORIZED, false));
         assert_eq!(send(&app, None, session("ghost@example.com:wrong")).await.0, StatusCode::UNAUTHORIZED);
         for _ in 0..10 {
-            send(&app, None, session("bob@example.com:wrong")).await;
+            send(&app, None, session("cat@example.com:wrong")).await;
         }
         // locked: even the right password is refused, with a wait hint
-        let (st, h, _) = send(&app, None, session("bob@example.com:correct horse")).await;
+        let (st, h, _) = send(&app, None, session("cat@example.com:other secret")).await;
         assert_eq!((st, h.contains_key("retry-after")), (StatusCode::TOO_MANY_REQUESTS, true));
     }
 }

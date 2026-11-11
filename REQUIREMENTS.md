@@ -23,7 +23,7 @@ Single Rust binary, run as a systemd service, with embedded SQLite storage. Send
 | Aliases | Alias → 1..n accounts (doubles as distribution list), optional per-domain catch-all, plus-addressing delivers to base user, owners may send as alias |
 | Secrets | Postmark Account token + Cloudflare token entered in UI, encrypted in SQLite, key from root-only file or systemd credential; superadmin-only |
 | Code origin | Written from scratch. Stalwart is not part of the project: only its published crates (the listed libs) are dependencies; no Stalwart server, crates beyond the list, or source copied |
-| Bulwark target | Latest stable Bulwark release at design start, pinned in this document and re-tested on each upgrade |
+| Bulwark target | Bulwark 1.19.1 (pinned 2026-11-11), re-tested on each upgrade; recipe and results in `docs/compat/bulwark.md` |
 | Storage | SQLite (WAL, FULL sync) + content-addressed blob files; scale: hundreds of accounts, ~1 TB. |
 | Push | EventSource + WebPush (VAPID) in v1 |
 

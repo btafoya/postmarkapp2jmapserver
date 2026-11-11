@@ -56,6 +56,7 @@ async fn run() -> store::Result<()> {
             let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
                 .merge(jmap::router(j.clone()))
                 .merge(oauth::router(oauth::Oauth::load(j)?));
+            let app = app.layer(axum::middleware::from_fn(access_log));
             let listen = env::var("P2J_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!("listening on {listen}");
@@ -64,6 +65,14 @@ async fn run() -> store::Result<()> {
         _ => return Err("usage: postmark2jmap [serve] | account <email> | password <email> | client <id> <redirect_uri>... | token <email>".into()),
     }
     Ok(())
+}
+
+/// One line per request: method, path (no query: it can carry OAuth codes), status, milliseconds.
+async fn access_log(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let (m, p, t) = (req.method().clone(), req.uri().path().to_string(), std::time::Instant::now());
+    let res = next.run(req).await;
+    tracing::info!("{m} {p} {} {}ms", res.status().as_u16(), t.elapsed().as_millis());
+    res
 }
 
 #[tokio::main]

@@ -30,6 +30,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - `RawEmail` is only present when `RawEmailEnabled` is set on the Postmark server; missing it is a 5xx config error
 
 ## Docs
+- `docs/compat/bulwark.md`: how to run the pinned Bulwark against the server (Docker + single-origin Caddy) and what it needs
 - `docs/external/{postmark,cloudflare,bulwark}`: Postmark/Bulwark pages are raw HTML (no pandoc; strip with `perl -0pe 's/<[^>]+>/ /g'`), Cloudflare pages are markdown via `<url>index.md`
 - `docs/mailcraft/`: a second JMAP client to test against (needs CORS, same-origin session URLs)
 
