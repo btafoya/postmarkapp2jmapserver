@@ -86,6 +86,11 @@ impl Limiter {
         e.0 += 1;
         Ok(())
     }
+    /// Forget every remembered login. Called when a password changes or an account is disabled, so the old
+    /// credentials stop working at once instead of after the cache expires.
+    pub fn forget_verified(&self) {
+        self.verified.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     pub fn clear(&self, key: &str) {
         self.tries.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     }

@@ -1,0 +1,777 @@
+//! Management web UI: cookie sessions, CSRF, RBAC, and the domain / account / alias pages.
+use crate::{
+    auth::{Login, login},
+    directory::{AccountRow, split_email},
+    jmap::{Jmap, blocking},
+    store::{Result as StoreResult, Store, hash, now, random_hex},
+};
+use askama::Template;
+use axum::{
+    Form, Router,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use rusqlite::{OptionalExtension, params};
+use std::collections::HashMap;
+
+const SESSION_TTL: i64 = 12 * 3600;
+const MIN_PASSWORD: usize = 8;
+/// argon2 time grows with input length; refuse absurd passwords instead of hashing them.
+const MAX_PASSWORD: usize = 1024;
+
+type Form_ = HashMap<String, String>;
+
+// ---- templates ----
+
+struct Ctx {
+    email: String,
+    csrf: String,
+    is_super: bool,
+    ok: Option<String>,
+    err: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "login.html")]
+struct LoginPage {
+    ctx: Ctx,
+}
+
+struct DomainRow {
+    id: u32,
+    name: String,
+    accounts: usize,
+}
+
+#[derive(Template)]
+#[template(path = "domains.html")]
+struct DomainsPage {
+    ctx: Ctx,
+    domains: Vec<DomainRow>,
+}
+
+struct AcctView {
+    id: u32,
+    email: String,
+    enabled: bool,
+    is_super: bool,
+    is_admin: bool,
+}
+
+struct AliasView {
+    address: String,
+    targets: String,
+    catch_all: bool,
+}
+
+#[derive(Template)]
+#[template(path = "domain.html")]
+struct DomainPage {
+    ctx: Ctx,
+    id: u32,
+    name: String,
+    accounts: Vec<AcctView>,
+    aliases: Vec<AliasView>,
+}
+
+#[derive(Template)]
+#[template(path = "me.html")]
+struct MePage {
+    ctx: Ctx,
+    sending: String,
+}
+
+// ---- sessions ----
+
+struct Actor {
+    acct: u32,
+    email: String,
+    is_super: bool,
+    csrf: String,
+    domains: Vec<u32>,
+    token_hash: Vec<u8>,
+    flash: Option<(bool, String)>,
+}
+
+impl Actor {
+    fn administers(&self, domain: u32) -> bool {
+        self.is_super || self.domains.contains(&domain)
+    }
+    fn ctx(&self) -> Ctx {
+        Ctx { email: self.email.clone(), csrf: self.csrf.clone(), is_super: self.is_super, ok: self.flash.clone().filter(|f| f.0).map(|f| f.1), err: self.flash.clone().filter(|f| !f.0).map(|f| f.1) }
+    }
+}
+
+fn cookie_name(j: &Jmap) -> &'static str {
+    if j.base.starts_with("https://") { "__Host-p2j" } else { "p2j" }
+}
+
+fn cookie_value(h: &HeaderMap, name: &str) -> Option<String> {
+    h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| kv.trim().strip_prefix(&format!("{name}=")).map(String::from))
+}
+
+fn set_cookie(j: &Jmap, value: &str, max_age: i64) -> HeaderValue {
+    let secure = if j.base.starts_with("https://") { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!("{}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}", cookie_name(j))).expect("cookie")
+}
+
+fn load_actor(store: &Store, token: &str, take_flash: bool) -> StoreResult<Option<Actor>> {
+    let th = hash(&[token]);
+    let row: Option<(u32, String, Option<String>, String, String)> = store.read(|c| {
+        Ok(c.query_row(
+            "SELECT s.account_id, s.csrf, s.flash, a.email, a.role FROM ui_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.hash=? AND s.expires_at>? AND a.enabled=1",
+            params![th, now()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?)
+    })?;
+    let Some((acct, csrf, flash, email, role)) = row else { return Ok(None) };
+    if take_flash && flash.is_some() {
+        store.read(|c| Ok(c.execute("UPDATE ui_sessions SET flash=NULL WHERE hash=?", [&th])?))?;
+    }
+    Ok(Some(Actor {
+        acct,
+        email,
+        is_super: role == "superadmin",
+        csrf,
+        domains: store.admin_domains(acct)?,
+        token_hash: th,
+        flash: if take_flash { flash.and_then(|f| f.split_once(':').map(|(k, m)| (k == "ok", m.to_string()))) } else { None },
+    }))
+}
+
+fn set_flash(store: &Store, a: &Actor, ok: bool, msg: &str) {
+    let _ = store.read(|c| Ok(c.execute("UPDATE ui_sessions SET flash=? WHERE hash=?", params![format!("{}:{msg}", if ok { "ok" } else { "err" }), a.token_hash])?));
+}
+
+/// End every web session of the account (except `keep`) and its OAuth tokens: after a password change or disable.
+fn revoke_sessions(store: &Store, acct: u32, keep: Option<&[u8]>) -> StoreResult<()> {
+    store.read(|c| {
+        c.execute("DELETE FROM ui_sessions WHERE account_id=? AND hash<>?", params![acct, keep.unwrap_or(&[])])?;
+        c.execute("DELETE FROM tokens WHERE account_id=? AND kind IN ('access','refresh')", [acct])?;
+        Ok(())
+    })
+}
+
+// ---- the gate every authenticated page goes through ----
+
+enum Out {
+    Page(String),
+    Go(String),
+    Deny(StatusCode, &'static str),
+    Logout,
+}
+
+fn deny(st: StatusCode, m: &'static str) -> Response {
+    (st, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], m).into_response()
+}
+
+/// A browser POST must come from our own origin. Requests without these headers are not browser form posts.
+fn same_origin(j: &Jmap, h: &HeaderMap) -> bool {
+    if let Some(o) = h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        return o == j.base.as_ref();
+    }
+    h.get("sec-fetch-site").and_then(|v| v.to_str().ok()).is_none_or(|v| v == "same-origin" || v == "none")
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
+}
+
+/// Session, origin and CSRF checks, then the handler on a blocking thread. `form` is Some for POSTs.
+async fn gated(j: Jmap, h: HeaderMap, form: Option<Form_>, f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static) -> Response {
+    let post = form.is_some();
+    if post && !same_origin(&j, &h) {
+        return deny(StatusCode::FORBIDDEN, "cross-origin request refused");
+    }
+    let Some(token) = cookie_value(&h, cookie_name(&j)) else { return Redirect::to("/ui/login").into_response() };
+    let csrf_header = h.get("x-csrf-token").and_then(|v| v.to_str().ok()).map(String::from);
+    let jj = j.clone();
+    let res = blocking(move || -> StoreResult<Result<Out, ()>> {
+        let Some(a) = load_actor(&jj.store, &token, !post)? else { return Ok(Err(())) };
+        let empty = Form_::new();
+        let form_ref = form.as_ref().unwrap_or(&empty);
+        if post {
+            let sent = form_ref.get("_csrf").cloned().or(csrf_header).unwrap_or_default();
+            if !ct_eq(&sent, &a.csrf) {
+                return Ok(Ok(Out::Deny(StatusCode::FORBIDDEN, "missing or invalid CSRF token")));
+            }
+        }
+        let out = f(&jj, &a, form_ref)?;
+        if let Out::Logout = out {
+            jj.store.read(|c| Ok(c.execute("DELETE FROM ui_sessions WHERE hash=?", [&a.token_hash])?))?;
+        }
+        Ok(Ok(out))
+    })
+    .await;
+    match res {
+        Ok(Ok(Out::Page(html))) => Html(html).into_response(),
+        Ok(Ok(Out::Go(to))) => Redirect::to(&to).into_response(),
+        Ok(Ok(Out::Deny(st, m))) => deny(st, m),
+        Ok(Ok(Out::Logout)) => {
+            let mut r = Redirect::to("/ui/login").into_response();
+            r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, "", 0));
+            r
+        }
+        Ok(Err(())) => {
+            let mut r = Redirect::to("/ui/login").into_response();
+            r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, "", 0));
+            r
+        }
+        Err(e) => {
+            tracing::error!("ui: {e}");
+            deny(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+fn render<T: Template>(t: T) -> StoreResult<Out> {
+    Ok(Out::Page(t.render().map_err(|e| e.to_string())?))
+}
+
+// ---- router ----
+
+pub fn router(j: Jmap) -> Router {
+    Router::new()
+        .route("/ui", get(|| async { Redirect::to("/ui/domains") }))
+        .route("/ui/login", get(login_page).post(login_submit))
+        .route("/ui/logout", post(logout))
+        .route("/ui/domains", get(domains_page).post(domain_create))
+        .route("/ui/domains/{id}", get(domain_page))
+        .route("/ui/domains/{id}/accounts", post(account_create))
+        .route("/ui/domains/{id}/accounts/{aid}/password", post(account_password))
+        .route("/ui/domains/{id}/accounts/{aid}/enabled", post(account_enabled))
+        .route("/ui/domains/{id}/admins", post(domain_admin))
+        .route("/ui/domains/{id}/aliases", post(alias_save))
+        .route("/ui/domains/{id}/aliases/delete", post(alias_delete))
+        .route("/ui/me", get(me_page))
+        .route("/ui/me/password", post(me_password))
+        .route("/ui/assets/{name}", get(asset))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(j)
+}
+
+async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    for (k, v) in [
+        ("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+    ] {
+        h.insert(k, HeaderValue::from_static(v));
+    }
+    h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    r
+}
+
+async fn asset(Path(name): Path<String>) -> Response {
+    let (bytes, ty): (&'static [u8], &str) = match name.as_str() {
+        "bootstrap.min.css" => (include_bytes!("../assets/bootstrap.min.css"), "text/css; charset=utf-8"),
+        "bootstrap.bundle.min.js" => (include_bytes!("../assets/bootstrap.bundle.min.js"), "text/javascript; charset=utf-8"),
+        "htmx.min.js" => (include_bytes!("../assets/htmx.min.js"), "text/javascript; charset=utf-8"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response()
+}
+
+// ---- login / logout ----
+
+fn login_html(msg: Option<&str>) -> Response {
+    let ctx = Ctx { email: String::new(), csrf: String::new(), is_super: false, ok: None, err: msg.map(String::from) };
+    match (LoginPage { ctx }).render() {
+        Ok(h) => Html(h).into_response(),
+        Err(_) => deny(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
+}
+
+async fn login_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    if let Some(t) = cookie_value(&h, cookie_name(&j)) {
+        let store = j.store.clone();
+        if blocking(move || load_actor(&store, &t, false).ok().flatten().is_some()).await {
+            return Redirect::to("/ui/domains").into_response();
+        }
+    }
+    login_html(None)
+}
+
+async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    if !same_origin(&j, &h) {
+        return deny(StatusCode::FORBIDDEN, "cross-origin request refused");
+    }
+    let (email, pw) = (f.get("email").cloned().unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
+    let jj = j.clone();
+    let res = blocking(move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
+        Ok(match login(&jj.store, &jj.limiter, &email, &pw)? {
+            Login::Ok(acct) => {
+                let (token, csrf) = (random_hex(32)?, random_hex(16)?);
+                jj.store.read(|c| Ok(c.execute("INSERT INTO ui_sessions (hash, account_id, csrf, expires_at) VALUES (?,?,?,?)", params![hash(&[&token]), acct, csrf, now() + SESSION_TTL])?))?;
+                Ok(token)
+            }
+            Login::Invalid => Err((StatusCode::UNAUTHORIZED, "Incorrect email or password.")),
+            Login::Locked(_) => Err((StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again later.")),
+            Login::Busy => Err((StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Please try again.")),
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(token)) => {
+            let mut r = Redirect::to("/ui/domains").into_response();
+            r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, &token, SESSION_TTL));
+            r
+        }
+        Ok(Err((st, m))) => {
+            let mut r = login_html(Some(m));
+            *r.status_mut() = st;
+            r
+        }
+        _ => deny(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
+}
+
+async fn logout(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |_, _, _| Ok(Out::Logout)).await
+}
+
+// ---- domains ----
+
+async fn domains_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |j, a, _| {
+        if !a.is_super && a.domains.is_empty() {
+            return Ok(Out::Go("/ui/me".into()));
+        }
+        let domains = j.store.domains()?.into_iter().filter(|d| a.administers(d.id)).map(|d| Ok(DomainRow { accounts: j.store.accounts_in_domain(d.id)?.len(), id: d.id, name: d.name })).collect::<StoreResult<Vec<_>>>()?;
+        render(DomainsPage { ctx: a.ctx(), domains })
+    })
+    .await
+}
+
+async fn domain_create(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can add domains"));
+        }
+        match j.store.create_domain(f.get("name").map(String::as_str).unwrap_or("")) {
+            Ok(id) => Ok(Out::Go(format!("/ui/domains/{id}"))),
+            Err(e) => {
+                set_flash(&j.store, a, false, &e.to_string());
+                Ok(Out::Go("/ui/domains".into()))
+            }
+        }
+    })
+    .await
+}
+
+fn domain_view(j: &Jmap, a: &Actor, id: u32) -> StoreResult<Result<(String, Vec<AccountRow>), Out>> {
+    let Some(name) = j.store.domain_name(id)?.filter(|_| a.administers(id)) else { return Ok(Err(Out::Deny(StatusCode::NOT_FOUND, "not found"))) };
+    Ok(Ok((name, j.store.accounts_in_domain(id)?)))
+}
+
+async fn domain_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) -> Response {
+    gated(j, h, None, move |j, a, _| {
+        let (name, rows) = match domain_view(j, a, id)? {
+            Ok(v) => v,
+            Err(o) => return Ok(o),
+        };
+        let admins = j.store.domain_admin_emails(id)?;
+        let accounts = rows.into_iter().map(|r| AcctView { id: r.id, is_super: r.role == "superadmin", is_admin: admins.contains(&r.email), enabled: r.enabled, email: r.email }).collect();
+        let aliases = j.store.aliases(id)?.into_iter().map(|al| AliasView { catch_all: al.address.starts_with("*@"), targets: al.targets.join(", "), address: al.address }).collect();
+        render(DomainPage { ctx: a.ctx(), id, name, accounts, aliases })
+    })
+    .await
+}
+
+fn password_ok(pw: &str) -> Result<(), &'static str> {
+    match pw.chars().count() {
+        n if n < MIN_PASSWORD => Err("The password must have at least 8 characters."),
+        n if n > MAX_PASSWORD => Err("The password is too long."),
+        _ => Ok(()),
+    }
+}
+
+async fn account_create(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        let (name, _) = match domain_view(j, a, id)? {
+            Ok(v) => v,
+            Err(o) => return Ok(o),
+        };
+        let (local, pw) = (f.get("local").map(|s| s.trim().to_lowercase()).unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
+        let email = format!("{local}@{name}");
+        let result = password_ok(&pw).map_err(String::from).and_then(|_| split_email(&email).map(|_| ()).ok_or("That is not a valid address.".to_string())).and_then(|_| {
+            j.store.create_account(&email).map_err(|e| e.to_string())?;
+            j.store.set_password(&email, &pw).map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(()) => set_flash(&j.store, a, true, &format!("Created {email}.")),
+            Err(e) => set_flash(&j.store, a, false, &e),
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+/// An account of this domain that the actor may manage. A domain admin never manages a superadmin.
+fn managed_account(j: &Jmap, a: &Actor, did: u32, aid: u32) -> StoreResult<Result<AccountRow, Out>> {
+    if domain_view(j, a, did)?.is_err() {
+        return Ok(Err(Out::Deny(StatusCode::NOT_FOUND, "not found")));
+    }
+    // The account must live in the domain named in the URL, or the path could be used to reach other domains.
+    let Some(row) = j.store.account_row(aid)?.filter(|r| r.domain_id == did) else { return Ok(Err(Out::Deny(StatusCode::NOT_FOUND, "not found"))) };
+    if row.role == "superadmin" && !a.is_super {
+        return Ok(Err(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can change a superadmin")));
+    }
+    Ok(Ok(row))
+}
+
+async fn account_password(State(j): State<Jmap>, h: HeaderMap, Path((id, aid)): Path<(u32, u32)>, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        let row = match managed_account(j, a, id, aid)? {
+            Ok(r) => r,
+            Err(o) => return Ok(o),
+        };
+        let pw = f.get("password").cloned().unwrap_or_default();
+        match password_ok(&pw) {
+            Err(m) => set_flash(&j.store, a, false, m),
+            Ok(()) => {
+                j.store.set_password(&row.email, &pw)?;
+                j.limiter.forget_verified();
+                revoke_sessions(&j.store, row.id, Some(&a.token_hash).filter(|_| row.id == a.acct).map(|v| v.as_slice()))?;
+                set_flash(&j.store, a, true, &format!("Password changed for {}.", row.email));
+            }
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+async fn account_enabled(State(j): State<Jmap>, h: HeaderMap, Path((id, aid)): Path<(u32, u32)>, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        let row = match managed_account(j, a, id, aid)? {
+            Ok(r) => r,
+            Err(o) => return Ok(o),
+        };
+        let on = f.get("enabled").map(String::as_str) == Some("1");
+        if !on && row.id == a.acct {
+            set_flash(&j.store, a, false, "You cannot disable your own account.");
+        } else {
+            j.store.set_enabled(&row.email, on)?;
+            if !on {
+                j.limiter.forget_verified();
+                revoke_sessions(&j.store, row.id, None)?;
+            }
+            set_flash(&j.store, a, true, &format!("{} {}.", row.email, if on { "enabled" } else { "disabled" }));
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+async fn domain_admin(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can change domain admins"));
+        }
+        let (name, rows) = match domain_view(j, a, id)? {
+            Ok(v) => v,
+            Err(o) => return Ok(o),
+        };
+        let email = f.get("email").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        if !rows.iter().any(|r| r.email == email) {
+            return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found")); // admins are chosen from the domain's own accounts
+        }
+        let on = f.get("on").map(String::as_str) == Some("1");
+        j.store.set_domain_admin(&email, &name, on)?;
+        set_flash(&j.store, a, true, &format!("{email} is {} a domain admin.", if on { "now" } else { "no longer" }));
+        Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+async fn alias_save(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        let (name, _) = match domain_view(j, a, id)? {
+            Ok(v) => v,
+            Err(o) => return Ok(o),
+        };
+        let local = f.get("local").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let targets: Vec<String> = f.get("targets").map(|t| t.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect()).unwrap_or_default();
+        // A domain admin may only point an alias at accounts of domains they administer.
+        let outside = targets.iter().find(|t| j.store.account_by_email(t).ok().flatten().and_then(|i| j.store.account_row(i).ok().flatten()).is_none_or(|r| !a.administers(r.domain_id)));
+        let result = match outside {
+            Some(t) => Err(format!("{t} is not an account you manage.")),
+            None => j.store.set_alias(&format!("{local}@{name}"), &targets).map_err(|e| e.to_string()),
+        };
+        match result {
+            Ok(()) => set_flash(&j.store, a, true, &format!("Saved {local}@{name}.")),
+            Err(e) => set_flash(&j.store, a, false, &e),
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+async fn alias_delete(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        if domain_view(j, a, id)?.is_err() {
+            return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found"));
+        }
+        let address = f.get("address").map(|s| s.to_lowercase()).unwrap_or_default();
+        // Only aliases of this domain can be deleted through this domain's URL.
+        if j.store.aliases(id)?.iter().any(|al| al.address == address) {
+            j.store.delete_alias(&address)?;
+            set_flash(&j.store, a, true, &format!("Deleted {address}."));
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}")))
+    })
+    .await
+}
+
+// ---- my account ----
+
+async fn me_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |j, a, _| render(MePage { ctx: a.ctx(), sending: j.store.sendable(a.acct)?.join(", ") })).await
+}
+
+async fn me_password(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        let (current, new) = (f.get("current").cloned().unwrap_or_default(), f.get("new").cloned().unwrap_or_default());
+        if let Err(m) = password_ok(&new) {
+            set_flash(&j.store, a, false, m);
+        } else if login(&j.store, &j.limiter, &a.email, &current)? != Login::Ok(a.acct) {
+            set_flash(&j.store, a, false, "The current password is not correct.");
+        } else {
+            j.store.set_password(&a.email, &new)?;
+            j.limiter.forget_verified();
+            revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
+            set_flash(&j.store, a, true, "Password changed. Other sessions were signed out.");
+        }
+        Ok(Out::Go("/ui/me".into()))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const ORIGIN: &str = "https://mail.test";
+
+    struct Env {
+        app: Router,
+        store: Arc<Store>,
+    }
+
+    fn setup() -> Env {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        for d in ["d1.org", "d2.org"] {
+            store.create_domain(d).unwrap();
+        }
+        for (e, pw) in [("root@d1.org", "root-password"), ("dan@d1.org", "dan-password"), ("uma@d1.org", "uma-password"), ("sam@d2.org", "sam-password")] {
+            store.create_account(e).unwrap();
+            store.set_password(e, pw).unwrap();
+        }
+        store.set_role("root@d1.org", "superadmin").unwrap();
+        store.set_domain_admin("dan@d1.org", "d1.org", true).unwrap();
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default());
+        Env { app: router(j.clone()).merge(crate::jmap::router(j)), store }
+    }
+
+    struct Resp {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> Resp {
+        let r = app.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (r.status(), r.headers().clone());
+        Resp { status, headers, body: String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).into_owned() }
+    }
+
+    fn form_body(fields: &[(&str, &str)]) -> String {
+        fields.iter().map(|(k, v)| format!("{}={}", crate::oauth::pct(k), crate::oauth::pct(v))).collect::<Vec<_>>().join("&")
+    }
+
+    /// A signed-in browser: session cookie and the CSRF token the pages carry.
+    struct Browser {
+        cookie: String,
+        csrf: String,
+    }
+
+    async fn sign_in(e: &Env, email: &str, pw: &str) -> Browser {
+        let r = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw)]))).unwrap()).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{email}: {}", r.body);
+        let cookie = r.headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let mut b = Browser { cookie, csrf: String::new() };
+        let page = b.get(e, "/ui/me").await;
+        b.csrf = page.body.split("\"X-CSRF-Token\": \"").nth(1).and_then(|s| s.split('"').next()).unwrap().to_string();
+        b
+    }
+
+    impl Browser {
+        async fn get(&self, e: &Env, path: &str) -> Resp {
+            send(&e.app, Request::get(path).header("cookie", &self.cookie).body(Body::empty()).unwrap()).await
+        }
+        async fn post(&self, e: &Env, path: &str, fields: &[(&str, &str)]) -> Resp {
+            let mut f = fields.to_vec();
+            f.push(("_csrf", &self.csrf));
+            self.post_raw(e, path, &form_body(&f), Some(ORIGIN)).await
+        }
+        async fn post_raw(&self, e: &Env, path: &str, body: &str, origin: Option<&str>) -> Resp {
+            let mut r = Request::post(path).header("cookie", &self.cookie).header("content-type", "application/x-www-form-urlencoded");
+            if let Some(o) = origin {
+                r = r.header("origin", o);
+            }
+            send(&e.app, r.body(Body::from(body.to_string())).unwrap()).await
+        }
+        /// Follow a POST/redirect/GET and return the page that shows the flash message.
+        async fn follow(&self, e: &Env, r: &Resp) -> Resp {
+            assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+            self.get(e, r.headers[header::LOCATION].to_str().unwrap()).await
+        }
+    }
+
+    fn basic(e: &Env, user: &str, pw: &str) -> impl std::future::Future<Output = StatusCode> {
+        let app = e.app.clone();
+        let h = format!("Basic {}", B64.encode(format!("{user}:{pw}")));
+        async move { send(&app, Request::get("/jmap/session").header("authorization", h).body(Body::empty()).unwrap()).await.status }
+    }
+
+    #[tokio::test]
+    async fn sessions_cookies_csrf_and_origin() {
+        let e = setup();
+        let anon = send(&e.app, Request::get("/ui/domains").body(Body::empty()).unwrap()).await;
+        assert_eq!((anon.status, anon.headers[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/ui/login"));
+        let page = send(&e.app, Request::get("/ui/login").body(Body::empty()).unwrap()).await;
+        assert!(page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("script-src 'self'") && page.headers["x-frame-options"] == "DENY" && page.headers[header::CACHE_CONTROL] == "no-store");
+
+        // wrong password: no cookie; cross-origin login refused
+        let bad = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "nope")]))).unwrap()).await;
+        assert_eq!((bad.status, bad.headers.contains_key(header::SET_COOKIE), bad.body.contains("Incorrect email or password")), (StatusCode::UNAUTHORIZED, false, true));
+        let evil = send(&e.app, Request::post("/ui/login").header("origin", "https://evil.test").header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "root-password")]))).unwrap()).await;
+        assert_eq!((evil.status, evil.headers.contains_key(header::SET_COOKIE)), (StatusCode::FORBIDDEN, false));
+
+        // the session cookie is host-locked, HttpOnly, SameSite and Secure behind https
+        let r = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "root-password")]))).unwrap()).await;
+        let c = r.headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(c.starts_with("__Host-p2j=") && c.contains("HttpOnly") && c.contains("SameSite=Lax") && c.contains("Secure") && c.contains("Path=/"), "{c}");
+
+        let root = sign_in(&e, "root@d1.org", "root-password").await;
+        // a POST needs the CSRF token and our own origin
+        assert_eq!(root.post_raw(&e, "/ui/domains", "name=new.org", Some(ORIGIN)).await.status, StatusCode::FORBIDDEN); // no token
+        assert_eq!(root.post_raw(&e, "/ui/domains", &format!("name=new.org&_csrf={}x", root.csrf), Some(ORIGIN)).await.status, StatusCode::FORBIDDEN); // wrong token
+        assert_eq!(root.post_raw(&e, "/ui/domains", &format!("name=new.org&_csrf={}", root.csrf), Some("https://evil.test")).await.status, StatusCode::FORBIDDEN); // right token, wrong origin
+        assert_eq!(e.store.domain_id("new.org").unwrap(), None);
+        assert_eq!(root.post(&e, "/ui/domains", &[("name", "new.org")]).await.status, StatusCode::SEE_OTHER);
+        assert!(e.store.domain_id("new.org").unwrap().is_some());
+        // htmx sends the token as a header instead of a form field
+        let hx = send(&e.app, Request::post("/ui/domains").header("cookie", &root.cookie).header("origin", ORIGIN).header("x-csrf-token", &root.csrf).header("content-type", "application/x-www-form-urlencoded").body(Body::from("name=htmx.org")).unwrap()).await;
+        assert_eq!(hx.status, StatusCode::SEE_OTHER);
+
+        // an expired session is refused; logout ends the session server-side
+        let me = sign_in(&e, "uma@d1.org", "uma-password").await;
+        e.store.read(|c| Ok(c.execute("UPDATE ui_sessions SET expires_at=0 WHERE account_id=(SELECT id FROM accounts WHERE email='uma@d1.org')", [])?)).unwrap();
+        assert_eq!(me.get(&e, "/ui/me").await.status, StatusCode::SEE_OTHER);
+        let me = sign_in(&e, "uma@d1.org", "uma-password").await;
+        let out = me.post(&e, "/ui/logout", &[]).await;
+        assert!(out.headers[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(me.get(&e, "/ui/me").await.headers[header::LOCATION], "/ui/login"); // the old cookie is dead
+
+        // static assets need no session and are never executable user content
+        let js = send(&e.app, Request::get("/ui/assets/htmx.min.js").body(Body::empty()).unwrap()).await;
+        assert_eq!((js.status, js.headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/javascript"), js.body.len() > 10_000), (StatusCode::OK, true, true));
+        assert_eq!(send(&e.app, Request::get("/ui/assets/..%2fCargo.toml").body(Body::empty()).unwrap()).await.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn roles_keep_domains_and_superadmins_apart() {
+        let e = setup();
+        let (d1, d2) = (e.store.domain_id("d1.org").unwrap().unwrap(), e.store.domain_id("d2.org").unwrap().unwrap());
+        let (root, dan, uma) = (sign_in(&e, "root@d1.org", "root-password").await, sign_in(&e, "dan@d1.org", "dan-password").await, sign_in(&e, "uma@d1.org", "uma-password").await);
+        let id_of = |email: &str| e.store.account_by_email(email).unwrap().unwrap();
+
+        // a plain user has no admin pages
+        assert_eq!(uma.get(&e, "/ui/domains").await.headers[header::LOCATION], "/ui/me");
+        assert_eq!(uma.get(&e, &format!("/ui/domains/{d1}")).await.status, StatusCode::NOT_FOUND);
+        // a domain admin sees only their domain, and cannot add domains or admins
+        let list = dan.get(&e, "/ui/domains").await.body;
+        assert!(list.contains("d1.org") && !list.contains("d2.org"));
+        assert_eq!(dan.get(&e, &format!("/ui/domains/{d2}")).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(dan.post(&e, "/ui/domains", &[("name", "x.org")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/admins"), &[("email", "uma@d1.org"), ("on", "1")]).await.status, StatusCode::FORBIDDEN);
+        // the URL cannot be used to reach an account of another domain, or a superadmin
+        let sam = id_of("sam@d2.org");
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{sam}/password"), &[("password", "hijacked-pw")]).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d2}/accounts/{sam}/password"), &[("password", "hijacked-pw")]).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{}/password", id_of("root@d1.org")), &[("password", "hijacked-pw")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(basic(&e, "sam@d2.org", "sam-password").await, StatusCode::OK); // nothing changed
+        assert_eq!(basic(&e, "root@d1.org", "root-password").await, StatusCode::OK);
+
+        // domain admin work: add an account, an alias to it, and reject bad input with a flash message
+        let r = dan.post(&e, &format!("/ui/domains/{d1}/accounts"), &[("local", "zed"), ("password", "short")]).await;
+        assert!(dan.follow(&e, &r).await.body.contains("at least 8 characters"));
+        assert_eq!(e.store.account_by_email("zed@d1.org").unwrap(), None);
+        let r = dan.post(&e, &format!("/ui/domains/{d1}/accounts"), &[("local", "zed"), ("password", "zed-password")]).await;
+        assert!(dan.follow(&e, &r).await.body.contains("Created zed@d1.org."));
+        assert_eq!(basic(&e, "zed@d1.org", "zed-password").await, StatusCode::OK);
+        let r = dan.post(&e, &format!("/ui/domains/{d1}/aliases"), &[("local", "sales"), ("targets", "zed@d1.org, uma@d1.org")]).await;
+        let page = dan.follow(&e, &r).await.body;
+        assert!(page.contains("Saved sales@d1.org.") && page.contains("zed@d1.org, uma@d1.org"));
+        assert_eq!(e.store.resolve_recipient("sales@d1.org").unwrap().len(), 2);
+        // an alias may only point at accounts the admin manages; what they typed is shown escaped, never as markup
+        let r = dan.post(&e, &format!("/ui/domains/{d1}/aliases"), &[("local", "leak"), ("targets", "sam@d2.org")]).await;
+        assert!(dan.follow(&e, &r).await.body.contains("not an account you manage"));
+        let r = dan.post(&e, &format!("/ui/domains/{d1}/aliases"), &[("local", "x"), ("targets", "<img src=x onerror=alert(1)>")]).await;
+        let page = dan.follow(&e, &r).await.body;
+        assert!(page.contains("&#60;img") && !page.contains("<img"), "{page}"); // askama escapes < as &#60;
+        // deleting through another domain's URL does nothing
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/aliases/delete"), &[("address", "sales@d1.org")]).await.status, StatusCode::SEE_OTHER);
+        assert!(e.store.resolve_recipient("sales@d1.org").unwrap().is_empty());
+        // a superadmin can do what a domain admin cannot
+        assert_eq!(root.post(&e, &format!("/ui/domains/{d2}/admins"), &[("email", "sam@d2.org"), ("on", "1")]).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(e.store.admin_domains(sam).unwrap(), vec![d2]);
+        assert!(root.get(&e, &format!("/ui/domains/{d2}")).await.body.contains("sam@d2.org"));
+    }
+
+    #[tokio::test]
+    async fn password_change_and_disable_take_effect_immediately() {
+        let e = setup();
+        let d1 = e.store.domain_id("d1.org").unwrap().unwrap();
+        let (dan, uma) = (sign_in(&e, "dan@d1.org", "dan-password").await, sign_in(&e, "uma@d1.org", "uma-password").await);
+        // warm the 60 s login cache, then change the password: the old one must stop working at once
+        assert_eq!(basic(&e, "uma@d1.org", "uma-password").await, StatusCode::OK);
+        let r = uma.post(&e, "/ui/me/password", &[("current", "wrong"), ("new", "new-password-1")]).await;
+        assert!(uma.follow(&e, &r).await.body.contains("current password is not correct"));
+        let r = uma.post(&e, "/ui/me/password", &[("current", "uma-password"), ("new", "new-password-1")]).await;
+        assert!(uma.follow(&e, &r).await.body.contains("Password changed"));
+        assert_eq!((basic(&e, "uma@d1.org", "uma-password").await, basic(&e, "uma@d1.org", "new-password-1").await), (StatusCode::UNAUTHORIZED, StatusCode::OK));
+        assert_eq!(uma.get(&e, "/ui/me").await.status, StatusCode::OK); // this session survives, other ones would not
+
+        // a domain admin disabling an account cuts off password, cached login and web session together
+        let uma2 = sign_in(&e, "uma@d1.org", "new-password-1").await;
+        assert_eq!(basic(&e, "uma@d1.org", "new-password-1").await, StatusCode::OK);
+        let uid = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{uid}/enabled"), &[("enabled", "0")]).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(basic(&e, "uma@d1.org", "new-password-1").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(uma2.get(&e, "/ui/me").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(sign_in_status(&e, "uma@d1.org", "new-password-1").await, StatusCode::UNAUTHORIZED);
+        // nobody can disable themselves
+        let did = e.store.account_by_email("dan@d1.org").unwrap().unwrap();
+        let r = dan.post(&e, &format!("/ui/domains/{d1}/accounts/{did}/enabled"), &[("enabled", "0")]).await;
+        assert!(dan.follow(&e, &r).await.body.contains("cannot disable your own account"));
+        assert_eq!(dan.get(&e, "/ui/me").await.status, StatusCode::OK);
+    }
+
+    async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {
+        send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw)]))).unwrap()).await.status
+    }
+}

@@ -29,6 +29,11 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - Webhook replies: 200 ok/duplicate, 403 permanent reject (Postmark stops retrying), 5xx transient (retries ~10.4 h)
 - `RawEmail` is only present when `RawEmailEnabled` is set on the Postmark server; missing it is a 5xx config error
 
+## Web UI
+- `/ui/*` (Bootstrap 5.3 + htmx, askama templates in `templates/`, assets vendored in `assets/` with `SHA256SUMS`); every page goes through `ui::gated` (origin, session, CSRF, then handler). Flash messages live in the session row, never in URLs
+- Anything that changes a password or disables an account must call `limiter.forget_verified()` and `revoke_sessions`, or cached logins keep working for 60 s
+- Queued mail re-checks the account and sending address at send time (`send_due`)
+
 ## Docs
 - `docs/compat/bulwark.md`: how to run the pinned Bulwark against the server (Docker + single-origin Caddy) and what it needs
 - `docs/external/{postmark,cloudflare,bulwark}`: Postmark/Bulwark pages are raw HTML (no pandoc; strip with `perl -0pe 's/<[^>]+>/ /g'`), Cloudflare pages are markdown via `<url>index.md`

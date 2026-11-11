@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS domains (id INTEGER PRIMARY KEY, name TEXT NOT NULL U
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT,
   domain_id INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT 'user', enabled INTEGER NOT NULL DEFAULT 1);
+-- Web UI sessions: only a hash of the cookie value is stored.
+CREATE TABLE IF NOT EXISTS ui_sessions (hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, csrf TEXT NOT NULL, expires_at INTEGER NOT NULL, flash TEXT);
 CREATE TABLE IF NOT EXISTS domain_admins (account_id INTEGER, domain_id INTEGER, PRIMARY KEY (account_id, domain_id)) WITHOUT ROWID;
 -- address is local@domain, or *@domain for the catch-all; targets is a JSON array of account ids.
 CREATE TABLE IF NOT EXISTS aliases (address TEXT PRIMARY KEY, domain_id INTEGER NOT NULL, targets TEXT NOT NULL);

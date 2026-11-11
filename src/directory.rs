@@ -26,6 +26,15 @@ pub struct Domain {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct AccountRow {
+    pub id: u32,
+    pub email: String,
+    pub role: String,
+    pub enabled: bool,
+    pub domain_id: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Alias {
     pub address: String,
     pub targets: Vec<String>,
@@ -157,6 +166,33 @@ impl Store {
                 }
             }
             Ok(vec![])
+        })
+    }
+
+    pub fn domain_name(&self, id: u32) -> Result<Option<String>> {
+        self.read(|c| Ok(c.query_row("SELECT name FROM domains WHERE id=?", [id], |r| r.get(0)).optional()?))
+    }
+
+    /// (id, email, role, enabled, domain id) of one account.
+    pub fn account_row(&self, acct: u32) -> Result<Option<AccountRow>> {
+        self.read(|c| {
+            Ok(c.query_row("SELECT id, email, role, enabled, domain_id FROM accounts WHERE id=?", [acct], |r| Ok(AccountRow { id: r.get(0)?, email: r.get(1)?, role: r.get(2)?, enabled: r.get(3)?, domain_id: r.get(4)? })).optional()?)
+        })
+    }
+
+    pub fn accounts_in_domain(&self, domain_id: u32) -> Result<Vec<AccountRow>> {
+        self.read(|c| {
+            let mut s = c.prepare("SELECT id, email, role, enabled, domain_id FROM accounts WHERE domain_id=? ORDER BY email")?;
+            let r = s.query_map([domain_id], |r| Ok(AccountRow { id: r.get(0)?, email: r.get(1)?, role: r.get(2)?, enabled: r.get(3)?, domain_id: r.get(4)? }))?;
+            Ok(r.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    pub fn domain_admin_emails(&self, domain_id: u32) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut s = c.prepare("SELECT a.email FROM domain_admins d JOIN accounts a ON a.id=d.account_id WHERE d.domain_id=? ORDER BY a.email")?;
+            let r = s.query_map([domain_id], |r| r.get(0))?;
+            Ok(r.collect::<std::result::Result<_, _>>()?)
         })
     }
 

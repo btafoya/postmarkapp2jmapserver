@@ -555,6 +555,13 @@ pub async fn send_due(s: &std::sync::Arc<Store>, pm: &Postmark, now: i64) -> usi
     for d in due {
         let store = s.clone();
         let prep = tokio::task::spawn_blocking(move || -> Result<Prepared, String> {
+            // Authority is re-checked at send time: the account may have been disabled, or the alias removed, since queueing.
+            if !store.account_row(d.acct).map_err(|e| e.to_string())?.is_some_and(|r| r.enabled) {
+                return Err("the account is disabled".to_string());
+            }
+            if !store.sendable(d.acct).map_err(|e| e.to_string())?.iter().any(|e| e.eq_ignore_ascii_case(&d.from)) {
+                return Err("the sender address is no longer allowed for this account".to_string());
+            }
             let m = mail::email(&store, d.acct, d.email_id).map_err(|e| e.to_string())?.ok_or("email was deleted")?;
             let raw = store.blob(&m.blob_id).map_err(|e| e.to_string())?.ok_or("blob missing")?;
             build_payload(&raw, &d.from, Some(d.rcpts.clone())).map_err(|(_, m)| m)
@@ -912,5 +919,34 @@ mod tests {
         assert_eq!(submit(&id_of("eve@example.com"), draft("eve@example.com")), "invalidProperties"); // someone else's address
         assert_eq!(submit(&id_of("anything@example.com"), draft("bob@example.com")), "invalidProperties"); // catch-all is no identity
         let _ = b;
+    }
+
+    #[tokio::test]
+    async fn queued_mail_is_not_sent_once_authority_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(dir.path()).unwrap());
+        let a = s.create_account("bob@example.com").unwrap();
+        s.set_alias("sales@example.com", &["bob@example.com".into()]).unwrap();
+        let drafts = s.mailbox_by_role(a, "drafts").unwrap().unwrap().id;
+        let queue = |from: &str| {
+            let d = json!({"mailboxIds": {id('m', drafts): true}, "from": [{"email": from}], "to": [{"email": "x@y.org"}], "subject": "s", "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "t"}}});
+            let eid = create_draft(&s, a, &d).unwrap()["id"].as_str().unwrap().to_string();
+            let sub = create_submission(&s, a, &json!({"identityId": crate::directory::identity_id(from), "emailId": eid})).unwrap().0;
+            parse_id('s', sub["id"].as_str().unwrap()).unwrap() as i64
+        };
+        let state = |sid: i64| -> (String, i64) { s.read(|c| Ok(c.query_row("SELECT status, attempts FROM submissions WHERE id=?", [sid], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap() };
+        // Nothing listens here: if the worker tried to send, the submission would stay pending and retry.
+        let pm = Postmark::new("http://127.0.0.1:9", "t");
+
+        let (by_alias, by_account, control) = (queue("sales@example.com"), queue("bob@example.com"), queue("bob@example.com"));
+        s.delete_alias("sales@example.com").unwrap(); // the alias is withdrawn after queueing
+        send_due(&s, &pm, now()).await;
+        assert_eq!(state(by_alias), ("failed".to_string(), 1));
+        assert_eq!(state(by_account).0, "pending"); // still allowed: a real send was attempted and will be retried
+        assert_eq!(state(control).0, "pending");
+        // the account is disabled after queueing: the rest fail too, and nothing is attempted for them
+        s.set_enabled("bob@example.com", false).unwrap();
+        send_due(&s, &pm, now() + 1_000_000).await;
+        assert_eq!((state(by_account), state(control)), (("failed".to_string(), 2), ("failed".to_string(), 2)));
     }
 }

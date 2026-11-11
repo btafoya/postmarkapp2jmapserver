@@ -6,6 +6,7 @@ mod mail;
 mod oauth;
 mod outbound;
 mod store;
+mod ui;
 mod webhook;
 
 use std::{env, path::Path, sync::Arc, time::Duration};
@@ -69,6 +70,7 @@ async fn run() -> store::Result<()> {
             let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify);
             let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
                 .merge(jmap::router(j.clone()))
+                .merge(ui::router(j.clone()))
                 .merge(oauth::router(oauth::Oauth::load(j)?));
             let app = app.layer(axum::middleware::from_fn(access_log));
             let listen = env::var("P2J_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());

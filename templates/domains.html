@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Domains{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">Domains</h1>
+<div class="card mb-4"><div class="table-responsive"><table class="table table-hover align-middle mb-0">
+  <thead><tr><th>Domain</th><th class="text-end">Accounts</th><th></th></tr></thead>
+  <tbody>
+  {% for d in domains %}
+    <tr><td>{{ d.name }}</td><td class="text-end">{{ d.accounts }}</td><td class="text-end"><a class="btn btn-sm btn-outline-primary" href="/ui/domains/{{ d.id }}">Manage</a></td></tr>
+  {% endfor %}
+  {% if domains.is_empty() %}<tr><td colspan="3" class="text-body-secondary">No domains yet.</td></tr>{% endif %}
+  </tbody></table></div></div>
+{% if ctx.is_super %}
+<form class="row g-2" method="post" action="/ui/domains">
+  <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+  <div class="col-sm-6 col-md-4"><label class="visually-hidden" for="name">Domain name</label>
+    <input class="form-control" id="name" name="name" placeholder="example.com" required></div>
+  <div class="col-auto"><button class="btn btn-primary">Add domain</button></div>
+</form>
+{% endif %}
+{% endblock %}

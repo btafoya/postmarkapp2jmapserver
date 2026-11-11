@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}My account{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">My account</h1>
+<div class="card mb-4" style="max-width: 32rem"><div class="card-body">
+  <h2 class="h5">Change password</h2>
+  <form method="post" action="/ui/me/password">
+    <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+    <div class="mb-3"><label class="form-label" for="current">Current password</label><input class="form-control" id="current" name="current" type="password" autocomplete="current-password" required></div>
+    <div class="mb-3"><label class="form-label" for="new">New password</label><input class="form-control" id="new" name="new" type="password" autocomplete="new-password" minlength="8" required></div>
+    <button class="btn btn-primary">Change password</button>
+  </form>
+</div></div>
+<p class="text-body-secondary">Sending addresses: {{ sending }}</p>
+{% endblock %}

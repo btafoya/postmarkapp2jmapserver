@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}{{ name }}{% endblock %}
+{% block content %}
+<nav aria-label="breadcrumb"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="/ui/domains">Domains</a></li><li class="breadcrumb-item active">{{ name }}</li></ol></nav>
+
+<h2 class="h5">Accounts</h2>
+<div class="card mb-3"><div class="table-responsive"><table class="table align-middle mb-0">
+  <thead><tr><th>Address</th><th>Status</th><th>Set password</th><th></th></tr></thead><tbody>
+  {% for a in accounts %}
+  <tr>
+    <td>{{ a.email }}{% if a.is_super %} <span class="badge text-bg-danger">superadmin</span>{% endif %}{% if a.is_admin %} <span class="badge text-bg-info">domain admin</span>{% endif %}</td>
+    <td>{% if a.enabled %}<span class="badge text-bg-success">enabled</span>{% else %}<span class="badge text-bg-secondary">disabled</span>{% endif %}</td>
+    <td>
+      <form class="d-flex gap-2" method="post" action="/ui/domains/{{ id }}/accounts/{{ a.id }}/password">
+        <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+        <input class="form-control form-control-sm" name="password" type="password" autocomplete="new-password" minlength="8" placeholder="New password" aria-label="New password for {{ a.email }}" required>
+        <button class="btn btn-sm btn-outline-primary">Set</button>
+      </form>
+    </td>
+    <td class="text-end text-nowrap">
+      <form class="d-inline" method="post" action="/ui/domains/{{ id }}/accounts/{{ a.id }}/enabled">
+        <input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="enabled" value="{% if a.enabled %}0{% else %}1{% endif %}">
+        <button class="btn btn-sm btn-outline-secondary" {% if a.enabled %}hx-confirm="Disable {{ a.email }}? They will no longer receive mail or sign in."{% endif %}>{% if a.enabled %}Disable{% else %}Enable{% endif %}</button>
+      </form>
+      {% if ctx.is_super %}
+      <form class="d-inline" method="post" action="/ui/domains/{{ id }}/admins">
+        <input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="email" value="{{ a.email }}"><input type="hidden" name="on" value="{% if a.is_admin %}0{% else %}1{% endif %}">
+        <button class="btn btn-sm btn-outline-secondary">{% if a.is_admin %}Remove admin{% else %}Make admin{% endif %}</button>
+      </form>
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody></table></div></div>
+<form class="row g-2 mb-4" method="post" action="/ui/domains/{{ id }}/accounts">
+  <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+  <div class="col-sm-4"><div class="input-group"><input class="form-control" name="local" placeholder="user" aria-label="Local part" required><span class="input-group-text">@{{ name }}</span></div></div>
+  <div class="col-sm-4"><input class="form-control" name="password" type="password" autocomplete="new-password" minlength="8" placeholder="Password (8+ characters)" aria-label="Password" required></div>
+  <div class="col-auto"><button class="btn btn-primary">Add account</button></div>
+</form>
+
+<h2 class="h5">Aliases</h2>
+<div class="card mb-3"><div class="table-responsive"><table class="table align-middle mb-0">
+  <thead><tr><th>Address</th><th>Delivers to</th><th></th></tr></thead><tbody>
+  {% for al in aliases %}
+  <tr><td>{{ al.address }}{% if al.catch_all %} <span class="badge text-bg-warning">catch-all</span>{% endif %}</td><td>{{ al.targets }}</td>
+    <td class="text-end"><form method="post" action="/ui/domains/{{ id }}/aliases/delete"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="address" value="{{ al.address }}">
+      <button class="btn btn-sm btn-outline-danger" hx-confirm="Delete {{ al.address }}?">Delete</button></form></td></tr>
+  {% endfor %}
+  {% if aliases.is_empty() %}<tr><td colspan="3" class="text-body-secondary">No aliases.</td></tr>{% endif %}
+  </tbody></table></div></div>
+<form class="row g-2" method="post" action="/ui/domains/{{ id }}/aliases">
+  <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+  <div class="col-sm-4"><div class="input-group"><input class="form-control" name="local" placeholder="sales, or * for catch-all" aria-label="Alias local part" required><span class="input-group-text">@{{ name }}</span></div></div>
+  <div class="col-sm-5"><input class="form-control" name="targets" placeholder="accounts, separated by spaces or commas" aria-label="Target accounts" required></div>
+  <div class="col-auto"><button class="btn btn-primary">Save alias</button></div>
+</form>
+{% endblock %}

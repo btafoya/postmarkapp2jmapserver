@@ -54,7 +54,7 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 ## Stage 3.2: Web UI shell and sessions
 **Goal**: Bootstrap 5.3 + htmx vendored and embedded, askama templates, cookie sessions with CSRF, login/logout, RBAC, domains/accounts/aliases pages, self-service password change.
 **Tests**: session, CSRF and RBAC refusals; domain admin cannot touch another domain.
-**Status**: Not Started
+**Status**: Complete (domains, accounts, aliases, admins, self-service password; verified in a real browser)
 
 ## Stage 3.3: 2FA
 **Goal**: TOTP with recovery codes (required for superadmin), also at the OIDC authorize step; passkeys (WebAuthn) after.
