@@ -71,5 +71,5 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 ## Stage 3.4 slices
 - 3.4.1 Secrets vault (XChaCha20-Poly1305, key file / systemd credential), integrations page, audit log: Complete
 - 3.4.2 Cloudflare DNS client (zones, records, batch, ownership tag) against a mock: Complete
-- 3.4.3 Postmark Account/Server API via the `postmark` crate against a mock: Not Started
+- 3.4.3 Postmark Account/Server API (hand-written: the `postmark` crate cannot set or read the inbound settings) against a modelling mock: Complete
 - 3.4.4 Add-domain wizard (idempotent, resumable, existing-MX stop) + drift view in the UI: Not Started

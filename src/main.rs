@@ -5,6 +5,7 @@ mod jmap;
 mod jmap_mail;
 mod mail;
 mod oauth;
+mod pm_admin;
 mod outbound;
 mod secrets;
 mod store;
