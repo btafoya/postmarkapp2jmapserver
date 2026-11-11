@@ -16,7 +16,8 @@ Delete this file when all stages are complete.
 
 ## Stage 1.3: JMAP core + mail
 **Goal**: session, Mailbox/get|changes, Email/query|get|changes|set, Thread/get, Identity/get, blob download, back-references.
-**Status**: Not Started
+**Status**: Complete
+**Skipped (ponytail)**: Mailbox/set, Email/set create (lands with 1.4), Email/queryChanges, `header:*` properties, eventSourceUrl and push (stage 4), Basic auth (auth stage), full-body text search (FTS5, stage 4).
 
 ## Stage 1.4: Outbound
 **Goal**: EmailSubmission/set → queue → Postmark `/email` worker with retry; delivery webhook updates status.

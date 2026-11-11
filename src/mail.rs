@@ -68,7 +68,7 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
     let from = j(&addrs(msg.from()));
     let to = j(&addrs(msg.to()));
     let cc = j(&addrs(msg.cc()));
-    let preview = msg.body_preview(256).map(|p| p.to_string()).unwrap_or_default();
+    let preview = msg.body_preview(256).map(|p| p.trim().to_string()).unwrap_or_default();
     let has_attachment = msg.attachments().len() > 0;
 
     store.txn(|t| {
@@ -112,6 +112,7 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
             t.tx.execute("INSERT OR IGNORE INTO email_keywords VALUES (?,?,?)", params![d.acct, id as i64, k])?;
         }
         t.change(d.acct, TY_EMAIL, id, Kind::Created);
+        t.change(d.acct, TY_MAILBOX, d.mailbox_id, Kind::Updated); // counts changed
         Ok(Some(id))
     })
 }
@@ -126,7 +127,12 @@ pub fn query_mailbox(store: &Store, acct: u32, mbox: u64) -> Result<Vec<u64>> {
 }
 
 pub fn email(store: &Store, acct: u32, id: u64) -> Result<Option<EmailMeta>> {
-    store.read(|c| {
+    store.read(|c| email_tx(c, acct, id))
+}
+
+/// Same, on any connection or open transaction.
+pub fn email_tx(c: &rusqlite::Connection, acct: u32, id: u64) -> Result<Option<EmailMeta>> {
+    {
         let parse = |s: String| -> Vec<Addr> { serde_json::from_str(&s).unwrap_or_default() };
         let row = c
             .query_row(
@@ -159,5 +165,5 @@ pub fn email(store: &Store, acct: u32, id: u64) -> Result<Option<EmailMeta>> {
         let mut s = c.prepare("SELECT keyword FROM email_keywords WHERE account_id=? AND email_id=?")?;
         m.keywords = s.query_map(params![acct, id as i64], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
         Ok(Some(m))
-    })
+    }
 }

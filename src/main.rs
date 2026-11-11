@@ -1,5 +1,43 @@
+mod jmap;
+mod jmap_mail;
 mod mail;
 mod store;
 mod webhook;
 
-fn main() {}
+use std::{env, path::Path, sync::Arc};
+
+// ponytail: configuration is environment-only; a TOML file comes with the systemd packaging (N1).
+fn var(k: &str) -> store::Result<String> {
+    env::var(k).map_err(|_| format!("{k} is not set").into())
+}
+
+async fn run() -> store::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let store = Arc::new(store::Store::open(Path::new(&env::var("P2J_DATA").unwrap_or_else(|_| "data".into())))?);
+    match (args.first().map(String::as_str), args.get(1)) {
+        (Some("account"), Some(email)) => println!("created account {} (id {})", email, store.create_account(email)?),
+        (Some("token"), Some(email)) => {
+            let acct = store.account_by_email(email)?.ok_or("no such account")?;
+            println!("{}", store.create_token(acct)?);
+        }
+        (None | Some("serve"), _) => {
+            let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
+                .merge(jmap::router(jmap::Jmap { store, base: var("P2J_PUBLIC_URL")?.trim_end_matches('/').into() }));
+            let listen = env::var("P2J_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
+            let listener = tokio::net::TcpListener::bind(&listen).await?;
+            tracing::info!("listening on {listen}");
+            axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
+        }
+        _ => return Err("usage: postmark2jmap [serve] | account <email> | token <email>".into()),
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+    if let Err(e) = run().await {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}

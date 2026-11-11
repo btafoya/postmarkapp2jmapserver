@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS msgids (account_id INTEGER, hash BLOB, thread_id INTE
 CREATE TABLE IF NOT EXISTS changes (
   account_id INTEGER, type INTEGER, seq INTEGER, created TEXT NOT NULL, updated TEXT NOT NULL, destroyed TEXT NOT NULL,
   PRIMARY KEY (account_id, type, seq)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS uploads (account_id INTEGER, blob_id TEXT, size INTEGER NOT NULL, type TEXT NOT NULL, PRIMARY KEY (account_id, blob_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS dedupe (key BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
 ";
 

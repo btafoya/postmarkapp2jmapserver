@@ -1,0 +1,622 @@
+//! JMAP Mail methods (RFC 8621): Mailbox, Email, Thread, Identity.
+use crate::{mail, store::{Kind, Store, TY_EMAIL, TY_MAILBOX, TY_THREAD}};
+use mail_parser::{MessageParser, MessagePart};
+use rusqlite::{params, params_from_iter, types::Value as Sql};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeSet, HashSet};
+
+pub struct MErr(pub &'static str, pub String);
+pub type M = std::result::Result<Value, MErr>;
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for MErr {
+    fn from(e: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        tracing::error!("jmap: {e}");
+        MErr("serverFail", "internal error".into())
+    }
+}
+impl From<rusqlite::Error> for MErr {
+    fn from(e: rusqlite::Error) -> Self {
+        tracing::error!("jmap sql: {e}");
+        MErr("serverFail", "internal error".into())
+    }
+}
+pub fn bad(m: &str) -> MErr {
+    MErr("invalidArguments", m.into())
+}
+
+pub const MAX_OBJECTS: usize = 500;
+
+pub fn id(prefix: char, n: u64) -> String {
+    format!("{prefix}{n:x}")
+}
+pub fn parse_id(prefix: char, s: &str) -> Option<u64> {
+    u64::from_str_radix(s.strip_prefix(prefix)?, 16).ok()
+}
+
+// ---- RFC 3339 (UTC) without a date crate ----
+
+pub fn rfc3339(secs: i64) -> String {
+    let (days, t) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", t / 3600, t % 3600 / 60, t % 60)
+}
+
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d, hh, mm, ss) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    let rest = &s[19..];
+    let rest = if let Some(r) = rest.strip_prefix('.') { r.trim_start_matches(|c: char| c.is_ascii_digit()) } else { rest };
+    let off = match rest {
+        "Z" | "z" => 0,
+        o if o.len() == 6 && (o.starts_with('+') || o.starts_with('-')) => {
+            let v = o[1..3].parse::<i64>().ok()? * 3600 + o[4..6].parse::<i64>().ok()? * 60;
+            if o.starts_with('+') { v } else { -v }
+        }
+        _ => return None,
+    };
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss - off)
+}
+
+// ---- argument helpers ----
+
+fn props(args: &Value) -> Option<HashSet<String>> {
+    args["properties"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+}
+
+fn id_list(args: &Value, prefix: char) -> Result<Option<Vec<(String, Option<u64>)>>, MErr> {
+    match &args["ids"] {
+        Value::Null => Ok(None),
+        Value::Array(a) => {
+            if a.len() > MAX_OBJECTS {
+                return Err(MErr("requestTooLarge", format!("at most {MAX_OBJECTS} ids")));
+            }
+            a.iter()
+                .map(|v| v.as_str().map(|s| (s.to_string(), parse_id(prefix, s))).ok_or_else(|| bad("ids must be strings")))
+                .collect::<Result<_, _>>()
+                .map(Some)
+        }
+        _ => Err(bad("ids must be an array or null")),
+    }
+}
+
+fn keep(mut o: Map<String, Value>, p: &Option<HashSet<String>>) -> Value {
+    if let Some(p) = p {
+        o.retain(|k, _| k == "id" || p.contains(k));
+    }
+    Value::Object(o)
+}
+
+// ---- generic /changes ----
+
+pub fn changes(s: &Store, acct: u32, ty: u8, prefix: char, args: &Value) -> M {
+    let since: u64 = args["sinceState"].as_str().and_then(|v| v.parse().ok()).ok_or_else(|| bad("sinceState"))?;
+    let max = args["maxChanges"].as_u64().unwrap_or(MAX_OBJECTS as u64).clamp(1, MAX_OBJECTS as u64) as usize;
+    let cur = s.state(acct, ty)?;
+    if since > cur {
+        return Err(MErr("cannotCalculateChanges", "unknown state".into()));
+    }
+    let rows: Vec<(u64, String, String, String)> = s.read(|c| {
+        let mut st = c.prepare("SELECT seq, created, updated, destroyed FROM changes WHERE account_id=? AND type=? AND seq>? ORDER BY seq")?;
+        let r = st.query_map(params![acct, ty, since as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(r.collect::<std::result::Result<_, _>>()?)
+    })?;
+    let (mut created, mut updated, mut destroyed) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut new_state = since;
+    let mut more = false;
+    for (seq, c, u, d) in rows {
+        let (c, u, d): (Vec<u64>, Vec<u64>, Vec<u64>) = (serde_json::from_str(&c).unwrap_or_default(), serde_json::from_str(&u).unwrap_or_default(), serde_json::from_str(&d).unwrap_or_default());
+        if new_state > since && created.len() + updated.len() + destroyed.len() + c.len() + u.len() + d.len() > max {
+            more = true;
+            break;
+        }
+        for i in c {
+            created.insert(i);
+        }
+        for i in u {
+            if !created.contains(&i) {
+                updated.insert(i);
+            }
+        }
+        for i in d {
+            if !created.remove(&i) {
+                updated.remove(&i);
+                destroyed.insert(i);
+            }
+        }
+        new_state = seq;
+    }
+    let ids = |s: BTreeSet<u64>| s.into_iter().map(|i| id(prefix, i)).collect::<Vec<_>>();
+    Ok(json!({
+        "accountId": args["accountId"], "oldState": since.to_string(), "newState": new_state.to_string(),
+        "hasMoreChanges": more, "created": ids(created), "updated": ids(updated), "destroyed": ids(destroyed)
+    }))
+}
+
+// ---- Mailbox ----
+
+fn sort_order(role: Option<&str>) -> u32 {
+    match role {
+        Some("inbox") => 10,
+        Some("drafts") => 20,
+        Some("sent") => 30,
+        Some("junk") => 40,
+        Some("trash") => 50,
+        _ => 100,
+    }
+}
+
+pub fn mailbox_get(s: &Store, acct: u32, args: &Value) -> M {
+    let want = id_list(args, 'm')?;
+    let p = props(args);
+    let boxes = s.mailboxes(acct)?;
+    let (mut list, mut not_found) = (vec![], vec![]);
+    let unread = "NOT EXISTS (SELECT 1 FROM email_keywords k WHERE k.account_id=m.account_id AND k.email_id=m.email_id AND k.keyword IN ('$seen','$draft'))";
+    let pick: Vec<_> = match &want {
+        None => boxes.iter().map(|b| (id('m', b.id), Some(b))).collect(),
+        Some(w) => w.iter().map(|(raw, n)| (raw.clone(), n.and_then(|n| boxes.iter().find(|b| b.id == n)))).collect(),
+    };
+    for (raw, b) in pick {
+        let Some(b) = b else {
+            not_found.push(raw);
+            continue;
+        };
+        let (total, unread_n, threads, unread_threads): (i64, i64, i64, i64) = s.read(|c| {
+            let q = |sql: String| -> rusqlite::Result<i64> { c.query_row(&sql, params![acct, b.id as i64], |r| r.get(0)) };
+            Ok((
+                q("SELECT COUNT(*) FROM email_mailboxes m WHERE m.account_id=?1 AND m.mailbox_id=?2".into())?,
+                q(format!("SELECT COUNT(*) FROM email_mailboxes m WHERE m.account_id=?1 AND m.mailbox_id=?2 AND {unread}"))?,
+                q("SELECT COUNT(DISTINCT e.thread_id) FROM email_mailboxes m JOIN emails e ON e.account_id=m.account_id AND e.id=m.email_id WHERE m.account_id=?1 AND m.mailbox_id=?2".into())?,
+                q(format!("SELECT COUNT(DISTINCT e.thread_id) FROM email_mailboxes m JOIN emails e ON e.account_id=m.account_id AND e.id=m.email_id WHERE m.account_id=?1 AND m.mailbox_id=?2 AND {unread}"))?,
+            ))
+        })?;
+        let rights = json!({"mayReadItems":true,"mayAddItems":true,"mayRemoveItems":true,"maySetSeen":true,"maySetKeywords":true,
+            "mayCreateChild":false,"mayRename":false,"mayDelete":false,"maySubmit":true});
+        let o = json!({"id": raw, "name": b.name, "parentId": null, "role": b.role, "sortOrder": sort_order(b.role.as_deref()),
+            "totalEmails": total, "unreadEmails": unread_n, "totalThreads": threads, "unreadThreads": unread_threads,
+            "myRights": rights, "isSubscribed": true});
+        list.push(keep(o.as_object().unwrap().clone(), &p));
+    }
+    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_MAILBOX)?.to_string(), "list": list, "notFound": not_found}))
+}
+
+// ---- Email/query ----
+
+fn like(s: &str) -> String {
+    format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+}
+
+fn filter_sql(f: &Value, p: &mut Vec<Sql>) -> Result<String, MErr> {
+    let o = f.as_object().ok_or_else(|| bad("filter must be an object"))?;
+    if let Some(op) = o.get("operator") {
+        let parts = o["conditions"].as_array().ok_or_else(|| bad("conditions"))?.iter().map(|c| filter_sql(c, p)).collect::<Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            return Ok("1".into());
+        }
+        return Ok(match op.as_str() {
+            Some("AND") => format!("({})", parts.join(" AND ")),
+            Some("OR") => format!("({})", parts.join(" OR ")),
+            Some("NOT") => format!("NOT ({})", parts.join(" OR ")),
+            _ => return Err(bad("operator")),
+        });
+    }
+    let mut c: Vec<String> = vec![];
+    let text = |p: &mut Vec<Sql>, cols: &[&str], v: &Value| -> Result<String, MErr> {
+        let t = like(v.as_str().ok_or_else(|| bad("text filter must be a string"))?);
+        let conds: Vec<String> = cols.iter().map(|col| {
+            p.push(Sql::Text(t.clone()));
+            format!("{col} LIKE ? ESCAPE '\\'")
+        }).collect();
+        Ok(format!("({})", conds.join(" OR ")))
+    };
+    for (k, v) in o {
+        let kw = |p: &mut Vec<Sql>, neg: &str| -> Result<String, MErr> {
+            p.push(Sql::Text(v.as_str().ok_or_else(|| bad("keyword"))?.to_lowercase()));
+            Ok(format!("{neg}EXISTS (SELECT 1 FROM email_keywords k WHERE k.account_id=e.account_id AND k.email_id=e.id AND k.keyword=?)"))
+        };
+        let num = |v: &Value| -> Result<i64, MErr> { v.as_i64().ok_or_else(|| bad("number expected")) };
+        c.push(match k.as_str() {
+            "inMailbox" => {
+                p.push(Sql::Integer(parse_id('m', v.as_str().unwrap_or("")).ok_or_else(|| bad("inMailbox"))? as i64));
+                "EXISTS (SELECT 1 FROM email_mailboxes m WHERE m.account_id=e.account_id AND m.email_id=e.id AND m.mailbox_id=?)".into()
+            }
+            "hasKeyword" => kw(p, "")?,
+            "notKeyword" => kw(p, "NOT ")?,
+            "after" | "before" => {
+                p.push(Sql::Integer(parse_rfc3339(v.as_str().unwrap_or("")).ok_or_else(|| bad("date"))?));
+                format!("e.received_at {} ?", if k == "after" { ">=" } else { "<" })
+            }
+            "minSize" => { p.push(Sql::Integer(num(v)?)); "e.size >= ?".into() }
+            "maxSize" => { p.push(Sql::Integer(num(v)?)); "e.size < ?".into() }
+            "hasAttachment" => { p.push(Sql::Integer(v.as_bool().ok_or_else(|| bad("bool"))? as i64)); "e.has_attachment = ?".into() }
+            // ponytail: text/body search scans the stored preview, not the full body; FTS5 in stage 4.
+            "text" => text(p, &["e.subject", "e.from_addrs", "e.to_addrs", "e.cc_addrs", "e.preview"], v)?,
+            "body" => text(p, &["e.preview"], v)?,
+            "from" => text(p, &["e.from_addrs"], v)?,
+            "to" => text(p, &["e.to_addrs"], v)?,
+            "cc" => text(p, &["e.cc_addrs"], v)?,
+            "subject" => text(p, &["e.subject"], v)?,
+            _ => return Err(MErr("unsupportedFilter", format!("unsupported filter {k}"))),
+        });
+    }
+    Ok(if c.is_empty() { "1".into() } else { format!("({})", c.join(" AND ")) })
+}
+
+fn order_sql(args: &Value) -> Result<String, MErr> {
+    let sorts = match &args["sort"] {
+        Value::Array(a) if !a.is_empty() => a.clone(),
+        _ => vec![json!({"property": "receivedAt", "isAscending": false})],
+    };
+    let mut parts = vec![];
+    for (i, s) in sorts.iter().enumerate() {
+        let col = match s["property"].as_str() {
+            // ponytail: sentAt sorts by receivedAt (sentAt is not stored).
+            Some("receivedAt" | "sentAt") => "e.received_at",
+            Some("size") => "e.size",
+            Some("subject") => "lower(e.subject)",
+            Some("from") => "lower(e.from_addrs)",
+            Some("to") => "lower(e.to_addrs)",
+            _ => return Err(MErr("unsupportedSort", "unsupported sort property".into())),
+        };
+        let dir = if s["isAscending"].as_bool().unwrap_or(false) { "ASC" } else { "DESC" };
+        parts.push(format!("{col} {dir}"));
+        if i == 0 {
+            parts.push(format!("e.id {dir}"));
+        }
+    }
+    Ok(parts.join(", "))
+}
+
+pub fn email_query(s: &Store, acct: u32, args: &Value) -> M {
+    let mut p = vec![Sql::Integer(acct as i64)];
+    let filt = match &args["filter"] {
+        Value::Null => "1".to_string(),
+        f => filter_sql(f, &mut p)?,
+    };
+    let order = order_sql(args)?;
+    let where_ = format!("e.account_id = ? AND {filt}");
+    let collapse = args["collapseThreads"].as_bool().unwrap_or(false);
+    let pos = args["position"].as_i64().unwrap_or(0);
+    let limit = args["limit"].as_u64().unwrap_or(MAX_OBJECTS as u64).min(MAX_OBJECTS as u64) as usize;
+    let total_wanted = args["calculateTotal"].as_bool().unwrap_or(false);
+
+    let (ids, total, position): (Vec<u64>, Option<i64>, i64) = s.read(|c| {
+        let count = |p: &Vec<Sql>| -> rusqlite::Result<i64> {
+            let col = if collapse { "COUNT(DISTINCT e.thread_id)" } else { "COUNT(*)" };
+            c.query_row(&format!("SELECT {col} FROM emails e WHERE {where_}"), params_from_iter(p.iter()), |r| r.get(0))
+        };
+        let total = if total_wanted || pos < 0 { Some(count(&p)?) } else { None };
+        let position = if pos < 0 { (total.unwrap_or(0) + pos).max(0) } else { pos };
+        let mut ids = vec![];
+        if collapse {
+            // ponytail: thread collapsing walks every match in Rust; use a window query if a mailbox gets huge.
+            let mut st = c.prepare(&format!("SELECT e.id, e.thread_id FROM emails e WHERE {where_} ORDER BY {order}"))?;
+            let mut seen = HashSet::new();
+            let mut rows = st.query(params_from_iter(p.iter()))?;
+            let mut skipped = 0;
+            while let Some(r) = rows.next()? {
+                if !seen.insert(r.get::<_, i64>(1)?) {
+                    continue;
+                }
+                if skipped < position {
+                    skipped += 1;
+                    continue;
+                }
+                ids.push(r.get::<_, i64>(0)? as u64);
+                if ids.len() >= limit {
+                    break;
+                }
+            }
+        } else {
+            let mut q = p.clone();
+            q.push(Sql::Integer(limit as i64));
+            q.push(Sql::Integer(position));
+            let mut st = c.prepare(&format!("SELECT e.id FROM emails e WHERE {where_} ORDER BY {order} LIMIT ? OFFSET ?"))?;
+            let rows = st.query_map(params_from_iter(q.iter()), |r| Ok(r.get::<_, i64>(0)? as u64))?;
+            for r in rows {
+                ids.push(r?);
+            }
+        }
+        Ok((ids, total, position))
+    })?;
+    let mut out = json!({"accountId": args["accountId"], "queryState": s.state(acct, TY_EMAIL)?.to_string(),
+        "canCalculateChanges": false, "position": position, "ids": ids.into_iter().map(|i| id('e', i)).collect::<Vec<_>>()});
+    if let Some(t) = total {
+        out["total"] = json!(t);
+    }
+    Ok(out)
+}
+
+// ---- Email/get ----
+
+fn part_json(p: &MessagePart, blob: &str) -> Value {
+    if p.is_multipart() {
+        return json!({"partId": null, "blobId": null, "size": 0,
+            "type": p.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("mixed")).to_lowercase()).unwrap_or_else(|| "multipart/mixed".into()),
+            "subParts": p.children().map(|c| part_json(&c, blob)).collect::<Vec<_>>()});
+    }
+    let (ty, charset) = match p.content_type() {
+        Some(c) => (format!("{}/{}", c.ctype(), c.subtype().unwrap_or("plain")).to_lowercase(), c.attribute("charset").map(String::from)),
+        None => ("text/plain".into(), None),
+    };
+    let charset = if ty.starts_with("text/") { Some(charset.unwrap_or_else(|| "us-ascii".into())) } else { None };
+    let pid = p.id();
+    json!({"partId": pid.to_string(), "blobId": format!("{blob}-{pid}"), "size": p.decoded_len(), "name": p.attachment_name(),
+        "type": ty, "charset": charset, "disposition": p.content_disposition().map(|d| d.ctype().to_lowercase()),
+        "cid": p.content_id(), "language": null, "location": p.content_location()})
+}
+
+fn addr_list(a: Option<mail_parser::AddressList>) -> Value {
+    match a {
+        None => Value::Null,
+        Some(a) => Value::Array(a.mailboxes().filter_map(|m| Some(json!({"name": m.name(), "email": m.address()?}))).collect()),
+    }
+}
+
+fn ids_list(l: Option<mail_parser::TextList>) -> Value {
+    l.map(|l| json!(l.iter().collect::<Vec<_>>())).unwrap_or(Value::Null)
+}
+
+fn trunc(s: &str, max: Option<usize>) -> (String, bool) {
+    match max {
+        Some(m) if s.len() > m => {
+            let mut n = m;
+            while !s.is_char_boundary(n) {
+                n -= 1;
+            }
+            (s[..n].to_string(), true)
+        }
+        _ => (s.to_string(), false),
+    }
+}
+
+fn email_obj(s: &Store, acct: u32, m: &mail::EmailMeta, p: &Option<HashSet<String>>, args: &Value) -> Result<Value, MErr> {
+    let want = |k: &str| match p {
+        Some(p) => p.contains(k),
+        None => k != "bodyStructure",
+    };
+    let mut o = Map::new();
+    o.insert("id".into(), json!(id('e', m.id)));
+    if want("blobId") { o.insert("blobId".into(), json!(m.blob_id)); }
+    if want("threadId") { o.insert("threadId".into(), json!(id('t', m.thread_id))); }
+    if want("mailboxIds") { o.insert("mailboxIds".into(), Value::Object(m.mailbox_ids.iter().map(|b| (id('m', *b), json!(true))).collect())); }
+    if want("keywords") { o.insert("keywords".into(), Value::Object(m.keywords.iter().map(|k| (k.clone(), json!(true))).collect())); }
+    if want("size") { o.insert("size".into(), json!(m.size)); }
+    if want("receivedAt") { o.insert("receivedAt".into(), json!(rfc3339(m.received_at))); }
+    if want("from") { o.insert("from".into(), json!(m.from)); }
+    if want("to") { o.insert("to".into(), json!(m.to)); }
+    if want("cc") { o.insert("cc".into(), json!(m.cc)); }
+    if want("subject") { o.insert("subject".into(), json!(m.subject)); }
+    if want("preview") { o.insert("preview".into(), json!(m.preview)); }
+    if want("hasAttachment") { o.insert("hasAttachment".into(), json!(m.has_attachment)); }
+
+    const PARSED: [&str; 12] = ["messageId", "inReplyTo", "references", "sender", "replyTo", "bcc", "sentAt", "bodyStructure", "textBody", "htmlBody", "attachments", "bodyValues"];
+    if PARSED.iter().any(|k| want(k)) {
+        let raw = s.blob(&m.blob_id)?.ok_or_else(|| MErr("serverFail", "missing blob".into()))?;
+        let msg = MessageParser::default().parse(&raw).ok_or_else(|| MErr("serverFail", "unparseable message".into()))?;
+        let _ = acct;
+        if want("messageId") { o.insert("messageId".into(), msg.message_id().map(|i| json!([i])).unwrap_or(Value::Null)); }
+        if want("inReplyTo") { o.insert("inReplyTo".into(), ids_list(msg.in_reply_to())); }
+        if want("references") { o.insert("references".into(), ids_list(msg.references())); }
+        if want("sender") { o.insert("sender".into(), addr_list(msg.sender())); }
+        if want("replyTo") { o.insert("replyTo".into(), addr_list(msg.reply_to())); }
+        if want("bcc") { o.insert("bcc".into(), addr_list(msg.bcc())); }
+        if want("sentAt") { o.insert("sentAt".into(), msg.date().map(|d| json!(rfc3339(d.to_timestamp()))).unwrap_or(Value::Null)); }
+        if want("bodyStructure") { o.insert("bodyStructure".into(), part_json(&msg.root_part(), &m.blob_id)); }
+        let leaves = |f: &dyn Fn(&MessagePart) -> bool| -> Vec<MessagePart<'_>> { msg.parts().filter(|p| !p.is_multipart() && f(p)).collect() };
+        let (text, html, atts) = (leaves(&|p| p.in_text_body()), leaves(&|p| p.in_html_body()), leaves(&|p| p.is_attachment()));
+        let to_json = |v: &[MessagePart]| Value::Array(v.iter().map(|p| part_json(p, &m.blob_id)).collect());
+        if want("textBody") { o.insert("textBody".into(), to_json(&text)); }
+        if want("htmlBody") { o.insert("htmlBody".into(), to_json(&html)); }
+        if want("attachments") { o.insert("attachments".into(), to_json(&atts)); }
+        if want("bodyValues") {
+            let all = args["fetchAllBodyValues"].as_bool().unwrap_or(false);
+            let max = args["maxBodyValueBytes"].as_u64().map(|v| v as usize);
+            let mut vals = Map::new();
+            let mut add = |v: &[MessagePart]| {
+                for p in v {
+                    if let Some(t) = p.text() {
+                        let (value, cut) = trunc(&t, max);
+                        vals.insert(p.id().to_string(), json!({"value": value, "isEncodingProblem": false, "isTruncated": cut}));
+                    }
+                }
+            };
+            if all || args["fetchTextBodyValues"].as_bool().unwrap_or(false) { add(&text); }
+            if all || args["fetchHTMLBodyValues"].as_bool().unwrap_or(false) { add(&html); }
+            if all { add(&atts); }
+            o.insert("bodyValues".into(), Value::Object(vals));
+        }
+    }
+    Ok(keep(o, p))
+}
+
+pub fn email_get(s: &Store, acct: u32, args: &Value) -> M {
+    let ids = id_list(args, 'e')?.ok_or_else(|| bad("ids is required"))?;
+    let p = props(args);
+    let (mut list, mut not_found) = (vec![], vec![]);
+    for (raw, n) in ids {
+        match n.map(|n| mail::email(s, acct, n)).transpose()?.flatten() {
+            Some(m) => list.push(email_obj(s, acct, &m, &p, args)?),
+            None => not_found.push(raw),
+        }
+    }
+    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_EMAIL)?.to_string(), "list": list, "notFound": not_found}))
+}
+
+// ---- Email/set (update, destroy; create arrives with EmailSubmission) ----
+
+pub fn email_set(s: &Store, acct: u32, args: &Value) -> M {
+    let old = s.state(acct, TY_EMAIL)?;
+    if let Some(i) = args["ifInState"].as_str() {
+        if i != old.to_string() {
+            return Err(MErr("stateMismatch", "state mismatch".into()));
+        }
+    }
+    let boxes: HashSet<u64> = s.mailboxes(acct)?.iter().map(|b| b.id).collect();
+    let (mut updated, mut not_updated, mut destroyed, mut not_destroyed, mut not_created) = (Map::new(), Map::new(), vec![], Map::new(), Map::new());
+    if let Some(c) = args["create"].as_object() {
+        for k in c.keys() {
+            // ponytail: draft creation lands with EmailSubmission in stage 1.4.
+            not_created.insert(k.clone(), json!({"type": "forbidden", "description": "Email/set create is not supported yet"}));
+        }
+    }
+    s.txn(|t| {
+        for (raw, patch) in args["update"].as_object().into_iter().flatten() {
+            let Some(n) = parse_id('e', raw) else {
+                not_updated.insert(raw.clone(), json!({"type": "notFound"}));
+                continue;
+            };
+            let Some(cur) = mail::email_tx(&t.tx, acct, n)? else {
+                not_updated.insert(raw.clone(), json!({"type": "notFound"}));
+                continue;
+            };
+            let (mut kws, mut mbs): (BTreeSet<String>, BTreeSet<u64>) = (cur.keywords.iter().cloned().collect(), cur.mailbox_ids.iter().cloned().collect());
+            let mut err: Option<Value> = None;
+            for (k, v) in patch.as_object().into_iter().flatten() {
+                let set = v.as_bool() == Some(true);
+                if !(v.is_null() || set) && k.contains('/') {
+                    err = Some(json!({"type": "invalidProperties", "properties": [k]}));
+                } else if k == "keywords" {
+                    kws = v.as_object().map(|o| o.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.to_lowercase()).collect()).unwrap_or_default();
+                } else if let Some(kw) = k.strip_prefix("keywords/") {
+                    if set { kws.insert(kw.to_lowercase()); } else { kws.remove(&kw.to_lowercase()); }
+                } else if k == "mailboxIds" {
+                    mbs = v.as_object().map(|o| o.keys().filter_map(|k| parse_id('m', k)).collect()).unwrap_or_default();
+                } else if let Some(mb) = k.strip_prefix("mailboxIds/") {
+                    match parse_id('m', mb) {
+                        Some(b) if set => { mbs.insert(b); }
+                        Some(b) => { mbs.remove(&b); }
+                        None => err = Some(json!({"type": "invalidProperties", "properties": [k]})),
+                    }
+                } else {
+                    err = Some(json!({"type": "invalidProperties", "properties": [k]}));
+                }
+            }
+            if err.is_none() && (mbs.is_empty() || !mbs.iter().all(|b| boxes.contains(b))) {
+                err = Some(json!({"type": "invalidProperties", "properties": ["mailboxIds"]}));
+            }
+            if let Some(e) = err {
+                not_updated.insert(raw.clone(), e);
+                continue;
+            }
+            t.tx.execute("DELETE FROM email_keywords WHERE account_id=? AND email_id=?", params![acct, n as i64])?;
+            for k in &kws {
+                t.tx.execute("INSERT INTO email_keywords VALUES (?,?,?)", params![acct, n as i64, k])?;
+            }
+            t.tx.execute("DELETE FROM email_mailboxes WHERE account_id=? AND email_id=?", params![acct, n as i64])?;
+            for b in &mbs {
+                t.tx.execute("INSERT INTO email_mailboxes VALUES (?,?,?,?)", params![acct, *b as i64, cur.received_at, n as i64])?;
+            }
+            t.change(acct, TY_EMAIL, n, Kind::Updated);
+            for b in cur.mailbox_ids.iter().chain(mbs.iter()).collect::<BTreeSet<_>>() {
+                t.change(acct, TY_MAILBOX, *b, Kind::Updated); // counts changed
+            }
+            updated.insert(raw.clone(), Value::Null);
+        }
+        for raw in args["destroy"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            let Some(cur) = parse_id('e', raw).map(|n| mail::email_tx(&t.tx, acct, n)).transpose()?.flatten() else {
+                not_destroyed.insert(raw.to_string(), json!({"type": "notFound"}));
+                continue;
+            };
+            for tbl in ["email_keywords", "email_mailboxes"] {
+                t.tx.execute(&format!("DELETE FROM {tbl} WHERE account_id=? AND email_id=?"), params![acct, cur.id as i64])?;
+            }
+            t.tx.execute("DELETE FROM emails WHERE account_id=? AND id=?", params![acct, cur.id as i64])?;
+            t.change(acct, TY_EMAIL, cur.id, Kind::Destroyed);
+            for b in &cur.mailbox_ids {
+                t.change(acct, TY_MAILBOX, *b, Kind::Updated);
+            }
+            destroyed.push(raw.to_string());
+        }
+        Ok(())
+    })?;
+    Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_EMAIL)?.to_string(),
+        "created": null, "updated": updated, "destroyed": destroyed,
+        "notCreated": not_created, "notUpdated": not_updated, "notDestroyed": not_destroyed}))
+}
+
+// ---- Thread, Identity ----
+
+pub fn thread_get(s: &Store, acct: u32, args: &Value) -> M {
+    let ids = id_list(args, 't')?.ok_or_else(|| bad("ids is required"))?;
+    let (mut list, mut not_found) = (vec![], vec![]);
+    for (raw, n) in ids {
+        let emails: Vec<u64> = match n {
+            None => vec![],
+            Some(n) => s.read(|c| {
+                let mut st = c.prepare("SELECT id FROM emails WHERE account_id=? AND thread_id=? ORDER BY received_at, id")?;
+                let r = st.query_map(params![acct, n as i64], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+                Ok(r.collect::<std::result::Result<_, _>>()?)
+            })?,
+        };
+        if emails.is_empty() {
+            not_found.push(raw);
+        } else {
+            list.push(json!({"id": raw, "emailIds": emails.into_iter().map(|e| id('e', e)).collect::<Vec<_>>()}));
+        }
+    }
+    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_THREAD)?.to_string(), "list": list, "notFound": not_found}))
+}
+
+pub fn identity_get(s: &Store, acct: u32, args: &Value) -> M {
+    // ponytail: one identity per account; aliases become identities in stage 1.4.
+    let email = s.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get::<_, String>(0))?))?;
+    let ident = json!({"id": "i1", "name": "", "email": email, "replyTo": null, "bcc": null, "textSignature": "", "htmlSignature": "", "mayDelete": false});
+    let (list, not_found): (Vec<Value>, Vec<Value>) = match id_list(args, 'i')? {
+        None => (vec![ident], vec![]),
+        Some(w) => {
+            let (found, missing): (Vec<_>, Vec<_>) = w.into_iter().partition(|(r, _)| r == "i1");
+            (found.iter().map(|_| ident.clone()).collect(), missing.into_iter().map(|(r, _)| json!(r)).collect())
+        }
+    };
+    let list = list.into_iter().map(|v| keep(v.as_object().unwrap().clone(), &props(args))).collect::<Vec<_>>();
+    Ok(json!({"accountId": args["accountId"], "state": "1", "list": list, "notFound": not_found}))
+}
+
+/// Dispatch one method call for an authenticated account.
+pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
+    match name {
+        "Core/echo" => Ok(args.clone()),
+        "Mailbox/get" => mailbox_get(s, acct, args),
+        "Mailbox/changes" => changes(s, acct, TY_MAILBOX, 'm', args),
+        "Email/query" => email_query(s, acct, args),
+        "Email/get" => email_get(s, acct, args),
+        "Email/set" => email_set(s, acct, args),
+        "Email/changes" => changes(s, acct, TY_EMAIL, 'e', args),
+        "Thread/get" => thread_get(s, acct, args),
+        "Thread/changes" => changes(s, acct, TY_THREAD, 't', args),
+        "Identity/get" => identity_get(s, acct, args),
+        _ => Err(MErr("unknownMethod", format!("unknown method {name}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_round_trips() {
+        for t in [0, 86399, 951782400, 1762848000, 1_900_000_000] {
+            assert_eq!(parse_rfc3339(&rfc3339(t)), Some(t));
+        }
+        assert_eq!(rfc3339(951782400), "2000-02-29T00:00:00Z");
+        assert_eq!(parse_rfc3339("2025-11-11T07:00:00+02:00"), parse_rfc3339("2025-11-11T05:00:00Z"));
+        assert_eq!(parse_rfc3339("garbage"), None);
+    }
+}

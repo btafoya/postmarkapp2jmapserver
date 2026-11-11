@@ -1,0 +1,403 @@
+//! JMAP over HTTP (RFC 8620): session, API, upload, download, CORS.
+use crate::{jmap_mail::*, store::Store};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use mail_parser::MessageParser;
+use rusqlite::params;
+use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc};
+
+const CORE: &str = "urn:ietf:params:jmap:core";
+const MAIL: &str = "urn:ietf:params:jmap:mail";
+/// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
+const MAX_UPLOAD: usize = 10 * 1024 * 1024;
+const MAX_CALLS: usize = 50;
+
+#[derive(Clone)]
+pub struct Jmap {
+    pub store: Arc<Store>,
+    /// Public origin, e.g. https://mail.example.com (what Caddy serves); every URL we hand out is built from it.
+    pub base: Arc<str>,
+}
+
+pub fn account_id(a: u32) -> String {
+    format!("a{a:x}")
+}
+
+pub fn router(j: Jmap) -> Router {
+    Router::new()
+        .route("/.well-known/jmap", get(|| async { Redirect::permanent("/jmap/session") }))
+        .route("/jmap/session", get(session))
+        .route("/jmap", post(api))
+        .route("/jmap/upload/{account}", post(upload))
+        .route("/jmap/download/{account}/{blob}/{name}", get(download))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD))
+        .layer(middleware::from_fn(cors))
+        .with_state(j)
+}
+
+/// Browser clients: every answer carries CORS headers (F54). No cookies are used here, so `*` is safe.
+async fn cors(req: Request, next: Next) -> Response {
+    let mut res = if req.method() == Method::OPTIONS { StatusCode::NO_CONTENT.into_response() } else { next.run(req).await };
+    let h = res.headers_mut();
+    for (k, v) in [
+        ("access-control-allow-origin", "*"),
+        ("access-control-allow-methods", "GET, POST, OPTIONS"),
+        ("access-control-allow-headers", "Authorization, Content-Type, Accept"),
+        ("access-control-expose-headers", "Retry-After"),
+        ("access-control-max-age", "86400"),
+    ] {
+        h.insert(k, HeaderValue::from_static(v));
+    }
+    res
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("blocking task panicked")
+}
+
+fn problem(status: StatusCode, ty: &str, detail: &str) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/problem+json")], json!({"type": format!("urn:ietf:params:jmap:error:{ty}"), "status": status.as_u16(), "detail": detail}).to_string()).into_response()
+}
+
+/// Bearer token to account id. Basic and app passwords arrive with the auth stage.
+async fn auth(j: &Jmap, h: &HeaderMap) -> Result<u32, Response> {
+    let token = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("").to_string();
+    let store = j.store.clone();
+    match blocking(move || if token.is_empty() { Ok(None) } else { store.authenticate(&token) }).await {
+        Ok(Some(a)) => Ok(a),
+        Ok(None) => Err((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "unauthorized").into_response()),
+        Err(e) => {
+            tracing::error!("auth: {e}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    let acct = match auth(&j, &h).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let store = j.store.clone();
+    let email = blocking(move || store.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get::<_, String>(0))?))).await;
+    let Ok(email) = email else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    let (id, base) = (account_id(acct), &j.base);
+    let mail_caps = json!({"maxMailboxesPerEmail": null, "maxMailboxDepth": 1, "maxSizeMailboxName": 255,
+        "maxSizeAttachmentsPerEmail": MAX_UPLOAD, "emailQuerySortOptions": ["receivedAt", "sentAt", "size", "subject", "from", "to"],
+        "mayCreateTopLevelMailbox": false});
+    // ponytail: no eventSourceUrl until push lands in stage 4; clients poll with /changes meanwhile.
+    Json(json!({
+        "capabilities": {
+            CORE: {"maxSizeUpload": MAX_UPLOAD, "maxConcurrentUpload": 4, "maxSizeRequest": MAX_UPLOAD, "maxConcurrentRequests": 4,
+                "maxCallsInRequest": MAX_CALLS, "maxObjectsInGet": MAX_OBJECTS, "maxObjectsInSet": MAX_OBJECTS,
+                "collationAlgorithms": ["i;ascii-casemap", "i;octet"]},
+            MAIL: mail_caps,
+        },
+        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps}}},
+        "primaryAccounts": {CORE: id, MAIL: id},
+        "username": email,
+        "apiUrl": format!("{base}/jmap"),
+        "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
+        "uploadUrl": format!("{base}/jmap/upload/{{accountId}}"),
+        "state": "1",
+    }))
+    .into_response()
+}
+
+// ---- API ----
+
+/// RFC 8620 §3.7 result references with `*` wildcards over arrays.
+fn pointer(v: &Value, toks: &[&str]) -> Option<Value> {
+    let Some((t, rest)) = toks.split_first() else { return Some(v.clone()) };
+    match v {
+        Value::Array(a) if *t == "*" => {
+            let mut out = vec![];
+            for x in a {
+                match pointer(x, rest)? {
+                    Value::Array(inner) => out.extend(inner),
+                    other => out.push(other),
+                }
+            }
+            Some(Value::Array(out))
+        }
+        Value::Array(a) => pointer(a.get(t.parse::<usize>().ok()?)?, rest),
+        Value::Object(o) => pointer(o.get(&t.replace("~1", "/").replace("~0", "~"))?, rest),
+        _ => None,
+    }
+}
+
+fn resolve_refs(args: &Value, done: &[Value]) -> Result<Value, MErr> {
+    let mut o = args.as_object().ok_or_else(|| bad("arguments must be an object"))?.clone();
+    for k in o.keys().filter(|k| k.starts_with('#')).cloned().collect::<Vec<_>>() {
+        let r = o.remove(&k).unwrap();
+        let name = &k[1..];
+        if o.contains_key(name) {
+            return Err(bad("argument given both directly and as a reference"));
+        }
+        let fail = |m: &str| MErr("invalidResultReference", m.into());
+        let (Some(of), Some(n), Some(path)) = (r["resultOf"].as_str(), r["name"].as_str(), r["path"].as_str()) else { return Err(fail("malformed reference")) };
+        let resp = done.iter().find(|x| x[2] == of && x[0] == n).ok_or_else(|| fail("no such earlier call"))?;
+        let toks: Vec<&str> = path.split('/').skip(1).collect();
+        o.insert(name.into(), pointer(&resp[1], &toks).ok_or_else(|| fail("path does not resolve"))?);
+    }
+    Ok(Value::Object(o))
+}
+
+fn run(s: &Store, acct: u32, calls: &[Value]) -> Vec<Value> {
+    let mut done: Vec<Value> = vec![];
+    for c in calls {
+        let (name, args, cid) = (c[0].as_str().unwrap_or(""), &c[1], c[2].clone());
+        let out = resolve_refs(args, &done).and_then(|a| {
+            if name != "Core/echo" && a["accountId"].as_str() != Some(&account_id(acct)) {
+                return Err(MErr("accountNotFound", "unknown accountId".into()));
+            }
+            call(s, acct, name, &a)
+        });
+        done.push(match out {
+            Ok(v) => json!([name, v, cid]),
+            Err(MErr(t, d)) => json!(["error", {"type": t, "description": d}, cid]),
+        });
+    }
+    done
+}
+
+async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
+    let acct = match auth(&j, &h).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Ok(req) = serde_json::from_slice::<Value>(&body) else { return problem(StatusCode::BAD_REQUEST, "notJSON", "body is not valid JSON") };
+    let well_formed = req["using"].is_array()
+        && req["methodCalls"].as_array().is_some_and(|m| m.iter().all(|c| c.as_array().is_some_and(|c| c.len() == 3 && c[0].is_string() && c[1].is_object() && c[2].is_string())));
+    if !well_formed {
+        return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
+    }
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL)].contains(&u.as_str())) {
+        return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
+    }
+    let calls = req["methodCalls"].as_array().unwrap().clone();
+    if calls.len() > MAX_CALLS {
+        return problem(StatusCode::BAD_REQUEST, "limit", "too many method calls");
+    }
+    let store = j.store.clone();
+    let responses = blocking(move || run(&store, acct, &calls)).await;
+    Json(json!({"methodResponses": responses, "sessionState": "1"})).into_response()
+}
+
+// ---- upload / download ----
+
+async fn upload(State(j): State<Jmap>, Path(acc): Path<String>, h: HeaderMap, body: Bytes) -> Response {
+    let acct = match auth(&j, &h).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if acc != account_id(acct) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ty = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+    let store = j.store.clone();
+    let size = body.len();
+    let res = blocking(move || -> crate::store::Result<String> {
+        let blob = store.put_blob(&body)?;
+        store.read(|c| Ok(c.execute("INSERT OR IGNORE INTO uploads VALUES (?,?,?,?)", params![acct, blob, body.len() as i64, ty])?))?;
+        Ok(blob)
+    })
+    .await;
+    match res {
+        Ok(blob) => (StatusCode::CREATED, Json(json!({"accountId": acc, "blobId": blob, "type": h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream"), "size": size}))).into_response(),
+        Err(e) => {
+            tracing::error!("upload: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// (bytes, content type) of a blob the account owns: a message, a part of one, or an upload.
+fn load_blob(s: &Store, acct: u32, blob: &str) -> crate::store::Result<Option<(Vec<u8>, String)>> {
+    let (base, part) = match blob.split_once('-') {
+        Some((b, p)) => (b, Some(p.parse::<u32>().map_err(|_| "bad part")?)),
+        None => (blob, None),
+    };
+    let owned_mail: bool = s.read(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM emails WHERE account_id=? AND blob_id=?)", params![acct, base], |r| r.get(0))?))?;
+    let upload_type: Option<String> = s.read(|c| Ok(c.query_row("SELECT type FROM uploads WHERE account_id=? AND blob_id=?", params![acct, base], |r| r.get(0)).ok()))?;
+    // Blobs are content-addressed across accounts, so ownership must be proven per account.
+    let Some(bytes) = (if owned_mail || upload_type.is_some() { s.blob(base)? } else { None }) else { return Ok(None) };
+    match part {
+        None => Ok(Some((bytes, upload_type.unwrap_or_else(|| "message/rfc822".into())))),
+        Some(id) if owned_mail => {
+            let msg = MessageParser::default().parse(&bytes).ok_or("unparseable message")?;
+            let Some(p) = msg.part(id) else { return Ok(None) };
+            let ty = p.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("plain")).to_lowercase()).unwrap_or_else(|| "text/plain".into());
+            Ok(Some((p.decoded().into_owned(), ty)))
+        }
+        Some(_) => Ok(None),
+    }
+}
+
+async fn download(State(j): State<Jmap>, Path((acc, blob, name)): Path<(String, String, String)>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> Response {
+    let acct = match auth(&j, &h).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if acc != account_id(acct) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let store = j.store.clone();
+    match blocking(move || load_blob(&store, acct, &blob)).await {
+        Ok(Some((bytes, ty))) => {
+            let ty = q.get("accept").filter(|a| a.len() < 100 && a.chars().all(|c| c.is_ascii_alphanumeric() || "/+.-;= ".contains(c))).cloned().unwrap_or(ty);
+            let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._- ".contains(c) { c } else { '_' }).collect();
+            // User content is never rendered inline: forced download, no sniffing, sandboxed.
+            (
+                [
+                    (header::CONTENT_TYPE, ty),
+                    (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{safe}\"")),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+                    (header::CONTENT_SECURITY_POLICY, "sandbox".into()),
+                    (header::CACHE_CONTROL, "private, immutable, max-age=31536000".into()),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!("download: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{mail, store::TY_EMAIL};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    const RAW: &str = "From: Ann <ann@x.org>\r\nTo: bob@example.com\r\nSubject: hi there\r\nMessage-ID: <1@x.org>\r\nMIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello there\r\n\
+        --XX\r\nContent-Type: application/octet-stream; name=\"a.txt\"\r\nContent-Disposition: attachment; filename=\"a.txt\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\naGk=\r\n--XX--\r\n";
+
+    async fn send(app: &Router, token: Option<&str>, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = req;
+        if let Some(t) = token {
+            req.headers_mut().insert("authorization", format!("Bearer {t}").parse().unwrap());
+        }
+        let res = app.clone().oneshot(req).await.unwrap();
+        let (st, h) = (res.status(), res.headers().clone());
+        (st, h, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+
+    async fn rpc(app: &Router, token: &str, calls: Value) -> Vec<Value> {
+        let body = json!({"using": [CORE, MAIL], "methodCalls": calls}).to_string();
+        let (st, _, b) = send(app, Some(token), Request::post("/jmap").body(Body::from(body)).unwrap()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        serde_json::from_slice::<Value>(&b).unwrap()["methodResponses"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn mail_flow_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
+        let (tok, eve) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
+        let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_id: inbox, received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
+        let app = router(Jmap { store: store.clone(), base: "https://mail.test".into() });
+        let acc = account_id(a);
+
+        // auth, session, CORS
+        assert_eq!(send(&app, None, Request::get("/jmap/session").body(Body::empty()).unwrap()).await.0, StatusCode::UNAUTHORIZED);
+        let (st, h, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let s: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((st, s["primaryAccounts"][MAIL].as_str(), s["apiUrl"].as_str()), (StatusCode::OK, Some(acc.as_str()), Some("https://mail.test/jmap")));
+        assert_eq!(h["access-control-allow-origin"], "*");
+        let (st, h, _) = send(&app, None, Request::builder().method("OPTIONS").uri("/jmap").body(Body::empty()).unwrap()).await;
+        assert_eq!((st, h["access-control-expose-headers"].to_str().unwrap()), (StatusCode::NO_CONTENT, "Retry-After"));
+
+        // Mailbox/get counts
+        let r = rpc(&app, &tok, json!([["Mailbox/get", {"accountId": acc, "ids": null}, "m"]])).await;
+        let inbox_json = r[0][1]["list"].as_array().unwrap().iter().find(|m| m["role"] == "inbox").unwrap().clone();
+        assert_eq!((inbox_json["totalEmails"].as_i64(), inbox_json["unreadEmails"].as_i64(), inbox_json["totalThreads"].as_i64()), (Some(1), Some(1), Some(1)));
+        let inbox_id = inbox_json["id"].as_str().unwrap().to_string();
+
+        // query + get chained with a back-reference
+        let r = rpc(&app, &tok, json!([
+            ["Email/query", {"accountId": acc, "filter": {"inMailbox": inbox_id}, "calculateTotal": true}, "q"],
+            ["Email/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
+                "properties": ["subject", "from", "hasAttachment", "attachments", "textBody", "bodyValues", "receivedAt", "threadId", "blobId"], "fetchTextBodyValues": true}, "g"]
+        ])).await;
+        assert_eq!(r[0][1]["total"], 1);
+        let e = &r[1][1]["list"][0];
+        assert_eq!((e["subject"].as_str(), e["hasAttachment"].as_bool(), e["receivedAt"].as_str()), (Some("hi there"), Some(true), Some("2025-11-11T08:00:00Z")));
+        assert_eq!(e["from"][0]["email"], "ann@x.org");
+        assert_eq!(e["attachments"][0]["name"], "a.txt");
+        let tp = e["textBody"][0]["partId"].as_str().unwrap();
+        assert_eq!(e["bodyValues"][tp]["value"].as_str().map(str::trim), Some("hello there"));
+        let (eid, tid, att_blob, msg_blob) = (r[0][1]["ids"][0].as_str().unwrap(), e["threadId"].as_str().unwrap(), e["attachments"][0]["blobId"].as_str().unwrap(), e["blobId"].as_str().unwrap());
+
+        // text filter finds it, a miss does not
+        let r = rpc(&app, &tok, json!([["Email/query", {"accountId": acc, "filter": {"operator": "NOT", "conditions": [{"text": "there"}]}}, "q"]])).await;
+        assert_eq!(r[0][1]["ids"].as_array().unwrap().len(), 0);
+
+        // mark read: unread count drops; /changes reports the update and the mailbox counts change
+        let r = rpc(&app, &tok, json!([
+            ["Email/set", {"accountId": acc, "update": {eid: {"keywords/$seen": true}}}, "s"],
+            ["Mailbox/get", {"accountId": acc, "ids": [inbox_id], "properties": ["unreadEmails"]}, "m"],
+            ["Email/changes", {"accountId": acc, "sinceState": "1"}, "c"],
+            ["Mailbox/changes", {"accountId": acc, "sinceState": "1"}, "mc"],
+        ])).await;
+        assert_eq!(r[0][1]["updated"][eid], Value::Null);
+        assert_eq!(r[1][1]["list"][0]["unreadEmails"], 0);
+        assert_eq!((r[2][1]["updated"][0].as_str(), r[2][1]["created"].as_array().unwrap().len()), (Some(eid), 0));
+        assert!(r[3][1]["updated"].as_array().unwrap().iter().any(|m| m == inbox_id.as_str()));
+        let r = rpc(&app, &tok, json!([["Email/changes", {"accountId": acc, "sinceState": "99"}, "c"]])).await;
+        assert_eq!(r[0][1]["type"], "cannotCalculateChanges");
+
+        // thread, identity, unknown method, wrong account
+        let r = rpc(&app, &tok, json!([
+            ["Thread/get", {"accountId": acc, "ids": [tid]}, "t"],
+            ["Identity/get", {"accountId": acc, "ids": null}, "i"],
+            ["Foo/bar", {"accountId": acc}, "u"],
+            ["Email/get", {"accountId": "a999", "ids": [eid]}, "w"],
+        ])).await;
+        assert_eq!(r[0][1]["list"][0]["emailIds"][0], eid);
+        assert_eq!(r[1][1]["list"][0]["email"], "bob@example.com");
+        assert_eq!((r[2][1]["type"].as_str(), r[3][1]["type"].as_str()), (Some("unknownMethod"), Some("accountNotFound")));
+
+        // downloads: message and part, forced-download headers, and no cross-account reads
+        let dl = |blob: &str, acct: &str| Request::get(format!("/jmap/download/{acct}/{blob}/f.bin")).body(Body::empty()).unwrap();
+        let (st, h, body) = send(&app, Some(&tok), dl(att_blob, &acc)).await;
+        assert_eq!((st, body.as_slice(), h["content-security-policy"].to_str().unwrap()), (StatusCode::OK, b"hi".as_slice(), "sandbox"));
+        assert!(h["content-disposition"].to_str().unwrap().starts_with("attachment"));
+        assert_eq!(send(&app, Some(&tok), dl(msg_blob, &acc)).await.2, RAW.as_bytes());
+        assert_eq!(send(&app, Some(&eve), dl(msg_blob, &account_id(b))).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(send(&app, Some(&eve), dl(msg_blob, &acc)).await.0, StatusCode::NOT_FOUND);
+
+        // upload then download by the same account only
+        let (st, _, body) = send(&app, Some(&eve), Request::post(format!("/jmap/upload/{}", account_id(b))).header("content-type", "text/plain").body(Body::from("note")).unwrap()).await;
+        let up: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((st, up["size"].as_i64()), (StatusCode::CREATED, Some(4)));
+        assert_eq!(send(&app, Some(&eve), dl(up["blobId"].as_str().unwrap(), &account_id(b))).await.2, b"note");
+        assert_eq!(send(&app, Some(&tok), dl(up["blobId"].as_str().unwrap(), &acc)).await.0, StatusCode::NOT_FOUND);
+
+        // destroy
+        let r = rpc(&app, &tok, json!([
+            ["Email/set", {"accountId": acc, "destroy": [eid]}, "d"],
+            ["Email/get", {"accountId": acc, "ids": [eid]}, "g"],
+            ["Mailbox/get", {"accountId": acc, "ids": [inbox_id], "properties": ["totalEmails"]}, "m"],
+        ])).await;
+        assert_eq!((r[0][1]["destroyed"][0].as_str(), r[1][1]["notFound"][0].as_str(), r[2][1]["list"][0]["totalEmails"].as_i64()), (Some(eid), Some(eid), Some(0)));
+        assert_eq!(store.state(a, TY_EMAIL).unwrap(), 3);
+    }
+}
