@@ -1,4 +1,5 @@
 mod auth;
+mod cloudflare;
 mod directory;
 mod jmap;
 mod jmap_mail;
