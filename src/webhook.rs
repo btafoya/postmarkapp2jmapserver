@@ -1,0 +1,146 @@
+use crate::{mail, store::Store};
+use axum::{Router, body::Bytes, extract::State, http::{HeaderMap, StatusCode}, routing::post};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct Hooks {
+    pub store: Arc<Store>,
+    /// "user:pass" Postmark sends as HTTP Basic (embedded in the hook URL).
+    pub inbound_auth: Arc<str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Inbound {
+    #[serde(rename = "MessageID")]
+    message_id: String,
+    original_recipient: String,
+    raw_email: Option<String>,
+    #[serde(default)]
+    headers: Vec<Header>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Header {
+    name: String,
+    value: String,
+}
+
+pub fn router(h: Hooks) -> Router {
+    Router::new().route("/hooks/inbound", post(inbound)).with_state(h)
+}
+
+fn authorized(headers: &HeaderMap, want: &str) -> bool {
+    let want = format!("Basic {}", STANDARD.encode(want));
+    let got = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+    // Constant-time compare.
+    got.len() == want.len() && got.bytes().zip(want.bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+/// user+tag@domain delivers to user@domain.
+fn base_address(addr: &str) -> String {
+    let a = addr.trim().to_lowercase();
+    match a.split_once('@') {
+        Some((l, d)) => format!("{}@{d}", l.split('+').next().unwrap_or(l)),
+        None => a,
+    }
+}
+
+async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    if !authorized(&headers, &h.inbound_auth) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(p) = serde_json::from_slice::<Inbound>(&body) else { return StatusCode::BAD_REQUEST };
+    let Some(raw) = p.raw_email else {
+        tracing::error!("inbound payload has no RawEmail: enable RawEmailEnabled on the Postmark server");
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    };
+    let rcpt = base_address(&p.original_recipient);
+    let spam = p.headers.iter().find(|x| x.name.eq_ignore_ascii_case("X-Spam-Score")).and_then(|x| x.value.trim().parse().ok());
+    let store = h.store.clone();
+    // SQLite is blocking; keep it off the async workers.
+    let res = tokio::task::spawn_blocking(move || -> crate::store::Result<StatusCode> {
+        let Some(acct) = store.account_by_email(&rcpt)? else {
+            return Ok(StatusCode::FORBIDDEN); // permanent: Postmark stops retrying
+        };
+        let inbox = store.mailbox_by_role(acct, "inbox")?.ok_or("no inbox")?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+        mail::deliver(&store, mail::Delivery {
+            acct,
+            raw: raw.as_bytes(),
+            mailbox_id: inbox.id,
+            received_at: now,
+            spam_score: spam,
+            keywords: vec![],
+            dedupe: Some(crate::store::hash(&[&p.message_id, &rcpt])),
+        })?;
+        Ok(StatusCode::OK)
+    })
+    .await;
+    match res {
+        Ok(Ok(code)) => code,
+        Ok(Err(e)) => {
+            tracing::error!("inbound failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR // transient: Postmark retries
+        }
+        Err(e) => {
+            tracing::error!("inbound task: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    fn payload(rcpt: &str) -> String {
+        let raw = "From: Ann <ann@x.org>\r\nTo: bob@example.com\r\nSubject: hi\r\nMessage-ID: <1@x.org>\r\n\r\nhello there\r\n";
+        serde_json::json!({
+            "MessageID": "pm-1", "OriginalRecipient": rcpt, "RawEmail": raw,
+            "Headers": [{"Name": "X-Spam-Score", "Value": "1.5"}]
+        })
+        .to_string()
+    }
+
+    async fn post(app: &Router, auth: Option<&str>, body: String) -> StatusCode {
+        let mut r = Request::post("/hooks/inbound");
+        if let Some(a) = auth {
+            r = r.header("authorization", format!("Basic {}", STANDARD.encode(a)));
+        }
+        app.clone().oneshot(r.body(Body::from(body)).unwrap()).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn inbound_delivers_once_and_rejects_bad_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let acct = store.create_account("bob@example.com").unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+
+        assert_eq!(post(&app, None, payload("bob@example.com")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(post(&app, Some("pm:wrong"), payload("bob@example.com")).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(post(&app, Some("pm:secret"), payload("nobody@example.com")).await, StatusCode::FORBIDDEN);
+        assert_eq!(post(&app, Some("pm:secret"), "{".into()).await, StatusCode::BAD_REQUEST);
+
+        // plus-addressing delivers to the base user; the retry is a no-op.
+        assert_eq!(post(&app, Some("pm:secret"), payload("Bob+news@example.com")).await, StatusCode::OK);
+        assert_eq!(post(&app, Some("pm:secret"), payload("Bob+news@example.com")).await, StatusCode::OK);
+
+        let inbox = store.mailbox_by_role(acct, "inbox").unwrap().unwrap();
+        let ids = mail::query_mailbox(&store, acct, inbox.id).unwrap();
+        assert_eq!(ids.len(), 1);
+        let m = mail::email(&store, acct, ids[0]).unwrap().unwrap();
+        assert_eq!(m.subject, "hi");
+        assert_eq!(m.from[0].email, "ann@x.org");
+        assert_eq!(m.spam_score, Some(1.5));
+        assert_eq!(m.preview.trim(), "hello there");
+        assert!(store.blob(&m.blob_id).unwrap().is_some());
+        assert_eq!(store.state(acct, crate::store::TY_EMAIL).unwrap(), 1); // duplicate wrote nothing
+    }
+}

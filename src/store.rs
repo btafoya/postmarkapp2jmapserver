@@ -1,0 +1,276 @@
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+// Changelog / counter types.
+pub const TY_EMAIL: u8 = 1;
+pub const TY_MAILBOX: u8 = 2;
+pub const TY_THREAD: u8 = 3;
+pub const TY_SUBM: u8 = 4;
+pub const K_ACCOUNT: u8 = 0; // counter only
+
+#[derive(Clone, Debug)]
+pub struct Mailbox {
+    pub id: u64,
+    pub name: String,
+    pub role: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Created,
+    Updated,
+    Destroyed,
+}
+
+#[derive(Default)]
+struct Change {
+    created: Vec<u64>,
+    updated: Vec<u64>,
+    destroyed: Vec<u64>,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS tokens (hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS counters (account_id INTEGER, kind INTEGER, next INTEGER NOT NULL, PRIMARY KEY (account_id, kind));
+CREATE TABLE IF NOT EXISTS mailboxes (
+  account_id INTEGER, id INTEGER, name TEXT NOT NULL, role TEXT, PRIMARY KEY (account_id, id));
+CREATE TABLE IF NOT EXISTS emails (
+  account_id INTEGER, id INTEGER, blob_id TEXT NOT NULL, thread_id INTEGER NOT NULL,
+  received_at INTEGER NOT NULL, size INTEGER NOT NULL, message_id TEXT, subject TEXT NOT NULL,
+  from_addrs TEXT NOT NULL, to_addrs TEXT NOT NULL, cc_addrs TEXT NOT NULL,
+  preview TEXT NOT NULL, has_attachment INTEGER NOT NULL, spam_score REAL,
+  PRIMARY KEY (account_id, id));
+CREATE INDEX IF NOT EXISTS emails_thread ON emails (account_id, thread_id);
+-- received_at is copied here so mailbox listing is one index range scan.
+CREATE TABLE IF NOT EXISTS email_mailboxes (
+  account_id INTEGER, mailbox_id INTEGER, received_at INTEGER, email_id INTEGER,
+  PRIMARY KEY (account_id, mailbox_id, received_at DESC, email_id DESC)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS email_mailboxes_email ON email_mailboxes (account_id, email_id);
+CREATE TABLE IF NOT EXISTS email_keywords (
+  account_id INTEGER, email_id INTEGER, keyword TEXT, PRIMARY KEY (account_id, email_id, keyword)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS msgids (account_id INTEGER, hash BLOB, thread_id INTEGER NOT NULL, PRIMARY KEY (account_id, hash)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS changes (
+  account_id INTEGER, type INTEGER, seq INTEGER, created TEXT NOT NULL, updated TEXT NOT NULL, destroyed TEXT NOT NULL,
+  PRIMARY KEY (account_id, type, seq)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS dedupe (key BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
+";
+
+pub fn hash(parts: &[&str]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_be_bytes());
+        h.update(p.as_bytes());
+    }
+    h.finalize().to_vec()
+}
+
+pub struct Store {
+    // ponytail: one connection behind a mutex (SQLite has one writer anyway); add a read pool if reads contend.
+    conn: Mutex<Connection>,
+    blobs: PathBuf,
+}
+
+pub struct Txn<'a> {
+    pub tx: Transaction<'a>,
+    chg: HashMap<(u32, u8), Change>,
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Store> {
+        fs::create_dir_all(dir.join("blobs"))?;
+        let conn = Connection::open(dir.join("db.sqlite"))?;
+        // WAL + FULL: a commit is durable before we answer 200 to Postmark.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs") })
+    }
+
+    pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        f(&self.conn.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Run `f` in one SQLite transaction; changelog entries and state bumps commit with it.
+    pub fn txn<T>(&self, f: impl FnOnce(&mut Txn) -> Result<T>) -> Result<T> {
+        let mut c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = Txn { tx: c.transaction()?, chg: HashMap::new() };
+        let out = f(&mut t)?; // an Err drops the transaction: rollback
+        for ((acct, ty), ch) in std::mem::take(&mut t.chg) {
+            let seq: i64 = t.tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM changes WHERE account_id=? AND type=?",
+                params![acct, ty],
+                |r| r.get(0),
+            )?;
+            t.tx.execute(
+                "INSERT INTO changes VALUES (?,?,?,?,?,?)",
+                params![acct, ty, seq, json(&ch.created), json(&ch.updated), json(&ch.destroyed)],
+            )?;
+        }
+        t.tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn state(&self, acct: u32, ty: u8) -> Result<u64> {
+        self.read(|c| {
+            Ok(c.query_row("SELECT COALESCE(MAX(seq), 0) FROM changes WHERE account_id=? AND type=?", params![acct, ty], |r| r.get::<_, i64>(0))? as u64)
+        })
+    }
+
+    // ---- blobs: content-addressed files, written before the DB row that names them ----
+
+    /// Returns the blob id. fsyncs file and directory so a committed row never points at a lost file.
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
+        let id = format!("b{}", Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let path = self.blob_path(&id);
+        if path.exists() {
+            return Ok(id);
+        }
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(".{id}.tmp"));
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        fs::File::open(dir)?.sync_all()?;
+        // ponytail: orphaned blobs from failed commits are never collected; add a sweep with refcounts later.
+        Ok(id)
+    }
+
+    pub fn blob(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        if !id.starts_with('b') || !id[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None); // ids come from clients: never build a path from arbitrary text
+        }
+        match fs::read(self.blob_path(id)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn blob_path(&self, id: &str) -> PathBuf {
+        self.blobs.join(&id[1..3]).join(&id[3..])
+    }
+
+    // ---- accounts ----
+
+    pub fn create_account(&self, email: &str) -> Result<u32> {
+        let email = email.to_lowercase();
+        self.txn(|t| {
+            let id = t.next_id(0, K_ACCOUNT)? as u32;
+            t.tx.execute("INSERT INTO accounts VALUES (?,?)", params![id, email])
+                .map_err(|e| format!("account {email}: {e}"))?;
+            for (name, role) in [("Inbox", "inbox"), ("Drafts", "drafts"), ("Sent", "sent"), ("Junk", "junk"), ("Trash", "trash")] {
+                let mid = t.next_id(id, TY_MAILBOX)?;
+                t.tx.execute("INSERT INTO mailboxes VALUES (?,?,?,?)", params![id, mid as i64, name, role])?;
+                t.change(id, TY_MAILBOX, mid, Kind::Created);
+            }
+            Ok(id)
+        })
+    }
+
+    pub fn account_by_email(&self, email: &str) -> Result<Option<u32>> {
+        self.read(|c| Ok(c.query_row("SELECT id FROM accounts WHERE email=?", [email.to_lowercase()], |r| r.get(0)).optional()?))
+    }
+
+    pub fn mailboxes(&self, acct: u32) -> Result<Vec<Mailbox>> {
+        self.read(|c| {
+            let mut s = c.prepare("SELECT id, name, role FROM mailboxes WHERE account_id=? ORDER BY id")?;
+            let rows = s.query_map([acct], |r| Ok(Mailbox { id: r.get::<_, i64>(0)? as u64, name: r.get(1)?, role: r.get(2)? }))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    pub fn mailbox_by_role(&self, acct: u32, role: &str) -> Result<Option<Mailbox>> {
+        Ok(self.mailboxes(acct)?.into_iter().find(|m| m.role.as_deref() == Some(role)))
+    }
+
+    /// Opaque bearer token; only its hash is stored.
+    pub fn create_token(&self, acct: u32) -> Result<String> {
+        let mut r = [0u8; 32];
+        std::io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut r)?;
+        let token: String = r.iter().map(|b| format!("{b:02x}")).collect();
+        self.read(|c| Ok(c.execute("INSERT INTO tokens VALUES (?,?)", params![hash(&[&token]), acct])?))?;
+        Ok(token)
+    }
+
+    pub fn authenticate(&self, token: &str) -> Result<Option<u32>> {
+        self.read(|c| Ok(c.query_row("SELECT account_id FROM tokens WHERE hash=?", [hash(&[token])], |r| r.get(0)).optional()?))
+    }
+}
+
+fn json(v: &[u64]) -> String {
+    serde_json::to_string(v).unwrap()
+}
+
+impl Txn<'_> {
+    /// Next id for (account, kind), monotonic and gap-free per transaction.
+    pub fn next_id(&mut self, acct: u32, kind: u8) -> Result<u64> {
+        Ok(self.tx.query_row(
+            "INSERT INTO counters VALUES (?,?,2) ON CONFLICT DO UPDATE SET next = next + 1 RETURNING next - 1",
+            params![acct, kind],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    pub fn change(&mut self, acct: u32, ty: u8, id: u64, kind: Kind) {
+        let c = self.chg.entry((acct, ty)).or_default();
+        match kind {
+            Kind::Created => c.created.push(id),
+            Kind::Updated => c.updated.push(id),
+            Kind::Destroyed => c.destroyed.push(id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_ids_state_blobs_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = s.create_account("Ann@Example.com").unwrap();
+        assert_eq!(s.account_by_email("ann@example.com").unwrap(), Some(a));
+        assert!(s.create_account("ann@example.com").is_err());
+        let b = s.create_account("bob@example.com").unwrap();
+        assert_eq!((a, b), (1, 2)); // the failed create rolled back and burned no id
+        assert_eq!(s.mailboxes(a).unwrap().len(), 5);
+        assert!(s.mailbox_by_role(a, "inbox").unwrap().is_some());
+        assert_eq!(s.state(a, TY_MAILBOX).unwrap(), 1); // one commit, one state bump
+
+        // a failed transaction changes nothing
+        let r: Result<()> = s.txn(|t| {
+            t.change(a, TY_EMAIL, 1, Kind::Created);
+            Err("boom".into())
+        });
+        assert!(r.is_err());
+        assert_eq!(s.state(a, TY_EMAIL).unwrap(), 0);
+
+        let id = s.put_blob(b"hello").unwrap();
+        assert_eq!(s.put_blob(b"hello").unwrap(), id); // content-addressed
+        assert_eq!(s.blob(&id).unwrap().unwrap(), b"hello");
+        assert!(s.blob("b../../etc/passwd").unwrap().is_none());
+
+        let tok = s.create_token(a).unwrap();
+        assert_eq!(s.authenticate(&tok).unwrap(), Some(a));
+        assert_eq!(s.authenticate("nope").unwrap(), None);
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(s.account_by_email("ann@example.com").unwrap(), Some(a));
+        assert_eq!(s.authenticate(&tok).unwrap(), Some(a));
+    }
+}

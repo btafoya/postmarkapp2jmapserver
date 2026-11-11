@@ -1,0 +1,35 @@
+# postmark2jmap
+
+Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwark/MailCraft clients). Read `REQUIREMENTS.md`, `DESIGN.md`, `IMPLEMENTATION_PLAN.md` first; reference docs live in `docs/`.
+
+## Commands
+- `cargo test` - all tests (inline `#[cfg(test)]`, tempdir stores)
+- `cargo build` - first build compiles bundled SQLite plus axum/tokio, a few minutes on 2 cores
+
+## Environment
+- Needs rustc >= 1.98 (mail-parser 1.x); update with `rustup update stable`
+- Machine: 2 cores, 3 GB RAM, `/home` ~91% full; keep `jobs = 2` in `.cargo/config.toml`
+- Piping cargo into `tail` hides its exit status; capture `$?` or `set -o pipefail`
+- Long cargo runs: use `run_in_background`; the editor's rust-analyzer `cargo check` also holds the target lock, so builds queue behind it
+- Never `pkill -f cargo` (the pattern matches the shell running it); kill by PID or anchored `pgrep -f '^/.*bin/cargo test$'`
+
+## Postmark inbound (verified in `docs/external/postmark/`)
+- Route on `OriginalRecipient`, not To/Cc (Bcc is mostly absent); plus-tags deliver to the base user
+- Dedupe key is (`MessageID`, `OriginalRecipient`), not `MessageID` alone
+- Webhook replies: 200 ok/duplicate, 403 permanent reject (Postmark stops retrying), 5xx transient (retries ~10.4 h)
+- `RawEmail` is only present when `RawEmailEnabled` is set on the Postmark server; missing it is a 5xx config error
+
+## Docs
+- `docs/external/{postmark,cloudflare,bulwark}`: Postmark/Bulwark pages are raw HTML (no pandoc; strip with `perl -0pe 's/<[^>]+>/ /g'`), Cloudflare pages are markdown via `<url>index.md`
+- `docs/mailcraft/`: a second JMAP client to test against (needs CORS, same-origin session URLs)
+
+## Disk hygiene
+- After every `cargo build|test|check`: `cargo clean -p postmark2jmap && rm -rf target/debug/incremental` (keeps compiled deps)
+- `.claude/cleanup.sh` does this automatically via a PostToolUse hook; it skips when a build holds the lock
+- A bare `cargo clean` is fine when idle (rebuild is minutes now that RocksDB is gone); dev profile uses line-tables-only debug info to keep `target/` small
+
+## Conventions
+- License is AGPL-3.0 (sieve-rs); project and dependencies must stay AGPL-compatible
+- Ids are hex with a type letter (e/m/t/b); one SQLite connection behind a mutex; schema in `src/store.rs`; blobs are fsynced files under `<data>/blobs/` written before the row that names them
+- Tests: store/ingest tests use `tempfile` stores; webhook tests drive the axum router with `tower::ServiceExt::oneshot`
+- Deviations from DESIGN.md are marked `ponytail:` in code; the plan lists them in `IMPLEMENTATION_PLAN.md`
