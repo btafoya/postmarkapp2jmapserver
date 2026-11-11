@@ -424,6 +424,10 @@ fn managed_account(j: &Jmap, a: &Actor, did: u32, aid: u32) -> StoreResult<Resul
     if row.role == "superadmin" && !a.is_super {
         return Ok(Err(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can change a superadmin")));
     }
+    // Resetting or disabling an account that administers a domain the actor does not would be a way into that domain.
+    if !a.is_super && j.store.admin_domains(row.id)?.iter().any(|d| !a.administers(*d)) {
+        return Ok(Err(Out::Deny(StatusCode::FORBIDDEN, "that account administers a domain you do not")));
+    }
     Ok(Ok(row))
 }
 
@@ -715,6 +719,16 @@ mod tests {
         assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{}/password", id_of("root@d1.org")), &[("password", "hijacked-pw")]).await.status, StatusCode::FORBIDDEN);
         assert_eq!(basic(&e, "sam@d2.org", "sam-password").await, StatusCode::OK); // nothing changed
         assert_eq!(basic(&e, "root@d1.org", "root-password").await, StatusCode::OK);
+        // an account of d1 that also administers d2 is out of reach for the d1 admin: resetting it would be a way into d2
+        e.store.set_domain_admin("uma@d1.org", "d1.org", true).unwrap();
+        e.store.set_domain_admin("uma@d1.org", "d2.org", true).unwrap();
+        let uma_id = id_of("uma@d1.org");
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{uma_id}/password"), &[("password", "hijacked-pw")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{uma_id}/enabled"), &[("enabled", "0")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(basic(&e, "uma@d1.org", "uma-password").await, StatusCode::OK);
+        e.store.set_domain_admin("uma@d1.org", "d2.org", false).unwrap(); // back to a plain d1 admin: now manageable (same powers as dan)
+        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{uma_id}/enabled"), &[("enabled", "1")]).await.status, StatusCode::SEE_OTHER);
+        e.store.set_domain_admin("uma@d1.org", "d1.org", false).unwrap();
 
         // domain admin work: add an account, an alias to it, and reject bad input with a flash message
         let r = dan.post(&e, &format!("/ui/domains/{d1}/accounts"), &[("local", "zed"), ("password", "short")]).await;
