@@ -4,7 +4,17 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 
 ## Commands
 - `cargo test` - all tests (inline `#[cfg(test)]`, tempdir stores)
-- `cargo build` - first build compiles bundled SQLite plus axum/tokio, a few minutes on 2 cores
+- `cargo build` - a full clean build takes about 1 min on 2 cores; `target/` stays around 350 MB
+
+## Gotchas
+- mail-parser 1.x: addresses via `AddressList::mailboxes()` (`name()`/`address()`), `In-Reply-To`/`References` are `Option<TextList>` (`.iter()`), attachments via `attachments().len()`; there is no `MimeHeaders`
+- rusqlite cannot bind `u64`/`usize`; cast ids and sizes to `i64` in `params![]`
+- serde `rename_all = "PascalCase"` turns `message_id` into `MessageId`; Postmark sends `MessageID`, so rename it explicitly
+
+## Git
+- `origin` is the private repo `btafoya/postmarkapp2jmapserver`, branch `main`
+- Commit only after `cargo test` passes; terse bullet messages, author Brian Tafoya, no attribution lines
+- `docs/` is 27 MB of scraped third-party pages (incl. Stalwart's own `docs/rfc/CLAUDE.md`); keep it in its own commit
 
 ## Environment
 - Needs rustc >= 1.98 (mail-parser 1.x); update with `rustup update stable`
