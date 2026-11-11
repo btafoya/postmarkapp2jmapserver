@@ -134,7 +134,12 @@ fn pointer(v: &Value, toks: &[&str]) -> Option<Value> {
     }
 }
 
-fn resolve_refs(args: &Value, done: &[Value]) -> Result<Value, MErr> {
+/// Total bytes of resolved references one request may pull in, and total response size:
+/// without these, 50 calls each echoing a 10 MB reference would amplify a request 50 times.
+const REF_BUDGET: usize = 1 << 20;
+const MAX_RESPONSE: usize = MAX_UPLOAD;
+
+fn resolve_refs(args: &Value, done: &[Value], budget: &mut usize) -> Result<Value, MErr> {
     let mut o = args.as_object().ok_or_else(|| bad("arguments must be an object"))?.clone();
     for k in o.keys().filter(|k| k.starts_with('#')).cloned().collect::<Vec<_>>() {
         let r = o.remove(&k).unwrap();
@@ -146,25 +151,36 @@ fn resolve_refs(args: &Value, done: &[Value]) -> Result<Value, MErr> {
         let (Some(of), Some(n), Some(path)) = (r["resultOf"].as_str(), r["name"].as_str(), r["path"].as_str()) else { return Err(fail("malformed reference")) };
         let resp = done.iter().find(|x| x[2] == of && x[0] == n).ok_or_else(|| fail("no such earlier call"))?;
         let toks: Vec<&str> = path.split('/').skip(1).collect();
-        o.insert(name.into(), pointer(&resp[1], &toks).ok_or_else(|| fail("path does not resolve"))?);
+        let v = pointer(&resp[1], &toks).ok_or_else(|| fail("path does not resolve"))?;
+        let size = v.to_string().len();
+        if size > *budget {
+            return Err(MErr("requestTooLarge", "result references exceed the per-request size budget".into()));
+        }
+        *budget -= size;
+        o.insert(name.into(), v);
     }
     Ok(Value::Object(o))
 }
 
 fn run(s: &Store, acct: u32, calls: &[Value]) -> Vec<Value> {
-    let mut done: Vec<Value> = vec![];
+    let (mut done, mut budget, mut out_bytes): (Vec<Value>, usize, usize) = (vec![], REF_BUDGET, 0);
     for c in calls {
         let (name, args, cid) = (c[0].as_str().unwrap_or(""), &c[1], c[2].clone());
-        let out = resolve_refs(args, &done).and_then(|a| {
+        let out = resolve_refs(args, &done, &mut budget).and_then(|a| {
             if name != "Core/echo" && a["accountId"].as_str() != Some(&account_id(acct)) {
                 return Err(MErr("accountNotFound", "unknown accountId".into()));
             }
             call(s, acct, name, &a)
         });
-        done.push(match out {
+        let mut resp = match out {
             Ok(v) => json!([name, v, cid]),
             Err(MErr(t, d)) => json!(["error", {"type": t, "description": d}, cid]),
-        });
+        };
+        out_bytes += resp.to_string().len();
+        if out_bytes > MAX_RESPONSE {
+            resp = json!(["error", {"type": "requestTooLarge", "description": "response size limit reached"}, c[2]]);
+        }
+        done.push(resp);
     }
     done
 }
@@ -399,5 +415,22 @@ mod tests {
         ])).await;
         assert_eq!((r[0][1]["destroyed"][0].as_str(), r[1][1]["notFound"][0].as_str(), r[2][1]["list"][0]["totalEmails"].as_i64()), (Some(eid), Some(eid), Some(0)));
         assert_eq!(store.state(a, TY_EMAIL).unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn result_references_cannot_amplify_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let tok = store.create_token(store.create_account("bob@example.com").unwrap()).unwrap();
+        let app = router(Jmap { store, base: "https://mail.test".into() });
+        let r = |id: &str| json!({"#y": {"resultOf": "e0", "name": "Core/echo", "path": "/x"}, "id": id});
+        let r = rpc(&app, &tok, json!([
+            ["Core/echo", {"x": "a".repeat(600_000)}, "e0"],
+            ["Core/echo", r("1"), "e1"], // 600 KB fits in the 1 MiB budget
+            ["Core/echo", r("2"), "e2"], // second copy does not
+            ["Core/echo", r("3"), "e3"],
+        ])).await;
+        let ty = |i: usize| r[i][1]["type"].as_str().map(String::from);
+        assert_eq!((r[1][0].as_str(), ty(2), ty(3)), (Some("Core/echo"), Some("requestTooLarge".into()), Some("requestTooLarge".into())));
     }
 }
