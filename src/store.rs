@@ -46,7 +46,10 @@ CREATE TABLE IF NOT EXISTS domains (
 -- role: user or superadmin. Domain admins are rows in domain_admins. enabled=0 refuses mail and sign-in.
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT,
-  domain_id INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT 'user', enabled INTEGER NOT NULL DEFAULT 1);
+  domain_id INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL DEFAULT 'user', enabled INTEGER NOT NULL DEFAULT 1,
+  totp_secret BLOB, totp_on INTEGER NOT NULL DEFAULT 0, totp_last INTEGER NOT NULL DEFAULT 0);
+-- One-time recovery codes for TOTP: only the hash is stored, a used code is deleted.
+CREATE TABLE IF NOT EXISTS recovery_codes (hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL);
 -- Web UI sessions: only a hash of the cookie value is stored.
 CREATE TABLE IF NOT EXISTS ui_sessions (hash BLOB PRIMARY KEY, account_id INTEGER NOT NULL, csrf TEXT NOT NULL, expires_at INTEGER NOT NULL, flash TEXT);
 CREATE TABLE IF NOT EXISTS domain_admins (account_id INTEGER, domain_id INTEGER, PRIMARY KEY (account_id, domain_id)) WITHOUT ROWID;

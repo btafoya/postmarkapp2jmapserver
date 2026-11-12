@@ -1,6 +1,6 @@
 //! Management web UI: cookie sessions, CSRF, RBAC, and the domain / account / alias pages.
 use crate::{
-    auth::{Login, login},
+    auth::{Login, login, login_2fa},
     directory::{AccountRow, split_email},
     jmap::{Jmap, blocking},
     store::{Result as StoreResult, Store, hash, now, random_hex},
@@ -123,6 +123,17 @@ struct IntegrationsPage {
 struct MePage {
     ctx: Ctx,
     sending: String,
+    totp: bool,
+    must: bool,
+    /// Pending enrolment: (base32 secret, otpauth URI).
+    pending: Option<(String, String)>,
+}
+
+#[derive(Template)]
+#[template(path = "recovery.html")]
+struct RecoveryPage {
+    ctx: Ctx,
+    codes: Vec<String>,
 }
 
 // ---- sessions ----
@@ -135,6 +146,7 @@ struct Actor {
     domains: Vec<u32>,
     token_hash: Vec<u8>,
     flash: Option<(bool, String)>,
+    totp: bool,
 }
 
 impl Actor {
@@ -161,15 +173,15 @@ fn set_cookie(j: &Jmap, value: &str, max_age: i64) -> HeaderValue {
 
 fn load_actor(store: &Store, token: &str, take_flash: bool) -> StoreResult<Option<Actor>> {
     let th = hash(&[token]);
-    let row: Option<(u32, String, Option<String>, String, String)> = store.read(|c| {
+    let row: Option<(u32, String, Option<String>, String, String, bool)> = store.read(|c| {
         Ok(c.query_row(
-            "SELECT s.account_id, s.csrf, s.flash, a.email, a.role FROM ui_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.hash=? AND s.expires_at>? AND a.enabled=1",
+            "SELECT s.account_id, s.csrf, s.flash, a.email, a.role, a.totp_on FROM ui_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.hash=? AND s.expires_at>? AND a.enabled=1",
             params![th, now()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?)
     })?;
-    let Some((acct, csrf, flash, email, role)) = row else { return Ok(None) };
+    let Some((acct, csrf, flash, email, role, totp)) = row else { return Ok(None) };
     if take_flash && flash.is_some() {
         store.read(|c| Ok(c.execute("UPDATE ui_sessions SET flash=NULL WHERE hash=?", [&th])?))?;
     }
@@ -181,6 +193,7 @@ fn load_actor(store: &Store, token: &str, take_flash: bool) -> StoreResult<Optio
         domains: store.admin_domains(acct)?,
         token_hash: th,
         flash: if take_flash { flash.and_then(|f| f.split_once(':').map(|(k, m)| (k == "ok", m.to_string()))) } else { None },
+        totp,
     }))
 }
 
@@ -224,6 +237,15 @@ fn ct_eq(a: &str, b: &str) -> bool {
 
 /// Session, origin and CSRF checks, then the handler on a blocking thread. `form` is Some for POSTs.
 async fn gated(j: Jmap, h: HeaderMap, form: Option<Form_>, f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static) -> Response {
+    gate(j, h, form, false, f).await
+}
+
+/// Like `gated`, but also for a superadmin who has not turned on 2FA yet (the account page, to enrol; sign-out).
+async fn gated_open(j: Jmap, h: HeaderMap, form: Option<Form_>, f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static) -> Response {
+    gate(j, h, form, true, f).await
+}
+
+async fn gate(j: Jmap, h: HeaderMap, form: Option<Form_>, open: bool, f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static) -> Response {
     let post = form.is_some();
     if post && !same_origin(&j, &h) {
         return deny(StatusCode::FORBIDDEN, "cross-origin request refused");
@@ -240,6 +262,9 @@ async fn gated(j: Jmap, h: HeaderMap, form: Option<Form_>, f: impl FnOnce(&Jmap,
             if !ct_eq(&sent, &a.csrf) {
                 return Ok(Ok(Out::Deny(StatusCode::FORBIDDEN, "missing or invalid CSRF token")));
             }
+        }
+        if !open && a.is_super && !a.totp {
+            return Ok(Ok(Out::Go("/ui/me".into())));
         }
         let out = f(&jj, &a, form_ref)?;
         if let Out::Logout = out {
@@ -295,6 +320,9 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/integrations/secret", post(secret_save))
         .route("/ui/me", get(me_page))
         .route("/ui/me/password", post(me_password))
+        .route("/ui/me/2fa/start", post(totp_start))
+        .route("/ui/me/2fa/confirm", post(totp_confirm))
+        .route("/ui/me/2fa/disable", post(totp_disable))
         .route("/ui/assets/{name}", get(asset))
         .layer(middleware::from_fn(security_headers))
         .with_state(j)
@@ -351,14 +379,15 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
     }
     let (email, pw) = (f.get("email").cloned().unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
     let jj = j.clone();
+    let code = f.get("code").cloned().unwrap_or_default();
     let res = blocking(move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
-        Ok(match login(&jj.store, &jj.limiter, &email, &pw)? {
+        Ok(match login_2fa(&jj.store, &jj.limiter, &email, &pw, &code)? {
             Login::Ok(acct) => {
                 let (token, csrf) = (random_hex(32)?, random_hex(16)?);
                 jj.store.read(|c| Ok(c.execute("INSERT INTO ui_sessions (hash, account_id, csrf, expires_at) VALUES (?,?,?,?)", params![hash(&[&token]), acct, csrf, now() + SESSION_TTL])?))?;
                 Ok(token)
             }
-            Login::Invalid => Err((StatusCode::UNAUTHORIZED, "Incorrect email or password.")),
+            Login::Invalid => Err((StatusCode::UNAUTHORIZED, "Incorrect email, password or authentication code.")),
             Login::Locked(_) => Err((StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again later.")),
             Login::Busy => Err((StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Please try again.")),
         })
@@ -380,7 +409,7 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
 }
 
 async fn logout(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |_, _, _| Ok(Out::Logout)).await
+    gated_open(j, h, Some(f), |_, _, _| Ok(Out::Logout)).await
 }
 
 // ---- domains ----
@@ -702,7 +731,47 @@ async fn secret_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) 
 // ---- my account ----
 
 async fn me_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
-    gated(j, h, None, |j, a, _| render(MePage { ctx: a.ctx(), sending: j.store.sendable(a.acct)?.join(", ") })).await
+    gated_open(j, h, None, |j, a, _| {
+        let (secret, on) = j.store.totp_state(a.acct)?;
+        let pending = secret.filter(|_| !on).map(|s| (crate::totp::base32(&s), crate::totp::uri(&a.email, &s)));
+        render(MePage { ctx: a.ctx(), sending: j.store.sendable(a.acct)?.join(", "), totp: on, must: a.is_super && !on, pending })
+    })
+    .await
+}
+
+async fn totp_start(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated_open(j, h, Some(f), |j, a, _| {
+        j.store.totp_begin(a.acct)?;
+        Ok(Out::Go("/ui/me".into()))
+    })
+    .await
+}
+
+async fn totp_confirm(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated_open(j, h, Some(f), |j, a, f| match j.store.totp_confirm(a.acct, f.get("code").map(String::as_str).unwrap_or(""), now())? {
+        // The codes are shown on this response only; they are stored hashed.
+        Some(codes) => render(RecoveryPage { ctx: a.ctx(), codes }),
+        None => {
+            set_flash(&j.store, a, false, "That code is not right. Check the clock on your phone and try again.");
+            Ok(Out::Go("/ui/me".into()))
+        }
+    })
+    .await
+}
+
+async fn totp_disable(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated_open(j, h, Some(f), |j, a, f| {
+        let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+        if login_2fa(&j.store, &j.limiter, &a.email, &get("password"), &get("code"))? != Login::Ok(a.acct) {
+            set_flash(&j.store, a, false, "Password or code is not correct.");
+        } else {
+            j.store.totp_disable(a.acct)?;
+            revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
+            set_flash(&j.store, a, true, "Two-factor authentication is off. Other sessions were signed out.");
+        }
+        Ok(Out::Go("/ui/me".into()))
+    })
+    .await
 }
 
 async fn me_password(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
@@ -738,6 +807,14 @@ mod tests {
         store: Arc<Store>,
     }
 
+    /// Superadmins must have 2FA before the admin pages open.
+    fn enrol(store: &Store, email: &str) {
+        let acct = store.account_by_email(email).unwrap().unwrap();
+        store.totp_begin(acct).unwrap();
+        let key = store.totp_state(acct).unwrap().0.unwrap();
+        store.totp_confirm(acct, &crate::totp::code_at(&key, (now() / 30) as u64), now()).unwrap().unwrap();
+    }
+
     fn setup() -> Env {
         let dir = tempfile::tempdir().unwrap().keep();
         let store = Arc::new(Store::open(&dir).unwrap());
@@ -749,6 +826,7 @@ mod tests {
             store.set_password(e, pw).unwrap();
         }
         store.set_role("root@d1.org", "superadmin").unwrap();
+        enrol(&store, "root@d1.org");
         store.set_domain_admin("dan@d1.org", "d1.org", true).unwrap();
         let keyfile = dir.join("key");
         crate::secrets::generate_key_file(&keyfile).unwrap();
@@ -778,8 +856,20 @@ mod tests {
         csrf: String,
     }
 
+    /// The current authenticator code of an enrolled account (the replay guard is reset so tests can sign in repeatedly).
+    fn otp(e: &Env, email: &str) -> String {
+        let acct = e.store.account_by_email(email).unwrap().unwrap();
+        match e.store.totp_state(acct).unwrap() {
+            (Some(k), true) => {
+                e.store.read(|c| Ok(c.execute("UPDATE accounts SET totp_last=0 WHERE id=?", [acct])?)).unwrap();
+                crate::totp::code_at(&k, (now() / 30) as u64)
+            }
+            _ => String::new(),
+        }
+    }
+
     async fn sign_in(e: &Env, email: &str, pw: &str) -> Browser {
-        let r = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw)]))).unwrap()).await;
+        let r = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw), ("code", &otp(e, email))]))).unwrap()).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{email}: {}", r.body);
         let cookie = r.headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
         let mut b = Browser { cookie, csrf: String::new() };
@@ -827,12 +917,12 @@ mod tests {
 
         // wrong password: no cookie; cross-origin login refused
         let bad = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "nope")]))).unwrap()).await;
-        assert_eq!((bad.status, bad.headers.contains_key(header::SET_COOKIE), bad.body.contains("Incorrect email or password")), (StatusCode::UNAUTHORIZED, false, true));
+        assert_eq!((bad.status, bad.headers.contains_key(header::SET_COOKIE), bad.body.contains("Incorrect email, password or authentication code")), (StatusCode::UNAUTHORIZED, false, true));
         let evil = send(&e.app, Request::post("/ui/login").header("origin", "https://evil.test").header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "root-password")]))).unwrap()).await;
         assert_eq!((evil.status, evil.headers.contains_key(header::SET_COOKIE)), (StatusCode::FORBIDDEN, false));
 
         // the session cookie is host-locked, HttpOnly, SameSite and Secure behind https
-        let r = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "root-password")]))).unwrap()).await;
+        let r = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "root-password"), ("code", &otp(&e, "root@d1.org"))]))).unwrap()).await;
         let c = r.headers[header::SET_COOKIE].to_str().unwrap();
         assert!(c.starts_with("__Host-p2j=") && c.contains("HttpOnly") && c.contains("SameSite=Lax") && c.contains("Secure") && c.contains("Path=/"), "{c}");
 
@@ -885,7 +975,7 @@ mod tests {
         assert_eq!(dan.post(&e, &format!("/ui/domains/{d2}/accounts/{sam}/password"), &[("password", "hijacked-pw")]).await.status, StatusCode::NOT_FOUND);
         assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{}/password", id_of("root@d1.org")), &[("password", "hijacked-pw")]).await.status, StatusCode::FORBIDDEN);
         assert_eq!(basic(&e, "sam@d2.org", "sam-password").await, StatusCode::OK); // nothing changed
-        assert_eq!(basic(&e, "root@d1.org", "root-password").await, StatusCode::OK);
+        assert_eq!(sign_in_status(&e, "root@d1.org", "root-password").await, StatusCode::SEE_OTHER);
         // an account of d1 that also administers d2 is out of reach for the d1 admin: resetting it would be a way into d2
         e.store.set_domain_admin("uma@d1.org", "d1.org", true).unwrap();
         e.store.set_domain_admin("uma@d1.org", "d2.org", true).unwrap();
@@ -988,6 +1078,7 @@ mod tests {
         store.create_account("a@b.org").unwrap();
         store.set_password("a@b.org", "password-1").unwrap();
         store.set_role("a@b.org", "superadmin").unwrap();
+        enrol(&store, "a@b.org");
         let j = Jmap::new(store.clone(), ORIGIN, Default::default());
         let nokey = Env { app: router(j.clone()).merge(crate::jmap::router(j)), store };
         let b = sign_in(&nokey, "a@b.org", "password-1").await;
@@ -1008,6 +1099,7 @@ mod tests {
             store.set_password(e, pw).unwrap();
         }
         store.set_role("root@example.com", "superadmin").unwrap();
+        enrol(&store, "root@example.com");
         store.set_domain_admin("dan@example.com", "example.com", true).unwrap();
         let key = dir.join("key");
         crate::secrets::generate_key_file(&key).unwrap();
@@ -1058,7 +1150,55 @@ mod tests {
         assert!(root.get(&e, "/ui/domains/1").await.body.contains("value=\"in.example.com\""));
     }
 
+    #[tokio::test]
+    async fn two_factor_enrol_sign_in_recovery_and_superadmin_rules() {
+        let e = setup();
+        let post = |fields: Vec<(&str, String)>| {
+            let f: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&f))).unwrap())
+        };
+        // a superadmin without 2FA can sign in, but only reaches the account page
+        let root = e.store.account_by_email("root@d1.org").unwrap().unwrap();
+        e.store.totp_disable(root).unwrap();
+        let b = sign_in(&e, "root@d1.org", "root-password").await;
+        let r = b.get(&e, "/ui/domains").await;
+        assert_eq!((r.status, r.headers[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/ui/me"));
+        assert!(b.get(&e, "/ui/me").await.body.contains("must turn this on"));
+        assert_eq!(basic(&e, "root@d1.org", "root-password").await, StatusCode::UNAUTHORIZED); // Basic cannot carry a second factor
+
+        // enrol: wrong code refused, right code shows recovery codes once
+        assert_eq!(b.post(&e, "/ui/me/2fa/start", &[]).await.status, StatusCode::SEE_OTHER);
+        assert!(b.get(&e, "/ui/me").await.body.contains("user-select-all"));
+        assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/confirm", &[("code", "000000")]).await).await.body.contains("That code is not right"));
+        let key = e.store.totp_state(root).unwrap().0.unwrap();
+        let page = b.post(&e, "/ui/me/2fa/confirm", &[("code", &crate::totp::code_at(&key, (now() / 30) as u64))]).await;
+        assert_eq!(page.status, StatusCode::OK);
+        let recovery: Vec<String> = page.body.split("<li>").skip(1).map(|s| s.split("</li>").next().unwrap().to_string()).collect();
+        assert_eq!(recovery.len(), 8);
+        assert_eq!(b.get(&e, "/ui/domains").await.status, StatusCode::OK); // the admin pages are open now
+
+        // sign-in now needs the code; a recovery code works once
+        let login = |code: String| post(vec![("email", "root@d1.org".into()), ("password", "root-password".into()), ("code", code)]);
+        assert_eq!(login(String::new()).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(login("000000".into()).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(login(recovery[0].clone()).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(login(recovery[0].clone()).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(sign_in_status(&e, "root@d1.org", "root-password").await, StatusCode::SEE_OTHER);
+
+        // ten wrong codes lock the second factor even for the right password
+        for _ in 0..12 {
+            login("000000".into()).await;
+        }
+        assert_eq!(login(recovery[1].clone()).await.status, StatusCode::TOO_MANY_REQUESTS);
+
+        // turning it off needs the password and a code
+        let b = Browser { cookie: b.cookie.clone(), csrf: b.csrf.clone() };
+        e.store.read(|c| Ok(c.execute("UPDATE accounts SET totp_last=0", [])?)).unwrap();
+        let code = crate::totp::code_at(&key, (now() / 30) as u64);
+        assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/disable", &[("password", "nope"), ("code", &code)]).await).await.body.contains("Password or code is not correct"));
+    }
+
     async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {
-        send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw)]))).unwrap()).await.status
+        send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw), ("code", &otp(e, email))]))).unwrap()).await.status
     }
 }

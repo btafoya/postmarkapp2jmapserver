@@ -36,6 +36,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - The `postmark` crate is not used: it cannot set or read the inbound settings
 
 ## Web UI
+- 2FA (`totp.rs`): superadmins are confined to `/ui/me` until enrolled (`gated` vs `gated_open`); Basic auth is refused for superadmins and 2FA accounts; `login_2fa` is the one sign-in path for UI and OAuth. Tests enrol superadmins via `enrol()` and compute codes with `totp::code_at`
 - `/ui/*` (Bootstrap 5.3 + htmx, askama templates in `templates/`, assets vendored in `assets/` with `SHA256SUMS`); every page goes through `ui::gated` (origin, session, CSRF, then handler). Flash messages live in the session row, never in URLs
 - Anything that changes a password or disables an account must call `limiter.forget_verified()` and `revoke_sessions`, or cached logins keep working for 60 s
 - Queued mail re-checks the account and sending address at send time (`send_due`)

@@ -1,7 +1,7 @@
 //! OpenID Connect / OAuth 2.0 provider for local accounts: authorization code + PKCE (public clients),
 //! rotating refresh tokens, ES256 ID tokens, discovery, JWKS, userinfo, revocation.
 use crate::{
-    auth::{AuthFail, Login, Need, authenticate_header, login},
+    auth::{AuthFail, Login, Need, authenticate_header, login_2fa},
     jmap::{Jmap, account_id, blocking, cors},
     store::{Result as StoreResult, hash, now, random_bytes, random_hex},
 };
@@ -157,7 +157,8 @@ fn form(p: &Params, error: Option<&str>) -> String {
     format!(
         "{}<form method=\"post\" action=\"/oauth/authorize\">{}{}{}{}{}{}{}{}\
          <label>Email<input name=\"email\" type=\"email\" autocomplete=\"username\" required autofocus></label>\
-         <label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label><button>Sign in</button></form>",
+         <label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>\
+         <label>Authentication code (if turned on)<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\"></label><button>Sign in</button></form>",
         error.map(|e| format!("<p class=\"err\">{}</p>", esc(e))).unwrap_or_default(),
         hidden("response_type", "code"), hidden("client_id", &p.client_id), hidden("redirect_uri", &p.redirect_uri), hidden("scope", &p.scope),
         hidden("state", &p.state), hidden("nonce", &p.nonce), hidden("code_challenge", &p.challenge), hidden("code_challenge_method", "S256"),
@@ -175,9 +176,11 @@ async fn authorize_submit(State(o): State<Oauth>, Form(f): Form<HashMap<String, 
     let res = blocking(move || -> Result<Result<String, (StatusCode, String)>, String> {
         let p = parse_params(&o, &f).map_err(String::from)?;
         let (email, pw) = (f.get("email").cloned().unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
-        let acct = match login(&o.j.store, &o.j.limiter, &email, &pw).map_err(|e| e.to_string())? {
+        let otp = f.get("code").cloned().unwrap_or_default();
+        let acct = match login_2fa(&o.j.store, &o.j.limiter, &email, &pw, &otp).map_err(|e| e.to_string())? {
+            Login::Ok(a) if o.j.store.must_enrol(a).map_err(|e| e.to_string())? => return Ok(Err((StatusCode::FORBIDDEN, form(&p, Some("Superadmins must turn on two-factor authentication in the web UI first."))))),
             Login::Ok(a) => a,
-            Login::Invalid => return Ok(Err((StatusCode::UNAUTHORIZED, form(&p, Some("Incorrect email or password."))))),
+            Login::Invalid => return Ok(Err((StatusCode::UNAUTHORIZED, form(&p, Some("Incorrect email, password or authentication code."))))),
             Login::Locked(w) => return Ok(Err((StatusCode::TOO_MANY_REQUESTS, format!("<p class=\"err\">Too many attempts. Try again in {} minutes.</p>", w / 60 + 1)))),
             Login::Busy => return Ok(Err((StatusCode::SERVICE_UNAVAILABLE, "<p class=\"err\">The server is busy. Please try again in a moment.</p>".to_string()))),
         };
@@ -413,6 +416,28 @@ mod tests {
         param(&loc, "code").unwrap()
     }
 
+    #[tokio::test]
+    async fn second_factor_is_asked_at_authorize_and_superadmins_must_have_one() {
+        let t = setup();
+        let post = |extra: &str| {
+            let body = format!("{}&email=bob%40example.com&password=correct%20horse{extra}", authz_query(""));
+            call(&t.app, post_form("/oauth/authorize", &body))
+        };
+        let acct = t.o.j.store.account_by_email("bob@example.com").unwrap().unwrap();
+        t.o.j.store.totp_begin(acct).unwrap();
+        let key = t.o.j.store.totp_state(acct).unwrap().0.unwrap();
+        let code = crate::totp::code_at(&key, (crate::store::now() / 30) as u64);
+        t.o.j.store.totp_confirm(acct, &code, crate::store::now()).unwrap().unwrap();
+        assert_eq!(post("").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(post("&code=000000").await.0, StatusCode::UNAUTHORIZED);
+        let next = crate::totp::code_at(&key, (crate::store::now() / 30) as u64 + 1);
+        assert_eq!(post(&format!("&code={next}")).await.0, StatusCode::SEE_OTHER);
+        // a superadmin without 2FA is refused here (they enrol in the web UI)
+        t.o.j.store.totp_disable(acct).unwrap();
+        t.o.j.store.set_role("bob@example.com", "superadmin").unwrap();
+        assert_eq!(post("").await.0, StatusCode::FORBIDDEN);
+    }
+
     fn exchange(code: &str, verifier: &str, extra: &str) -> Request<Body> {
         post_form("/oauth/token", &format!("grant_type=authorization_code&code={code}&client_id=webmail&redirect_uri={}&code_verifier={verifier}{extra}", pct(CB)))
     }
@@ -446,7 +471,7 @@ mod tests {
 
         // wrong password re-renders the form (no redirect)
         let (st, h, html) = call(&t.app, post_form("/oauth/authorize", &format!("{}&email=bob%40example.com&password=nope", authz_query("")))).await;
-        assert_eq!((st, h.contains_key("location"), html.contains("Incorrect email or password")), (StatusCode::UNAUTHORIZED, false, true));
+        assert_eq!((st, h.contains_key("location"), html.contains("Incorrect email, password or authentication code")), (StatusCode::UNAUTHORIZED, false, true));
 
         // a wrong verifier burns the code; so does a replay
         let code = sign_in(&t, "").await;

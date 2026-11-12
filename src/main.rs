@@ -9,6 +9,7 @@ mod pm_admin;
 mod outbound;
 mod secrets;
 mod store;
+mod totp;
 mod ui;
 mod webhook;
 mod wizard;
@@ -57,6 +58,11 @@ async fn run() -> store::Result<()> {
             let (id, uris) = rest.split_first().ok_or("usage: client [--first-party] <id> <redirect_uri>...")?;
             store.register_client(id, uris, first_party)?;
             println!("registered client {id} with {} redirect URI(s){}", uris.len(), if first_party.is_some() { " (first-party)" } else { "" });
+        }
+        (Some("totp-reset"), Some(email)) => {
+            // Lost authenticator and recovery codes: the operator turns 2FA off; a superadmin must enrol again at next sign-in.
+            store.totp_disable(store.account_by_email(email)?.ok_or("no such account")?)?;
+            println!("two-factor authentication is off for {email}");
         }
         (Some("token"), Some(email)) => {
             let acct = store.account_by_email(email)?.ok_or("no such account")?;

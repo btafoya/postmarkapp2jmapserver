@@ -11,5 +11,30 @@
     <button class="btn btn-primary">Change password</button>
   </form>
 </div></div>
+<div class="card mb-4" style="max-width: 32rem"><div class="card-body">
+  <h2 class="h5">Two-factor authentication</h2>
+  {% if must %}<div class="alert alert-warning">Superadmins must turn this on before using the admin pages.</div>{% endif %}
+  {% if totp %}
+  <p>On. Sign-in asks for a code from your authenticator app, or a recovery code.</p>
+  <form method="post" action="/ui/me/2fa/disable">
+    <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+    <div class="mb-3"><label class="form-label" for="dpw">Password</label><input class="form-control" id="dpw" name="password" type="password" autocomplete="current-password" required></div>
+    <div class="mb-3"><label class="form-label" for="dcode">Code</label><input class="form-control" id="dcode" name="code" inputmode="numeric" autocomplete="one-time-code" required></div>
+    <button class="btn btn-outline-danger">Turn off</button>
+  </form>
+  {% else if let Some((secret, uri)) = pending %}
+  <p>Add this key to your authenticator app (type it in, or open the link on your phone), then enter the 6-digit code it shows.</p>
+  <p><code class="user-select-all">{{ secret }}</code></p>
+  <p class="small text-break text-body-secondary">{{ uri }}</p>
+  <form method="post" action="/ui/me/2fa/confirm">
+    <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+    <div class="mb-3"><label class="form-label" for="ccode">Code</label><input class="form-control" id="ccode" name="code" inputmode="numeric" autocomplete="one-time-code" required></div>
+    <button class="btn btn-primary">Turn on</button>
+  </form>
+  {% else %}
+  <p>Off.</p>
+  <form method="post" action="/ui/me/2fa/start"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-primary">Set up</button></form>
+  {% endif %}
+</div></div>
 <p class="text-body-secondary">Sending addresses: {{ sending }}</p>
 {% endblock %}

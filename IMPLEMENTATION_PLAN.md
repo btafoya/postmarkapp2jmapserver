@@ -58,7 +58,9 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 
 ## Stage 3.3: 2FA
 **Goal**: TOTP with recovery codes (required for superadmin), also at the OIDC authorize step; passkeys (WebAuthn) after.
-**Status**: Not Started
+**Status**: TOTP complete; passkeys (WebAuthn) deferred
+**Done**: TOTP (RFC 6238) enrol/disable on `/ui/me`, 8 hashed one-time recovery codes, replay guard, per-account attempt limit; code asked at UI sign-in and OIDC authorize; superadmins are confined to `/ui/me` until enrolled (refused at authorize); Basic is refused for superadmins and 2FA accounts (use OAuth); CLI `totp-reset <email>`.
+**ponytail**: secret stored unencrypted in `accounts` (the vault key is optional); no QR image (manual key/URI). Passkeys need a WebAuthn crate or hand-rolled CBOR/COSE: take them as 3.3b.
 
 ## Stage 3.4: Secrets, Cloudflare, Postmark automation
 **Goal**: encrypted secrets store (Postmark Account token, Cloudflare token), Cloudflare DNS client, Postmark Account/Server API client, the add-domain wizard (idempotent, resumable, existing-MX stop), reconcile/drift view.

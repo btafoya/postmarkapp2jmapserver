@@ -159,6 +159,25 @@ pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Logi
     }
 }
 
+/// Password, then the authenticator or recovery code when the account has 2FA on. Code attempts are limited per account.
+pub fn login_2fa(store: &Store, lim: &Limiter, email: &str, pw: &str, code: &str) -> Result<Login> {
+    let l = login(store, lim, email, pw)?;
+    let Login::Ok(acct) = l else { return Ok(l) };
+    if !store.totp_state(acct)?.1 {
+        return Ok(l);
+    }
+    let (key, t) = (format!("2fa:{acct}"), now());
+    if let Err(wait) = lim.begin(&key, t) {
+        return Ok(Login::Locked(wait));
+    }
+    if store.totp_check(acct, code, t)? {
+        lim.clear(&key);
+        Ok(l)
+    } else {
+        Ok(Login::Invalid)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum AuthFail {
     No,
@@ -209,7 +228,7 @@ pub fn authenticate_header(store: &Store, lim: &Limiter, header: Option<&str>, n
         let raw = String::from_utf8(B64.decode(cred).map_err(|_| AuthFail::No)?).map_err(|_| AuthFail::No)?;
         let (user, pw) = raw.split_once(':').ok_or(AuthFail::No)?;
         return match login(store, lim, user, pw).map_err(|_| AuthFail::Internal)? {
-            Login::Ok(id) => Ok(id),
+            Login::Ok(id) => if store.basic_refused(id).map_err(|_| AuthFail::Internal)? { Err(AuthFail::No) } else { Ok(id) },
             Login::Invalid => Err(AuthFail::No),
             Login::Locked(w) => Err(AuthFail::Locked(w)),
             Login::Busy => Err(AuthFail::Busy),
