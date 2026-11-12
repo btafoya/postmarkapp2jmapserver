@@ -28,6 +28,7 @@
   <p class="small text-break text-body-secondary">{{ uri }}</p>
   <form method="post" action="/ui/me/2fa/confirm">
     <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+    <div class="mb-3"><label class="form-label" for="cpw">Password</label><input class="form-control" id="cpw" name="password" type="password" autocomplete="current-password" required></div>
     <div class="mb-3"><label class="form-label" for="ccode">Code</label><input class="form-control" id="ccode" name="code" inputmode="numeric" autocomplete="one-time-code" required></div>
     <button class="btn btn-primary">Turn on</button>
   </form>

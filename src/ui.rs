@@ -748,12 +748,24 @@ async fn totp_start(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -
 }
 
 async fn totp_confirm(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated_open(j, h, Some(f), |j, a, f| match j.store.totp_confirm(a.acct, f.get("code").map(String::as_str).unwrap_or(""), now())? {
-        // The codes are shown on this response only; they are stored hashed.
-        Some(codes) => render(RecoveryPage { ctx: a.ctx(), codes }),
-        None => {
-            set_flash(&j.store, a, false, "That code is not right. Check the clock on your phone and try again.");
-            Ok(Out::Go("/ui/me".into()))
+    gated_open(j, h, Some(f), |j, a, f| {
+        let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+        // A stolen session must not be able to enrol its own authenticator: the password is asked again.
+        if login(&j.store, &j.limiter, &a.email, get("password"))? != Login::Ok(a.acct) {
+            set_flash(&j.store, a, false, "The password is not correct.");
+            return Ok(Out::Go("/ui/me".into()));
+        }
+        match j.store.totp_confirm(a.acct, get("code"), now())? {
+            // The codes are shown on this response only; they are stored hashed.
+            Some(codes) => {
+                revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
+                j.limiter.forget_verified();
+                render(RecoveryPage { ctx: a.ctx(), codes })
+            }
+            None => {
+                set_flash(&j.store, a, false, "That code is not right. Check the clock on your phone and try again.");
+                Ok(Out::Go("/ui/me".into()))
+            }
         }
     })
     .await
@@ -1169,9 +1181,10 @@ mod tests {
         // enrol: wrong code refused, right code shows recovery codes once
         assert_eq!(b.post(&e, "/ui/me/2fa/start", &[]).await.status, StatusCode::SEE_OTHER);
         assert!(b.get(&e, "/ui/me").await.body.contains("user-select-all"));
-        assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/confirm", &[("code", "000000")]).await).await.body.contains("That code is not right"));
+        assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/confirm", &[("password", "root-password"), ("code", "000000")]).await).await.body.contains("That code is not right"));
+        assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/confirm", &[("password", "wrong"), ("code", "000000")]).await).await.body.contains("password is not correct"));
         let key = e.store.totp_state(root).unwrap().0.unwrap();
-        let page = b.post(&e, "/ui/me/2fa/confirm", &[("code", &crate::totp::code_at(&key, (now() / 30) as u64))]).await;
+        let page = b.post(&e, "/ui/me/2fa/confirm", &[("password", "root-password"), ("code", &crate::totp::code_at(&key, (now() / 30) as u64))]).await;
         assert_eq!(page.status, StatusCode::OK);
         let recovery: Vec<String> = page.body.split("<li>").skip(1).map(|s| s.split("</li>").next().unwrap().to_string()).collect();
         assert_eq!(recovery.len(), 8);
