@@ -26,6 +26,9 @@ fn var(k: &str) -> store::Result<String> {
 async fn run() -> store::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let store = Arc::new(store::Store::open(Path::new(&env::var("P2J_DATA").unwrap_or_else(|_| "data".into())))?);
+    if let Ok(mb) = env::var("P2J_MIN_FREE_MB") {
+        store.set_min_free(mb.parse::<u64>().map_err(|_| "P2J_MIN_FREE_MB must be a whole number")? << 20);
+    }
     match (args.first().map(String::as_str), args.get(1)) {
         (Some("account"), Some(email)) => println!("created account {} (id {})", email, store.create_account(email)?),
         (Some("password"), Some(email)) => {
@@ -60,6 +63,10 @@ async fn run() -> store::Result<()> {
             let (id, uris) = rest.split_first().ok_or("usage: client [--first-party] <id> <redirect_uri>...")?;
             store.register_client(id, uris, first_party)?;
             println!("registered client {id} with {} redirect URI(s){}", uris.len(), if first_party.is_some() { " (first-party)" } else { "" });
+        }
+        (Some("backup"), Some(dest)) => {
+            store.backup(Path::new(dest))?;
+            println!("backup written to {dest} (a data directory: point P2J_DATA at it to restore; the key file is not included)");
         }
         (Some("spam"), Some(domain)) => {
             // spam <domain> <junk|-> <discard|-> [days]: scores at or above a threshold go to Junk / Quarantine; "-" turns a tier off.
@@ -154,11 +161,37 @@ async fn run() -> store::Result<()> {
             let listen = env::var("P2J_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!("listening on {listen}");
-            axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
+            notify_ready();
+            axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | backup <empty-dir> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM which is what systemd sends on stop.
+// ponytail: the WAL is not checkpointed on exit; SQLite replays it at the next open, so nothing acknowledged is lost.
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+}
+
+/// Tell systemd (`Type=notify`) the listener is up. A no-op outside systemd.
+fn notify_ready() {
+    use std::os::{linux::net::SocketAddrExt, unix::net::{SocketAddr, UnixDatagram}};
+    let Ok(path) = env::var("NOTIFY_SOCKET") else { return };
+    let addr = match path.strip_prefix('@') {
+        Some(name) => SocketAddr::from_abstract_name(name),
+        None => SocketAddr::from_pathname(&path),
+    };
+    match (addr, UnixDatagram::unbound()) {
+        (Ok(a), Ok(s)) => {
+            if let Err(e) = s.send_to_addr(b"READY=1", &a) {
+                tracing::warn!("systemd notify: {e}");
+            }
+        }
+        _ => tracing::warn!("systemd notify: bad NOTIFY_SOCKET"),
+    }
 }
 
 /// One line per request: method, path (no query: it can carry OAuth codes), status, milliseconds.

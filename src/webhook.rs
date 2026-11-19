@@ -1,5 +1,5 @@
 use crate::{mail, store::Store};
-use axum::{Router, body::Bytes, extract::State, http::{HeaderMap, StatusCode}, routing::post};
+use axum::{Router, body::Bytes, extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -30,7 +30,14 @@ struct Header {
 }
 
 pub fn router(h: Hooks) -> Router {
-    Router::new().route("/hooks/inbound", post(inbound)).route("/hooks/events", post(events)).with_state(h)
+    Router::new().route("/hooks/inbound", post(inbound)).route("/hooks/events", post(events)).route("/healthz", get(health)).with_state(h)
+}
+
+/// For monitoring and the load balancer: the database answers and the disk has room.
+async fn health(State(h): State<Hooks>) -> (StatusCode, &'static str) {
+    let store = h.store.clone();
+    let ok = tokio::task::spawn_blocking(move || store.read(|c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?)).is_ok() && store.has_space().unwrap_or(false)).await.unwrap_or(false);
+    if ok { (StatusCode::OK, "ok") } else { (StatusCode::SERVICE_UNAVAILABLE, "unavailable") }
 }
 
 fn authorized(headers: &HeaderMap, want: &str) -> bool {
@@ -86,6 +93,10 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
     let store = h.store.clone();
     // SQLite is blocking; keep it off the async workers.
     let res = tokio::task::spawn_blocking(move || -> crate::store::Result<StatusCode> {
+        if !store.has_space()? {
+            tracing::error!("data disk is full: refusing inbound mail so Postmark retries");
+            return Ok(StatusCode::SERVICE_UNAVAILABLE);
+        }
         // The recipient is an account, an alias (one or more accounts) or the domain catch-all.
         let targets = store.resolve_recipient(&rcpt)?;
         if targets.is_empty() {
@@ -174,6 +185,26 @@ mod tests {
         assert_eq!(m.preview.trim(), "hello there");
         assert!(store.blob(&m.blob_id).unwrap().is_some());
         assert_eq!(store.state(acct, crate::store::TY_EMAIL).unwrap(), 1); // duplicate wrote nothing
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_gets_a_retryable_error_and_health_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let acct = store.create_account("bob@example.com").unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let health = || async { app.clone().oneshot(Request::get("/healthz").body(Body::empty()).unwrap()).await.unwrap().status() };
+        assert_eq!(health().await, StatusCode::OK);
+
+        store.set_min_free(u64::MAX);
+        assert_eq!(post(&app, Some("pm:secret"), payload("bob@example.com")).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health().await, StatusCode::SERVICE_UNAVAILABLE);
+        let inbox = store.mailbox_by_role(acct, "inbox").unwrap().unwrap();
+        assert!(mail::query_mailbox(&store, acct, inbox.id).unwrap().is_empty()); // nothing was stored or acknowledged
+
+        store.set_min_free(1); // Postmark's retry succeeds once there is room
+        assert_eq!(post(&app, Some("pm:secret"), payload("bob@example.com")).await, StatusCode::OK);
+        assert_eq!(mail::query_mailbox(&store, acct, inbox.id).unwrap().len(), 1);
     }
 
     #[tokio::test]

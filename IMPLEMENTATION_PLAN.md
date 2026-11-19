@@ -105,7 +105,9 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 
 ## Stage 4.4: Ops
 **Goal**: TOML config + env, systemd unit (`Type=notify`, hardening), Caddyfile, health endpoint, Prometheus metrics, disk-space guard (5xx instead of accepting unstorable mail), online backup (`VACUUM INTO` + `blobs/`), quota, `kill -9` burst test (A5).
-**Status**: Not Started
+**Status**: In Progress
+**Done**: `/healthz` (database answers and disk has room); inbound refuses with 503 below `P2J_MIN_FREE_MB` (default 100) so Postmark retries; `postmark2jmap backup <dir>` (`VACUUM INTO` + blob copy, refuses to overwrite, restore = point `P2J_DATA` at it); SIGTERM shutdown (systemd sends it; only Ctrl-C was handled before); `READY=1` to systemd; `deploy/` has a hardened unit, env example and Caddyfile (Caddyfile validated with `caddy validate`, unit with `systemd-analyze verify`; neither run as a service here).
+**Not built**: TOML config (environment only), Prometheus metrics, quota, the `kill -9` burst test (A5), WAL checkpoint on exit. `VACUUM INTO` holds the write lock while it copies, so a very large store needs the online backup API.
 
 ## Stage 4.5: Passkeys (3.3b)
 **Goal**: WebAuthn enrol/sign-in, also at OIDC authorize.

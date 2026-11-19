@@ -1,0 +1,10 @@
+# Caddy terminates TLS; the app speaks plain HTTP on localhost. One origin serves JMAP, OAuth, the UI and the hooks
+# (clients need the session, API, download and upload URLs on the same origin as the session).
+mail.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080 {
+		# No buffering, so EventSource push works once it lands.
+		flush_interval -1
+		health_uri /healthz
+	}
+}

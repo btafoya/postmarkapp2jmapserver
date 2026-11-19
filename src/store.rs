@@ -5,7 +5,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, atomic::{AtomicU64, Ordering}},
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -140,6 +140,8 @@ pub struct Store {
     // ponytail: one connection behind a mutex (SQLite has one writer anyway); add a read pool if reads contend.
     conn: Mutex<Connection>,
     blobs: PathBuf,
+    /// Free bytes the data disk must keep; below it inbound mail is refused with a 5xx so Postmark retries (N2).
+    min_free: AtomicU64,
 }
 
 pub struct Txn<'a> {
@@ -157,7 +159,50 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs") })
+        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20) })
+    }
+
+    pub fn set_min_free(&self, bytes: u64) {
+        self.min_free.store(bytes, Ordering::Relaxed);
+    }
+
+    /// False when the data disk has less free space than `min_free`: mail we cannot store must not be acknowledged.
+    pub fn has_space(&self) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(self.blobs.as_os_str().as_bytes())?;
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut s) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(s.f_bavail as u64 * s.f_frsize as u64 >= self.min_free.load(Ordering::Relaxed))
+    }
+
+    /// Copy the database (`VACUUM INTO`, consistent) and the blobs into `dest`, which must not hold a backup already.
+    /// Blobs are immutable and written before the rows that name them, so copying them after the database captures every one it needs.
+    // ponytail: VACUUM holds the write lock for the whole database copy; switch to the online backup API if that stalls webhooks on a big store.
+    pub fn backup(&self, dest: &Path) -> Result<()> {
+        let db = dest.join("db.sqlite");
+        if db.exists() {
+            return Err(format!("{} already exists; refusing to overwrite it", db.display()).into());
+        }
+        fs::create_dir_all(dest.join("blobs"))?;
+        self.read(|c| Ok(c.execute("VACUUM INTO ?", [db.to_str().ok_or("backup path is not UTF-8")?])?))?;
+        for shard in fs::read_dir(&self.blobs)? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            let out = dest.join("blobs").join(shard.file_name());
+            fs::create_dir_all(&out)?;
+            for f in fs::read_dir(shard.path())? {
+                let f = f?;
+                let to = out.join(f.file_name());
+                if !f.file_name().to_string_lossy().starts_with('.') && !to.exists() {
+                    fs::copy(f.path(), &to)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -330,6 +375,36 @@ impl Txn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_restores_database_and_blobs_and_never_overwrites() {
+        let (src, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let s = Store::open(src.path()).unwrap();
+        let a = s.create_account("ann@example.com").unwrap();
+        let blob = s.put_blob(b"message body").unwrap();
+        let dest = out.path().join("b1");
+        s.backup(&dest).unwrap();
+        assert!(s.backup(&dest).is_err()); // a second run into the same place is refused
+
+        let r = Store::open(&dest).unwrap(); // the backup is a working data directory
+        assert_eq!(r.account_by_email("ann@example.com").unwrap(), Some(a));
+        assert_eq!(r.blob(&blob).unwrap().unwrap(), b"message body");
+
+        // a blob written after the first backup is copied by the next one into a fresh place
+        let later = s.put_blob(b"later").unwrap();
+        s.backup(&out.path().join("b2")).unwrap();
+        assert_eq!(Store::open(&out.path().join("b2")).unwrap().blob(&later).unwrap().unwrap(), b"later");
+    }
+
+    #[test]
+    fn disk_guard_follows_the_free_space_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.set_min_free(1);
+        assert!(s.has_space().unwrap());
+        s.set_min_free(u64::MAX);
+        assert!(!s.has_space().unwrap());
+    }
 
     #[test]
     fn accounts_ids_state_blobs_and_reopen() {

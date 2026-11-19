@@ -1,0 +1,35 @@
+# /etc/systemd/system/postmark2jmap.service
+[Unit]
+Description=postmark2jmap mail server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+DynamicUser=yes
+StateDirectory=postmark2jmap
+Environment=P2J_DATA=/var/lib/postmark2jmap P2J_LISTEN=127.0.0.1:8080
+# P2J_PUBLIC_URL, P2J_POSTMARK_TOKEN, P2J_INBOUND_AUTH ... (see postmark2jmap.env.example); mode 600, root-owned.
+EnvironmentFile=/etc/postmark2jmap.env
+# Create the key once with `postmark2jmap keygen /etc/postmark2jmap.key`; it is read through a systemd credential.
+LoadCredential=p2j-key:/etc/postmark2jmap.key
+ExecStart=/usr/local/bin/postmark2jmap serve
+Restart=on-failure
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
