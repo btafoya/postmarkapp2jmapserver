@@ -101,6 +101,10 @@ CREATE TABLE IF NOT EXISTS spam_settings (domain_id INTEGER PRIMARY KEY, junk RE
 -- Sieve scripts; at most one per account is active (the unique index enforces it).
 CREATE TABLE IF NOT EXISTS sieve_scripts (account_id INTEGER, name TEXT, content TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, name)) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS sieve_active ON sieve_scripts (account_id) WHERE active=1;
+-- Vacation once-per-sender and `duplicate` ids (live until expires_at), and automatic sends counted for the hourly cap.
+CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS auto_sent (account_id INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS auto_sent_recent ON auto_sent (account_id, kind, at);
 CREATE TABLE IF NOT EXISTS dedupe (key BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
 ";
 

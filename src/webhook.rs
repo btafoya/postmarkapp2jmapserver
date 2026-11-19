@@ -96,7 +96,7 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
             let (role, name) = store.spam_target(acct, spam)?;
             let default = store.mailbox_id_or_create(acct, role, name)?;
             // Quarantined mail skips Sieve: a script may file or flag mail, never resurrect it (F6a).
-            let routed = if role == "quarantine" { Some((vec![default], vec![])) } else { store.sieve_route(acct, raw.as_bytes(), spam, default)? };
+            let routed = if role == "quarantine" { Some((vec![default], vec![])) } else { store.sieve_route(acct, raw.as_bytes(), spam, default, &rcpt, &p.message_id)? };
             let Some((mailbox_ids, keywords)) = routed else { continue }; // the script discarded it
             // Per target, so a retry after a partial failure delivers only to the targets still missing.
             mail::deliver(&store, mail::Delivery {
@@ -264,7 +264,7 @@ mod tests {
         // actions we cannot carry out yet deliver normally instead of dropping the mail
         set("require [\"vacation\"];\nvacation \"away\";");
         assert_eq!(send("1.5").await, StatusCode::OK);
-        set("redirect \"x@elsewhere.org\";");
+        set("require [\"reject\"];\nreject \"no\";");
         assert_eq!(send("1.5").await, StatusCode::OK);
         assert_eq!(in_box("Inbox").len(), 2);
 
@@ -281,6 +281,71 @@ mod tests {
         store.activate_script(acct, None).unwrap();
         assert_eq!(send("1.5").await, StatusCode::OK);
         assert_eq!(in_box("Inbox").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn sieve_vacation_and_redirect_go_out_through_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let acct = store.create_account("bob@example.com").unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let inbox = || {
+            let m = store.mailbox_by_role(acct, "inbox").unwrap().unwrap();
+            mail::query_mailbox(&store, acct, m.id).unwrap().len()
+        };
+        // (recipients, From) of every queued submission, oldest first
+        let queued = || -> Vec<(String, String)> {
+            store.read(|c| {
+                let mut s = c.prepare("SELECT rcpts, from_email FROM submissions WHERE account_id=? ORDER BY id")?;
+                Ok(s.query_map([acct], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+            }).unwrap()
+        };
+        let send = |id: &str, score: &str, extra: Option<(&str, &str)>| {
+            let mut p = serde_json::from_str::<serde_json::Value>(&payload("bob@example.com")).unwrap();
+            p["MessageID"] = id.into();
+            p["Headers"][0]["Value"] = score.into();
+            if let Some((name, value)) = extra {
+                let raw = p["RawEmail"].as_str().unwrap().replacen("Subject:", &format!("{name}: {value}\r\nSubject:"), 1);
+                p["RawEmail"] = raw.into();
+            }
+            post(&app, Some("pm:secret"), p.to_string())
+        };
+        let set = |s: &str| {
+            store.put_script(acct, "main", s).unwrap();
+            store.activate_script(acct, Some("main")).unwrap();
+        };
+
+        // vacation: kept as usual, one reply per sender from the account's own address; later mail from them gets none
+        set("require [\"vacation\"];\nvacation :days 1 \"I am away\";");
+        assert_eq!(send("v1", "1.5", None).await, StatusCode::OK);
+        assert_eq!(send("v2", "1.5", None).await, StatusCode::OK);
+        assert_eq!(queued(), vec![("[\"ann@x.org\"]".to_string(), "bob@example.com".to_string())]);
+        assert_eq!(inbox(), 2);
+        // never to mailing lists, to automatic mail, or to spam
+        assert_eq!(send("v3", "1.5", Some(("List-Id", "<l.x.org>"))).await, StatusCode::OK);
+        assert_eq!(send("v4", "1.5", Some(("Auto-Submitted", "auto-generated"))).await, StatusCode::OK);
+        assert_eq!(queued().len(), 1);
+        store.read(|c| Ok(c.execute("DELETE FROM sieve_seen", [])?)).unwrap();
+        assert_eq!(send("v5", "7", None).await, StatusCode::OK);
+        assert_eq!((queued().len(), inbox()), (1, 5));
+
+        // redirect without keep: forwarded once, nothing stored locally, and a Postmark retry forwards nothing more
+        set("redirect \"fwd@elsewhere.org\";");
+        assert_eq!(send("r1", "1.5", None).await, StatusCode::OK);
+        assert_eq!(send("r1", "1.5", None).await, StatusCode::OK);
+        assert_eq!(queued().len(), 2);
+        assert_eq!(queued()[1], ("[\"fwd@elsewhere.org\"]".to_string(), "bob@example.com".to_string()));
+        assert_eq!(inbox(), 5);
+        let sent = store.mailbox_by_role(acct, "sent").unwrap().unwrap();
+        let fwd = mail::email(&store, acct, mail::query_mailbox(&store, acct, sent.id).unwrap()[0]).unwrap().unwrap();
+        let raw = String::from_utf8(store.blob(&fwd.blob_id).unwrap().unwrap()).unwrap();
+        assert!(raw.contains("X-P2J-Redirect: bob@example.com") && raw.contains("Reply-To: <ann@x.org>"), "{raw}");
+        // our own marker coming back means a loop: the message is dropped
+        assert_eq!(send("r2", "1.5", Some(("X-P2J-Redirect", "bob@example.com"))).await, StatusCode::OK);
+        assert_eq!((queued().len(), inbox()), (2, 5));
+        // spam is not forwarded; it stays in the mailbox instead of vanishing
+        assert_eq!(send("r3", "7", None).await, StatusCode::OK);
+        assert_eq!((queued().len(), inbox()), (2, 6));
     }
 
     #[tokio::test]

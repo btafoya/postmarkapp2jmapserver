@@ -412,20 +412,35 @@ fn create_submission(s: &Store, acct: u32, o: &Value) -> Result<(Value, u64), Va
     }
     let rcpt_override = envelope.map(|e| e["rcptTo"].as_array().map(|a| a.iter().filter_map(|r| r["email"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default());
     let prepared = build_payload(&raw, account_email, rcpt_override).map_err(|(t, d)| json!({"type": t, "description": d}))?;
-    let delivery: Map<String, Value> = prepared.rcpts.iter().map(|r| (r.clone(), json!({"smtpReply": "", "delivered": "queued", "displayed": "unknown"}))).collect();
-    let (sid, t) = (now(), now());
-    let new_id = s
-        .txn(|t_| {
-            let n = t_.next_id(acct, TY_SUBM)?;
-            t_.tx.execute(
-                "INSERT INTO submissions (account_id, id, email_id, thread_id, from_email, rcpts, status, undo_status, next_try, send_at, delivery) VALUES (?,?,?,?,?,?,'pending','pending',?,?,?)",
-                params![acct, n as i64, eid as i64, m.thread_id as i64, account_email, json!(prepared.rcpts).to_string(), sid, t, Value::Object(delivery).to_string()],
-            )?;
-            t_.change(acct, TY_SUBM, n, Kind::Created);
-            Ok(n)
-        })
-        .map_err(|_| fail("serverFail"))?;
+    let t = now();
+    let new_id = enqueue(s, acct, eid, m.thread_id, account_email, &prepared).map_err(|_| fail("serverFail"))?;
     Ok((json!({"id": id('s', new_id), "undoStatus": "pending", "sendAt": rfc3339(t), "threadId": id('t', m.thread_id)}), eid))
+}
+
+/// Queue a submission row for the send worker.
+fn enqueue(s: &Store, acct: u32, eid: u64, thread_id: u64, from: &str, prepared: &Prepared) -> StoreResult<u64> {
+    let delivery: Map<String, Value> = prepared.rcpts.iter().map(|r| (r.clone(), json!({"smtpReply": "", "delivered": "queued", "displayed": "unknown"}))).collect();
+    let t = now();
+    s.txn(|t_| {
+        let n = t_.next_id(acct, TY_SUBM)?;
+        t_.tx.execute(
+            "INSERT INTO submissions (account_id, id, email_id, thread_id, from_email, rcpts, status, undo_status, next_try, send_at, delivery) VALUES (?,?,?,?,?,?,'pending','pending',?,?,?)",
+            params![acct, n as i64, eid as i64, thread_id as i64, from, json!(prepared.rcpts).to_string(), t, t, Value::Object(delivery).to_string()],
+        )?;
+        t_.change(acct, TY_SUBM, n, Kind::Created);
+        Ok(n)
+    })
+}
+
+/// Queue a server-generated message (Sieve vacation or redirect) from the account's own address to one recipient.
+/// It passes the same checks as a user send and is kept in Sent like one.
+pub fn queue_auto(s: &Store, acct: u32, raw: &[u8], from: &str, to: &str) -> StoreResult<()> {
+    let prepared = build_payload(raw, from, Some(vec![to.to_string()])).map_err(|(_, m)| m)?;
+    let sent = s.mailbox_by_role(acct, "sent")?.ok_or("no Sent mailbox")?;
+    let eid = mail::deliver(s, mail::Delivery { acct, raw, mailbox_ids: vec![sent.id], received_at: now(), spam_score: None, keywords: vec!["$seen".into()], dedupe: None })?.ok_or("not stored")?;
+    let m = mail::email(s, acct, eid)?.ok_or("stored message vanished")?;
+    enqueue(s, acct, eid, m.thread_id, from, &prepared)?;
+    Ok(())
 }
 
 pub fn submission_set(s: &Store, acct: u32, args: &Value) -> M {
