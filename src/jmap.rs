@@ -18,6 +18,7 @@ const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 use crate::jmap_sieve::CAPABILITY as SIEVE;
+use crate::jmap_sieve::VACATION_CAPABILITY as VACATION;
 /// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
 const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const MAX_CALLS: usize = 50;
@@ -129,9 +130,10 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
             MAIL: mail_caps,
             SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}},
             SIEVE: crate::jmap_sieve::capability(),
+            VACATION: {},
         },
-        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability()}}},
-        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id},
+        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}}}},
+        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id},
         "username": email,
         "apiUrl": format!("{base}/jmap"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
@@ -285,7 +287,7 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
     if !well_formed {
         return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
     }
-    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE)].contains(&u.as_str())) {
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION)].contains(&u.as_str())) {
         return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
     }
     let calls = req["methodCalls"].as_array().unwrap().clone();
@@ -594,6 +596,30 @@ mod tests {
         assert_eq!(r[0][1]["notUpdated"][&two]["type"], "alreadyExists");
         assert_eq!(r[0][1]["notUpdated"]["xnope"]["type"], "notFound");
         assert_eq!(r[1][1]["created"].as_array().unwrap().len(), 2); // the destroyed one nets out
+    }
+
+    #[tokio::test]
+    async fn vacation_response_over_jmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let a = store.create_account("bob@example.com").unwrap();
+        let tok = store.create_token(a).unwrap();
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let acc = account_id(a);
+        let (_, _, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let s: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(s["primaryAccounts"]["urn:ietf:params:jmap:vacationresponse"], acc.as_str());
+
+        let r = rpc(&app, &tok, json!([
+            ["VacationResponse/get", {"accountId": acc, "ids": null}, "g"],
+            ["VacationResponse/set", {"accountId": acc, "update": {"singleton": {"isEnabled": true, "fromDate": "2026-12-24T00:00:00Z", "subject": "Away", "textBody": "Back soon", "htmlBody": "<p>Back soon</p>"}}}, "s"],
+            ["VacationResponse/get", {"accountId": acc, "ids": ["singleton", "nope"], "properties": ["isEnabled", "fromDate"]}, "g2"],
+        ])).await;
+        assert_eq!(r[0][1]["list"][0]["isEnabled"], false); // a fresh account has the object, switched off
+        assert_eq!(r[1][1]["updated"]["singleton"], Value::Null);
+        assert_ne!(r[1][1]["oldState"], r[1][1]["newState"]);
+        assert_eq!(r[2][1]["list"], json!([{"id": "singleton", "isEnabled": true, "fromDate": "2026-12-24T00:00:00Z"}]));
+        assert_eq!(r[2][1]["notFound"], json!(["nope"]));
     }
 
     #[tokio::test]

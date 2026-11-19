@@ -16,6 +16,7 @@ pub const TY_MAILBOX: u8 = 2;
 pub const TY_THREAD: u8 = 3;
 pub const TY_SUBM: u8 = 4;
 pub const TY_SIEVE: u8 = 5;
+pub const TY_VACATION: u8 = 6;
 pub const K_ACCOUNT: u8 = 0; // counter only
 
 #[derive(Clone, Debug)]
@@ -105,6 +106,8 @@ CREATE TABLE IF NOT EXISTS sieve_scripts (account_id INTEGER, id INTEGER, name T
 CREATE UNIQUE INDEX IF NOT EXISTS sieve_name ON sieve_scripts (account_id, name);
 CREATE UNIQUE INDEX IF NOT EXISTS sieve_active ON sieve_scripts (account_id) WHERE active=1;
 -- Vacation once-per-sender and `duplicate` ids (live until expires_at), and automatic sends counted for the hourly cap.
+-- The JMAP VacationResponse singleton; delivery runs it as a generated Sieve prelude while enabled and inside its dates.
+CREATE TABLE IF NOT EXISTS vacation (account_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0, from_at INTEGER, to_at INTEGER, subject TEXT, text_body TEXT, html_body TEXT);
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auto_sent (account_id INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS auto_sent_recent ON auto_sent (account_id, kind, at);

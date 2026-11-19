@@ -398,6 +398,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vacation_response_replies_inside_its_dates_and_alongside_a_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let acct = store.create_account("bob@example.com").unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let vac = |patch: serde_json::Value| crate::jmap_sieve::vacation_set(&store, acct, &serde_json::json!({"accountId": "a1", "update": {"singleton": patch}})).ok().unwrap();
+        let queued = || store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM submissions WHERE account_id=?", [acct], |r| r.get::<_, i64>(0))?)).unwrap();
+        let in_box = |name: &str| {
+            let m = store.mailboxes(acct).unwrap().into_iter().find(|m| m.name == name);
+            m.map(|m| mail::query_mailbox(&store, acct, m.id).unwrap().len()).unwrap_or(0)
+        };
+        let mut n = 0;
+        let mut send = || {
+            n += 1;
+            store.read(|c| Ok(c.execute("DELETE FROM sieve_seen", [])?)).unwrap(); // a fresh sender each time
+            let mut p = serde_json::from_str::<serde_json::Value>(&payload("bob@example.com")).unwrap();
+            p["MessageID"] = format!("v{n}").into();
+            post(&app, Some("pm:secret"), p.to_string())
+        };
+
+        // enabled: one reply from the account's address with the subject and the quoted, multi-line text
+        let r = vac(serde_json::json!({"isEnabled": true, "subject": "Away", "textBody": "Back \"Monday\"\nthanks"}));
+        assert_eq!(r["updated"]["singleton"], serde_json::Value::Null);
+        assert_eq!(send().await, StatusCode::OK);
+        assert_eq!((queued(), in_box("Inbox")), (1, 1)); // the mail itself is still delivered
+        let sent = store.mailbox_by_role(acct, "sent").unwrap().unwrap();
+        let reply = mail::email(&store, acct, mail::query_mailbox(&store, acct, sent.id).unwrap()[0]).unwrap().unwrap();
+        let raw = String::from_utf8(store.blob(&reply.blob_id).unwrap().unwrap()).unwrap();
+        assert!(raw.contains("Subject: Away") && raw.contains("Back \"Monday\"\nthanks") || raw.contains("Back \"Monday\"\r\nthanks"), "{raw}");
+
+        // disabled, before its dates, after its dates: no reply; inside them: a reply
+        vac(serde_json::json!({"isEnabled": false}));
+        assert_eq!(send().await, StatusCode::OK);
+        vac(serde_json::json!({"isEnabled": true, "toDate": "2020-01-01T00:00:00Z"}));
+        assert_eq!(send().await, StatusCode::OK);
+        vac(serde_json::json!({"fromDate": "2999-01-01T00:00:00Z", "toDate": null}));
+        assert_eq!(send().await, StatusCode::OK);
+        assert_eq!(queued(), 1);
+        vac(serde_json::json!({"fromDate": "2020-01-01T00:00:00Z", "toDate": "2999-01-01T00:00:00Z"}));
+        assert_eq!(send().await, StatusCode::OK);
+        assert_eq!(queued(), 2);
+
+        // next to the user's own script: the message is filed and the reply still goes out
+        store.put_script(acct, "main", "require [\"fileinto\", \"mailbox\"];\nfileinto :create \"Lists\";").unwrap();
+        store.activate_script(acct, Some("main")).unwrap();
+        assert_eq!(send().await, StatusCode::OK);
+        assert_eq!((in_box("Lists"), queued()), (1, 3));
+
+        // bad input is refused property by property; the singleton cannot be created or destroyed
+        let bad = |patch: serde_json::Value| vac(patch)["notUpdated"]["singleton"]["properties"].clone();
+        assert_eq!(bad(serde_json::json!({"isEnabled": "yes"})), serde_json::json!(["isEnabled"]));
+        assert_eq!(bad(serde_json::json!({"fromDate": "garbage"})), serde_json::json!(["fromDate"]));
+        assert_eq!(bad(serde_json::json!({"foo": 1, "id": "x"})).as_array().unwrap().len(), 2);
+        assert_eq!(bad(serde_json::json!({"textBody": "x".repeat(4000)})), serde_json::json!(["textBody"]));
+        let r = crate::jmap_sieve::vacation_set(&store, acct, &serde_json::json!({"create": {"c": {}}, "destroy": ["singleton"], "update": {"other": {}}})).ok().unwrap();
+        assert_eq!((r["notCreated"]["c"]["type"].clone(), r["notDestroyed"]["singleton"]["type"].clone(), r["notUpdated"]["other"]["type"].clone()), ("singleton".into(), "singleton".into(), "notFound".into()));
+    }
+
+    #[tokio::test]
     async fn aliases_catch_all_and_disabled_accounts() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());

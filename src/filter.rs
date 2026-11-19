@@ -14,6 +14,7 @@ const MAX_AUTO_PER_HOUR: i64 = 50;
 /// Added once per forwarding hop with the forwarding account; seeing our own account, or this many hops, means a loop.
 const LOOP_HEADER: &str = "X-P2J-Redirect";
 const MAX_HOPS: usize = 8;
+const DEFAULT_VACATION: &str = "I am out of the office and will reply when I return.";
 
 pub struct ScriptInfo {
     pub id: u64,
@@ -231,6 +232,24 @@ impl Store {
         })
     }
 
+    /// Sieve text for the account's out-of-office reply, if it is enabled and today is inside its dates.
+    // ponytail: plain text only; htmlBody is stored for clients but never sent.
+    fn vacation_prelude(&self, acct: u32) -> Result<Option<String>> {
+        type Row = (bool, Option<i64>, Option<i64>, Option<String>, Option<String>);
+        let row: Option<Row> = self.read(|c| {
+            Ok(c.query_row("SELECT enabled, from_at, to_at, subject, text_body FROM vacation WHERE account_id=?", [acct], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?)
+        })?;
+        let Some((true, from, to, subject, body)) = row else { return Ok(None) };
+        let n = now();
+        if from.is_some_and(|f| n < f) || to.is_some_and(|t| n >= t) {
+            return Ok(None);
+        }
+        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let subject = subject.filter(|s| !s.is_empty()).map(|s| format!(":subject {} ", q(&s))).unwrap_or_default();
+        let body = body.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| DEFAULT_VACATION.into());
+        Ok(Some(format!("require \"vacation\";\nvacation :days 1 {subject}{};\n", q(&body))))
+    }
+
     /// The account's scripts by name, with which one is active.
     pub fn scripts(&self, acct: u32) -> Result<Vec<ScriptInfo>> {
         self.read(|c| {
@@ -318,7 +337,11 @@ impl Store {
     /// A script error, or an action we cannot carry out, delivers to `default`: never lose mail.
     pub fn sieve_route(&self, acct: u32, raw: &[u8], score: Option<f64>, default: u64, rcpt: &str, msg_key: &str) -> Result<Option<(Vec<u64>, Vec<String>)>> {
         let fallback = Ok(Some((vec![default], vec![])));
-        let Some(text) = self.active_script(acct)? else { return fallback };
+        // The vacation responder runs in front of the user's script (several `require` lines are allowed at the top).
+        let text = match (self.vacation_prelude(acct)?, self.active_script(acct)?) {
+            (None, None) => return fallback,
+            (p, u) => p.unwrap_or_default() + &u.unwrap_or_default(),
+        };
         let me: String = self.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get(0))?))?;
         // A message we (or another account here) already forwarded is kept, never forwarded again and never dropped:
         // the marker is just a header, so anyone can forge it.

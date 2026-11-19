@@ -92,7 +92,10 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 ## Stage 4.1: JMAP completeness
 **Goal**: `Mailbox/set`, `Email/queryChanges`, `Email/copy|import|parse`, `VacationResponse`, `Blob/*`, MDN; `header:*` properties.
 **Success Criteria**: Bulwark flows that use them work; RFC 8620/8621/9404/9007 examples pass.
-**Status**: Not Started
+**Status**: In Progress
+**Order comes from Bulwark's own docs (`docs/external/bulwark`), per F50**: it uses VacationResponse (out-of-office), `SearchSnippet/get` (search highlighting), Sieve, import/export, display name (`Identity/set`) and storage quota (`Quota/get`). `Mailbox/set`, `queryChanges`, `Email/parse|copy`, `Blob/*` are not named anywhere in those docs.
+- 4.1a VacationResponse get/set: Complete. One object per account (`vacation` table); while enabled and inside `fromDate`/`toDate` delivery prepends a generated `vacation` command to the user's active script, so both run. Text body only (`htmlBody` is stored and returned, never sent); subject <= 200 and text <= 3000 bytes (Sieve string cap is 4096); the singleton cannot be created or destroyed. Reply behaviour (once per sender per day, no lists/bulk/spam, hourly cap) is the Sieve one. No `VacationResponse/changes` (not in the RFC). Not run against Bulwark.
+- 4.1b `SearchSnippet/get`, 4.1c `Identity/set` (display name) and `Quota/get`, 4.1d `Mailbox/set`, `Email/import`, `Email/queryChanges`: Not Started.
 
 ## Stage 4.2: Push
 **Goal**: `eventSourceUrl` + EventSource (unbuffered through Caddy); WebPush (VAPID keys encrypted, subscriptions with expiry, payload encryption, dead-subscription cleanup); spam excluded from `emailPush`.

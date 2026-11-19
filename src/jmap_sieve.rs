@@ -243,3 +243,133 @@ pub fn set(s: &Store, acct: u32, args: &Value) -> M {
     }
     Ok(out)
 }
+
+// ---- VacationResponse (RFC 8621 §8): one object per account, id "singleton" ----
+
+pub const VACATION_CAPABILITY: &str = "urn:ietf:params:jmap:vacationresponse";
+const VACATION_PROPS: [&str; 7] = ["id", "isEnabled", "fromDate", "toDate", "subject", "textBody", "htmlBody"];
+const MAX_VACATION_SUBJECT: usize = 200;
+/// Sieve strings are capped at 4096 bytes by the compiler; the body is quoted into one.
+const MAX_VACATION_BODY: usize = 3000;
+const MAX_VACATION_HTML: usize = 20_000;
+
+#[derive(Default)]
+struct Vacation {
+    enabled: bool,
+    from: Option<i64>,
+    to: Option<i64>,
+    subject: Option<String>,
+    text: Option<String>,
+    html: Option<String>,
+}
+
+impl Vacation {
+    fn json(&self) -> Value {
+        let date = |d: Option<i64>| d.map(crate::jmap_mail::rfc3339);
+        json!({"id": "singleton", "isEnabled": self.enabled, "fromDate": date(self.from), "toDate": date(self.to),
+            "subject": self.subject, "textBody": self.text, "htmlBody": self.html})
+    }
+}
+
+fn load_vacation(c: &rusqlite::Connection, acct: u32) -> crate::store::Result<Vacation> {
+    Ok(c.query_row("SELECT enabled, from_at, to_at, subject, text_body, html_body FROM vacation WHERE account_id=?", [acct], |r| {
+        Ok(Vacation { enabled: r.get(0)?, from: r.get(1)?, to: r.get(2)?, subject: r.get(3)?, text: r.get(4)?, html: r.get(5)? })
+    })
+    .optional()?
+    .unwrap_or_default())
+}
+
+pub fn vacation_get(s: &Store, acct: u32, args: &Value) -> M {
+    let v = s.read(|c| load_vacation(c, acct))?.json();
+    let (mut list, mut not_found) = (vec![], vec![]);
+    match args["ids"].as_array() {
+        None => list.push(v),
+        Some(ids) => {
+            for raw in ids.iter().filter_map(Value::as_str) {
+                if raw == "singleton" { list.push(v.clone()) } else { not_found.push(raw.to_string()) }
+            }
+        }
+    }
+    if let Some(p) = args["properties"].as_array() {
+        let keep: Vec<&str> = p.iter().filter_map(Value::as_str).collect();
+        for o in list.iter_mut().filter_map(Value::as_object_mut) {
+            o.retain(|k, _| k == "id" || keep.contains(&k.as_str()));
+        }
+    }
+    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, crate::store::TY_VACATION)?.to_string(), "list": list, "notFound": not_found}))
+}
+
+/// Apply a patch to `v`; the error names the properties that were wrong.
+fn patch_vacation(v: &mut Vacation, patch: &Value) -> Result<(), Vec<String>> {
+    let Some(p) = patch.as_object() else { return Err(vec!["*".into()]) };
+    let mut bad: Vec<String> = p.keys().filter(|k| !VACATION_PROPS.contains(&k.as_str()) || *k == "id").cloned().collect();
+    let text = |x: &Value, max: usize| -> Option<Option<String>> {
+        match x {
+            Value::Null => Some(None),
+            Value::String(s) if s.len() <= max => Some(Some(s.clone())),
+            _ => None,
+        }
+    };
+    let date = |x: &Value| -> Option<Option<i64>> {
+        match x {
+            Value::Null => Some(None),
+            Value::String(s) => crate::jmap_mail::parse_rfc3339(s).map(Some),
+            _ => None,
+        }
+    };
+    for (k, x) in p {
+        let ok = match k.as_str() {
+            "isEnabled" => x.as_bool().map(|b| v.enabled = b).is_some(),
+            "fromDate" => date(x).map(|d| v.from = d).is_some(),
+            "toDate" => date(x).map(|d| v.to = d).is_some(),
+            "subject" => text(x, MAX_VACATION_SUBJECT).map(|t| v.subject = t).is_some(),
+            "textBody" => text(x, MAX_VACATION_BODY).map(|t| v.text = t).is_some(),
+            "htmlBody" => text(x, MAX_VACATION_HTML).map(|t| v.html = t).is_some(),
+            _ => true, // already reported above
+        };
+        if !ok {
+            bad.push(k.clone());
+        }
+    }
+    if bad.is_empty() { Ok(()) } else { Err(bad) }
+}
+
+pub fn vacation_set(s: &Store, acct: u32, args: &Value) -> M {
+    let old = s.state(acct, crate::store::TY_VACATION)?;
+    if let Some(i) = args["ifInState"].as_str() {
+        if i != old.to_string() {
+            return Err(MErr("stateMismatch", "state mismatch".into()));
+        }
+    }
+    let singleton = || json!({"type": "singleton"});
+    let not_created: Map<String, Value> = args["create"].as_object().into_iter().flatten().map(|(k, _)| (k.clone(), singleton())).collect();
+    let not_destroyed: Map<String, Value> = args["destroy"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|k| (k.to_string(), singleton())).collect();
+    let (mut updated, mut not_updated) = (Map::new(), Map::new());
+    for (k, patch) in args["update"].as_object().into_iter().flatten() {
+        if k != "singleton" {
+            not_updated.insert(k.clone(), json!({"type": "notFound"}));
+            continue;
+        }
+        s.txn(|t| {
+            let mut v = load_vacation(&t.tx, acct)?;
+            match patch_vacation(&mut v, patch) {
+                Err(props) => {
+                    not_updated.insert(k.clone(), json!({"type": "invalidProperties", "properties": props}));
+                }
+                Ok(()) => {
+                    t.tx.execute(
+                        "INSERT INTO vacation VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account_id) DO UPDATE SET
+                         enabled=?2, from_at=?3, to_at=?4, subject=?5, text_body=?6, html_body=?7",
+                        params![acct, v.enabled, v.from, v.to, v.subject, v.text, v.html],
+                    )?;
+                    t.change(acct, crate::store::TY_VACATION, 1, Kind::Updated);
+                    updated.insert(k.clone(), Value::Null);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let nul = |m: Map<String, Value>| if m.is_empty() { Value::Null } else { Value::Object(m) };
+    Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, crate::store::TY_VACATION)?.to_string(),
+        "created": null, "updated": nul(updated), "destroyed": null, "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}))
+}
