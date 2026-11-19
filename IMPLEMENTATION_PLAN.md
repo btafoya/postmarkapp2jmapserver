@@ -71,7 +71,11 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 **Goal**: per-domain spam thresholds and Quarantine mailbox, Sieve scripts (editor, validate, activate, run at delivery), JMAP Sieve.
 **Status**: In Progress
 - 3.5a Spam tiers + Quarantine: Complete. Per-domain `spam_settings` (junk / discard thresholds, retention days, default 30), routing in the inbound webhook, Quarantine mailbox created on first use (role `quarantine`, non-registry), hourly purge, CLI `spam <domain> <junk|-> <discard|-> [days]`. Not built: spam settings page in the UI, Quarantine view in the UI (visible over JMAP only), `spamtest` for Sieve.
-- 3.5b Sieve (editor, validate, activate, run at delivery, JMAP Sieve, vacation, redirect): Not Started
+- 3.5b Sieve: In Progress
+  - 3.5b-1 Script table, validation, run at delivery: Complete. `filter.rs` (`sieve-rs`, AGPL), `sieve_scripts` table (one active per account), `Store::put_script` validates, runs in the inbound webhook after spam routing; fileinto (`:create`), keep, discard, flags, `spamtest` (fixed 5.0 threshold) work; quarantined mail skips the script (F6a); a script error or an unsupported action delivers normally instead of losing mail. `Delivery` now takes `mailbox_ids`. CLI `sieve <email> <file|-|off>`.
+  - 3.5b-2 vacation and redirect through the outbound queue (F6b: once per sender per N days, never to bulk/list mail, redirect rate cap and loop header, sender verification): Not Started. Until then these actions fall back to plain delivery.
+  - 3.5b-3 JMAP Sieve (RFC 9661) and the UI editor (validate, activate): Not Started. Only one script per account can be set, via the CLI.
+  - Not built: reject/notify/include/editheader, flags are unioned across actions rather than per action, scripts are compiled on every delivery.
 
 ## Stage 3.4 slices
 - 3.4.1 Secrets vault (XChaCha20-Poly1305, key file / systemd credential), integrations page, audit log: Complete

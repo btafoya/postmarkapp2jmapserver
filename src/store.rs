@@ -98,6 +98,9 @@ CREATE INDEX IF NOT EXISTS submissions_due ON submissions (status, next_try);
 CREATE INDEX IF NOT EXISTS submissions_pm ON submissions (pm_message_id);
 -- Per-domain spam tiers on X-Spam-Score: >= discard goes to Quarantine (kept quarantine_days), >= junk to Junk; NULL = tier off.
 CREATE TABLE IF NOT EXISTS spam_settings (domain_id INTEGER PRIMARY KEY, junk REAL, discard REAL, quarantine_days INTEGER NOT NULL DEFAULT 30);
+-- Sieve scripts; at most one per account is active (the unique index enforces it).
+CREATE TABLE IF NOT EXISTS sieve_scripts (account_id INTEGER, name TEXT, content TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, name)) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS sieve_active ON sieve_scripts (account_id) WHERE active=1;
 CREATE TABLE IF NOT EXISTS dedupe (key BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
 ";
 

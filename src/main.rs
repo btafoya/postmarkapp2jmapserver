@@ -1,6 +1,7 @@
 mod auth;
 mod cloudflare;
 mod directory;
+mod filter;
 mod jmap;
 mod jmap_mail;
 mod mail;
@@ -72,6 +73,23 @@ async fn run() -> store::Result<()> {
             store.set_spam(domain, tier(2)?, tier(3)?, days)?;
             println!("spam tiers set for {domain} (quarantine kept {days} days)");
         }
+        (Some("sieve"), Some(email)) => {
+            // sieve <email> <file|->: validate, store as "main" and activate; "-" reads stdin. Use "off" to turn filtering off.
+            let acct = store.account_by_email(email)?.ok_or("no such account")?;
+            match args.get(2).map(String::as_str) {
+                Some("off") => {
+                    store.activate_script(acct, None)?;
+                    println!("sieve filtering is off for {email}");
+                }
+                Some(src) => {
+                    let text = if src == "-" { std::io::read_to_string(std::io::stdin())? } else { std::fs::read_to_string(src)? };
+                    store.put_script(acct, "main", &text)?;
+                    store.activate_script(acct, Some("main"))?;
+                    println!("sieve script active for {email}");
+                }
+                None => return Err("usage: sieve <email> <file|-|off>".into()),
+            }
+        }
         (Some("totp-reset"), Some(email)) => {
             // Lost authenticator and recovery codes: the operator turns 2FA off; a superadmin must enrol again at next sign-in.
             store.totp_disable(store.account_by_email(email)?.ok_or("no such account")?)?;
@@ -137,7 +155,7 @@ async fn run() -> store::Result<()> {
             tracing::info!("listening on {listen}");
             axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | spam <domain> <junk|-> <discard|-> [days] | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }

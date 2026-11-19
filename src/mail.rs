@@ -31,7 +31,7 @@ pub struct EmailMeta {
 pub struct Delivery<'a> {
     pub acct: u32,
     pub raw: &'a [u8],
-    pub mailbox_id: u64,
+    pub mailbox_ids: Vec<u64>,
     pub received_at: i64,
     pub spam_score: Option<f64>,
     pub keywords: Vec<String>,
@@ -104,15 +104,14 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
                 msg.subject().unwrap_or_default(), from, to, cc, preview, has_attachment, d.spam_score
             ],
         )?;
-        t.tx.execute(
-            "INSERT INTO email_mailboxes VALUES (?,?,?,?)",
-            params![d.acct, d.mailbox_id as i64, d.received_at, id as i64],
-        )?;
+        for m in &d.mailbox_ids {
+            t.tx.execute("INSERT OR IGNORE INTO email_mailboxes VALUES (?,?,?,?)", params![d.acct, *m as i64, d.received_at, id as i64])?;
+            t.change(d.acct, TY_MAILBOX, *m, Kind::Updated); // counts changed
+        }
         for k in &d.keywords {
             t.tx.execute("INSERT OR IGNORE INTO email_keywords VALUES (?,?,?)", params![d.acct, id as i64, k])?;
         }
         t.change(d.acct, TY_EMAIL, id, Kind::Created);
-        t.change(d.acct, TY_MAILBOX, d.mailbox_id, Kind::Updated); // counts changed
         Ok(Some(id))
     })
 }

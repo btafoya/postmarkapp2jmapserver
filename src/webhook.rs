@@ -94,15 +94,18 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         for acct in targets {
             let (role, name) = store.spam_target(acct, spam)?;
-            let mailbox_id = store.mailbox_id_or_create(acct, role, name)?;
+            let default = store.mailbox_id_or_create(acct, role, name)?;
+            // Quarantined mail skips Sieve: a script may file or flag mail, never resurrect it (F6a).
+            let routed = if role == "quarantine" { Some((vec![default], vec![])) } else { store.sieve_route(acct, raw.as_bytes(), spam, default)? };
+            let Some((mailbox_ids, keywords)) = routed else { continue }; // the script discarded it
             // Per target, so a retry after a partial failure delivers only to the targets still missing.
             mail::deliver(&store, mail::Delivery {
                 acct,
                 raw: raw.as_bytes(),
-                mailbox_id,
+                mailbox_ids,
                 received_at: now,
                 spam_score: spam,
-                keywords: vec![],
+                keywords,
                 dedupe: Some(crate::store::hash(&[&p.message_id, &rcpt, &acct.to_string()])),
             })?;
         }
@@ -217,6 +220,67 @@ mod tests {
         assert_eq!(store.purge_quarantine(crate::store::now() + 31 * 86400).unwrap(), 1);
         assert_eq!((count("quarantine"), count("junk")), (0, 2));
         assert_eq!(store.state(acct, crate::store::TY_EMAIL).unwrap(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn sieve_files_flags_discards_and_never_loses_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let acct = store.create_account("bob@example.com").unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let in_box = |name: &str| {
+            let m = store.mailboxes(acct).unwrap().into_iter().find(|m| m.name == name);
+            m.map(|m| mail::query_mailbox(&store, acct, m.id).unwrap()).unwrap_or_default()
+        };
+        let mut n = 0;
+        let mut send = |score: &str| {
+            n += 1;
+            let mut p = serde_json::from_str::<serde_json::Value>(&payload("bob@example.com")).unwrap();
+            p["MessageID"] = format!("s{n}").into();
+            p["Headers"][0]["Value"] = score.into();
+            post(&app, Some("pm:secret"), p.to_string())
+        };
+        let set = |s: &str| {
+            store.put_script(acct, "main", s).unwrap();
+            store.activate_script(acct, Some("main")).unwrap();
+        };
+
+        // a script that does not compile is refused and changes nothing; an unknown script cannot be activated
+        assert!(store.put_script(acct, "bad", "fileinto \"x\"; garbage(").is_err());
+        assert!(store.activate_script(acct, Some("bad")).is_err());
+
+        // fileinto :create with a flag: filed, flagged, and not in the inbox
+        set("require [\"fileinto\", \"imap4flags\", \"mailbox\"];\nif header :contains \"subject\" \"hi\" { fileinto :create :flags \"\\\\Seen\" \"Receipts\"; }");
+        assert_eq!(send("1.5").await, StatusCode::OK);
+        let receipts = in_box("Receipts");
+        assert_eq!((receipts.len(), in_box("Inbox").len()), (1, 0));
+        assert!(mail::email(&store, acct, receipts[0]).unwrap().unwrap().keywords.contains(&"$seen".to_string()));
+
+        // discard stores nothing, but still answers 200
+        set("discard;");
+        assert_eq!(send("1.5").await, StatusCode::OK);
+        assert_eq!((in_box("Inbox").len(), in_box("Receipts").len()), (0, 1));
+
+        // actions we cannot carry out yet deliver normally instead of dropping the mail
+        set("require [\"vacation\"];\nvacation \"away\";");
+        assert_eq!(send("1.5").await, StatusCode::OK);
+        set("redirect \"x@elsewhere.org\";");
+        assert_eq!(send("1.5").await, StatusCode::OK);
+        assert_eq!(in_box("Inbox").len(), 2);
+
+        // spamtest sees the score: 1.5 is "maybe spam" (3 of 10)
+        set("require [\"spamtest\", \"relational\", \"comparator-i;ascii-numeric\", \"fileinto\", \"mailbox\"];\nif spamtest :value \"ge\" :comparator \"i;ascii-numeric\" \"2\" { fileinto :create \"Maybe\"; }");
+        assert_eq!(send("1.5").await, StatusCode::OK);
+        assert_eq!(in_box("Maybe").len(), 1);
+
+        // quarantined mail skips the script; turning filtering off restores plain delivery
+        store.set_spam("example.com", None, Some(10.0), 30).unwrap();
+        set("require \"fileinto\";\nfileinto \"Receipts\";");
+        assert_eq!(send("12").await, StatusCode::OK);
+        assert_eq!((in_box("Quarantine").len(), in_box("Receipts").len()), (1, 1));
+        store.activate_script(acct, None).unwrap();
+        assert_eq!(send("1.5").await, StatusCode::OK);
+        assert_eq!(in_box("Inbox").len(), 3);
     }
 
     #[tokio::test]

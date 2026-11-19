@@ -146,7 +146,7 @@ pub fn create_draft(s: &Store, acct: u32, o: &Value) -> Result<Value, Value> {
         Some(k) => k.iter().filter(|(_, v)| *v == &json!(true)).map(|(k, _)| k.to_lowercase()).collect(),
         None => vec!["$draft".into()],
     };
-    let eid = mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_id: mailbox, received_at, spam_score: None, keywords: kws, dedupe: None })
+    let eid = mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_ids: vec![mailbox], received_at, spam_score: None, keywords: kws, dedupe: None })
         .map_err(|e| json!({"type": "serverFail", "description": e.to_string()}))?
         .ok_or_else(|| json!({"type": "serverFail"}))?;
     let m = mail::email(s, acct, eid).ok().flatten().ok_or_else(|| json!({"type": "serverFail"}))?;
@@ -637,7 +637,7 @@ fn send_failure_notice(s: &Store, acct: u32, sid: u64, dedupe: &str, reason: &st
         .text_body(format!("Your message \"{subject}\" to {} could not be delivered.\n\nReason: {reason}\n", to.join(", ")))
         .write_to_vec()?;
     let inbox = s.mailbox_by_role(acct, "inbox")?.ok_or("no inbox")?;
-    mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_id: inbox.id, received_at: now(), spam_score: None, keywords: vec![], dedupe: Some(hash(&["dsn", dedupe, &email])) })?;
+    mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_ids: vec![inbox.id], received_at: now(), spam_score: None, keywords: vec![], dedupe: Some(hash(&["dsn", dedupe, &email])) })?;
     Ok(())
 }
 

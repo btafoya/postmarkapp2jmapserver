@@ -419,7 +419,7 @@ mod tests {
         let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
         let (tok, eve) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
         let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
-        mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_id: inbox, received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
+        mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
         let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
         let acc = account_id(a);
 
