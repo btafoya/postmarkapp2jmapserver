@@ -75,7 +75,13 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
         return StatusCode::INTERNAL_SERVER_ERROR;
     };
     let rcpt = base_address(&p.original_recipient);
-    let spam = p.headers.iter().find(|x| x.name.eq_ignore_ascii_case("X-Spam-Score")).and_then(|x| x.value.trim().parse().ok());
+    // A sender can add its own X-Spam-Score; take the highest so a forged low value never beats Postmark's.
+    let spam = p
+        .headers
+        .iter()
+        .filter(|x| x.name.eq_ignore_ascii_case("X-Spam-Score"))
+        .filter_map(|x| x.value.trim().parse::<f64>().ok())
+        .max_by(f64::total_cmp);
     let store = h.store.clone();
     // SQLite is blocking; keep it off the async workers.
     let res = tokio::task::spawn_blocking(move || -> crate::store::Result<StatusCode> {
@@ -192,6 +198,17 @@ mod tests {
             assert_eq!(send(id, score).await, StatusCode::OK);
         }
         assert_eq!((count("inbox"), count("junk"), count("quarantine")), (2, 2, 1));
+
+        // a forged low score from the sender cannot override Postmark's high one, in either header order
+        for (id, order) in [("f1", ["0.1", "12"]), ("f2", ["12", "0.1"])] {
+            let mut p = serde_json::from_str::<serde_json::Value>(&payload("bob@example.com")).unwrap();
+            p["MessageID"] = id.into();
+            p["Headers"] = order.map(|v| serde_json::json!({"Name": "X-Spam-Score", "Value": v})).to_vec().into();
+            assert_eq!(post(&app, Some("pm:secret"), p.to_string()).await, StatusCode::OK);
+        }
+        assert_eq!(count("quarantine"), 3);
+        assert_eq!(store.purge_quarantine(crate::store::now() + 31 * 86400).unwrap(), 3);
+        assert_eq!(send("m5", "10").await, StatusCode::OK);
 
         // inside the window nothing goes; past it the quarantined copy is destroyed and reported in the changelog
         let before = store.state(acct, crate::store::TY_EMAIL).unwrap();
