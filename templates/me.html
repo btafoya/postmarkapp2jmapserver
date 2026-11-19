@@ -37,5 +37,10 @@
   <form method="post" action="/ui/me/2fa/start"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-primary">Set up</button></form>
   {% endif %}
 </div></div>
+<div class="card mb-4" style="max-width: 32rem"><div class="card-body">
+  <h2 class="h5">Mail filter</h2>
+  <p>Sort, flag, forward or auto-reply to incoming mail with Sieve scripts.</p>
+  <a class="btn btn-outline-primary" href="/ui/me/sieve">Edit filters</a>
+</div></div>
 <p class="text-body-secondary">Sending addresses: {{ sending }}</p>
 {% endblock %}

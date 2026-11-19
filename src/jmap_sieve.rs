@@ -9,15 +9,15 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 pub const CAPABILITY: &str = "urn:ietf:params:jmap:sieve";
-const MAX_SCRIPT: usize = 100_000;
-const MAX_SCRIPTS: i64 = 50;
-const MAX_NAME: usize = 255;
+pub const MAX_SCRIPT: usize = 100_000;
+pub const MAX_SCRIPTS: i64 = 50;
+pub const MAX_NAME: usize = 255;
+/// Only extensions the delivery code is tested with; the compiler accepts more, but scripts using them are refused as invalid.
+pub const EXTENSIONS: [&str; 11] = ["fileinto", "imap4flags", "vacation", "variables", "body", "relational", "comparator-i;ascii-numeric", "envelope", "subaddress", "spamtest", "mailbox"];
 
 pub fn capability() -> Value {
-    // Only extensions the delivery code is tested with; the compiler accepts more, but scripts using them are refused as invalid.
     json!({"maxSizeScriptName": MAX_NAME, "maxSizeScript": MAX_SCRIPT, "maxNumberScripts": MAX_SCRIPTS, "maxNumberRedirects": 5,
-        "sieveExtensions": ["fileinto", "imap4flags", "vacation", "variables", "body", "relational", "comparator-i;ascii-numeric", "envelope", "subaddress", "spamtest", "mailbox"],
-        "notificationMethods": [], "externalLists": null})
+        "sieveExtensions": EXTENSIONS, "notificationMethods": [], "externalLists": null})
 }
 
 struct Row {

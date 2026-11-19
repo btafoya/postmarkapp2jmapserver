@@ -8,7 +8,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Form, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -116,6 +116,26 @@ struct IntegrationsPage {
     available: bool,
     secrets: Vec<SecretView>,
     audit: Vec<AuditView>,
+}
+
+struct SieveItem {
+    id: u64,
+    name: String,
+    active: bool,
+    current: bool,
+}
+
+#[derive(Template)]
+#[template(path = "sieve.html")]
+struct SievePage {
+    ctx: Ctx,
+    scripts: Vec<SieveItem>,
+    /// The script being edited; None for a new one.
+    current: Option<u64>,
+    name: String,
+    content: String,
+    is_active: bool,
+    extensions: String,
 }
 
 #[derive(Template)]
@@ -323,6 +343,10 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/me/2fa/start", post(totp_start))
         .route("/ui/me/2fa/confirm", post(totp_confirm))
         .route("/ui/me/2fa/disable", post(totp_disable))
+        .route("/ui/me/sieve", get(sieve_page))
+        .route("/ui/me/sieve/save", post(sieve_save))
+        .route("/ui/me/sieve/active", post(sieve_active))
+        .route("/ui/me/sieve/delete", post(sieve_delete))
         .route("/ui/assets/{name}", get(asset))
         .layer(middleware::from_fn(security_headers))
         .with_state(j)
@@ -786,6 +810,97 @@ async fn totp_disable(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
     .await
 }
 
+// ---- mail filter (Sieve) ----
+
+/// The editor for script `id` (None: a new one). `typed` is what the user submitted when a save was refused, so it is not lost.
+fn sieve_render(j: &Jmap, a: &Actor, id: Option<u64>, typed: Option<(String, String)>, err: Option<&str>) -> StoreResult<Out> {
+    let list = j.store.scripts(a.acct)?;
+    let found = id.and_then(|i| list.iter().find(|s| s.id == i));
+    let current = found.map(|s| s.id);
+    let (name, content) = match (typed, found) {
+        (Some(t), _) => t,
+        (None, Some(s)) => (s.name.clone(), j.store.script_text(a.acct, s.id)?.unwrap_or_default()),
+        (None, None) => (String::new(), String::new()),
+    };
+    let is_active = found.is_some_and(|s| s.active);
+    let mut ctx = a.ctx();
+    if let Some(e) = err {
+        ctx.err = Some(e.to_string());
+        ctx.ok = None;
+    }
+    let scripts = list.into_iter().map(|s| SieveItem { current: Some(s.id) == current, id: s.id, name: s.name, active: s.active }).collect();
+    render(SievePage { ctx, scripts, current, name, content, is_active, extensions: crate::jmap_sieve::EXTENSIONS.join(", ") })
+}
+
+async fn sieve_page(State(j): State<Jmap>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let id = q.get("id").and_then(|i| i.parse().ok());
+    gated(j, h, None, move |j, a, _| sieve_render(j, a, id, None, None)).await
+}
+
+async fn sieve_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        let name = f.get("name").map(|n| n.trim().to_string()).unwrap_or_default();
+        let content = f.get("content").cloned().unwrap_or_default();
+        let id = j.store.scripts(a.acct)?.into_iter().find(|s| s.name == name).map(|s| s.id);
+        let refuse = |m: &str| sieve_render(j, a, id, Some((name.clone(), content.clone())), Some(m));
+        if name.is_empty() || name.len() > crate::jmap_sieve::MAX_NAME {
+            return refuse("Give the script a name of up to 255 characters.");
+        }
+        if content.len() > crate::jmap_sieve::MAX_SCRIPT {
+            return refuse("That script is too long.");
+        }
+        if id.is_none() && j.store.scripts(a.acct)?.len() as i64 >= crate::jmap_sieve::MAX_SCRIPTS {
+            return refuse("You have reached the limit on scripts. Delete one first.");
+        }
+        if let Err(e) = crate::filter::validate(&content) {
+            return refuse(&format!("The script is not valid: {e}"));
+        }
+        j.store.put_script(a.acct, &name, &content)?;
+        let saved = j.store.scripts(a.acct)?.into_iter().find(|s| s.name == name).map(|s| s.id).ok_or("saved script vanished")?;
+        let activate = f.contains_key("activate");
+        if activate {
+            j.store.activate_script(a.acct, Some(&name))?;
+        }
+        set_flash(&j.store, a, true, if activate { "Script saved and active." } else { "Script saved." });
+        Ok(Out::Go(format!("/ui/me/sieve?id={saved}")))
+    })
+    .await
+}
+
+async fn sieve_active(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        let id: Option<u64> = f.get("id").and_then(|i| i.parse().ok());
+        let name = j.store.scripts(a.acct)?.into_iter().find(|s| Some(s.id) == id).map(|s| s.name);
+        match (name, f.get("on").map(String::as_str)) {
+            (Some(n), Some("1")) => {
+                j.store.activate_script(a.acct, Some(&n))?;
+                set_flash(&j.store, a, true, "Script is now active.");
+            }
+            (Some(_), _) => {
+                j.store.activate_script(a.acct, None)?;
+                set_flash(&j.store, a, true, "Filtering is off. Mail goes straight to your inbox.");
+            }
+            _ => set_flash(&j.store, a, false, "No such script."),
+        }
+        Ok(Out::Go(format!("/ui/me/sieve{}", id.map(|i| format!("?id={i}")).unwrap_or_default())))
+    })
+    .await
+}
+
+async fn sieve_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        let id: Option<u64> = f.get("id").and_then(|i| i.parse().ok());
+        if id.is_some_and(|i| j.store.delete_script(a.acct, i).unwrap_or(false)) {
+            set_flash(&j.store, a, true, "Script deleted.");
+            Ok(Out::Go("/ui/me/sieve".into()))
+        } else {
+            set_flash(&j.store, a, false, "That script is active or does not exist. Turn filtering off before deleting it.");
+            Ok(Out::Go("/ui/me/sieve".into()))
+        }
+    })
+    .await
+}
+
 async fn me_password(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated(j, h, Some(f), |j, a, f| {
         let (current, new) = (f.get("current").cloned().unwrap_or_default(), f.get("new").cloned().unwrap_or_default());
@@ -1023,6 +1138,52 @@ mod tests {
         assert_eq!(root.post(&e, &format!("/ui/domains/{d2}/admins"), &[("email", "sam@d2.org"), ("on", "1")]).await.status, StatusCode::SEE_OTHER);
         assert_eq!(e.store.admin_domains(sam).unwrap(), vec![d2]);
         assert!(root.get(&e, &format!("/ui/domains/{d2}")).await.body.contains("sam@d2.org"));
+    }
+
+    #[tokio::test]
+    async fn sieve_editor_checks_saves_activates_and_stays_private() {
+        let e = setup();
+        let uma = sign_in(&e, "uma@d1.org", "uma-password").await;
+        let acct = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
+        assert!(uma.get(&e, "/ui/me/sieve").await.body.contains("+ New script"));
+
+        // a script that does not compile is refused on the same page, keeps what was typed, and stores nothing
+        let r = uma.post(&e, "/ui/me/sieve/save", &[("name", "main"), ("content", "fileinto \"x\"; garbage(")]).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.contains("The script is not valid") && r.body.contains("garbage("), "{}", r.body);
+        assert!(e.store.scripts(acct).unwrap().is_empty());
+
+        // save and activate; the text is shown back HTML-escaped
+        let script = "require \"fileinto\";\n# <b>note</b>\nfileinto \"Lists\";";
+        let r = uma.post(&e, "/ui/me/sieve/save", &[("name", "main"), ("content", script), ("activate", "1")]).await;
+        let page = uma.follow(&e, &r).await;
+        assert!(page.body.contains("Script saved and active.") && page.body.contains("&#60;b&#62;note&#60;/b&#62;") && !page.body.contains("<b>note</b>"), "{}", page.body);
+        let list = e.store.scripts(acct).unwrap();
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].active), (1, "main", true));
+        let id = list[0].id.to_string();
+        assert_eq!(e.store.script_text(acct, list[0].id).unwrap().as_deref(), Some(script));
+
+        // an active script cannot be deleted; turning filtering off allows it
+        let r = uma.post(&e, "/ui/me/sieve/delete", &[("id", &id)]).await;
+        assert!(uma.follow(&e, &r).await.body.contains("active or does not exist"));
+        assert_eq!(e.store.scripts(acct).unwrap().len(), 1);
+        let r = uma.post(&e, "/ui/me/sieve/active", &[("id", &id), ("on", "0")]).await;
+        assert!(uma.follow(&e, &r).await.body.contains("Filtering is off"));
+        assert!(!e.store.scripts(acct).unwrap()[0].active);
+
+        // another account cannot read or delete it; a forged or cross-origin post is refused
+        let dan = sign_in(&e, "dan@d1.org", "dan-password").await;
+        assert!(uma.get(&e, &format!("/ui/me/sieve?id={id}")).await.body.contains("note")); // the marker is visible to its owner...
+        assert!(!dan.get(&e, &format!("/ui/me/sieve?id={id}")).await.body.contains("note</b>") && !dan.get(&e, &format!("/ui/me/sieve?id={id}")).await.body.contains("note&#60;")); // ...and not to others
+        let r = dan.post(&e, "/ui/me/sieve/delete", &[("id", &id)]).await;
+        assert!(dan.follow(&e, &r).await.body.contains("active or does not exist"));
+        assert_eq!(e.store.scripts(acct).unwrap().len(), 1);
+        assert_eq!(uma.post_raw(&e, "/ui/me/sieve/delete", &form_body(&[("id", &id)]), Some(ORIGIN)).await.status, StatusCode::FORBIDDEN); // no CSRF token
+        assert_eq!(uma.post_raw(&e, "/ui/me/sieve/delete", &form_body(&[("id", &id), ("_csrf", &uma.csrf)]), Some("https://evil.test")).await.status, StatusCode::FORBIDDEN);
+
+        let r = uma.post(&e, "/ui/me/sieve/delete", &[("id", &id)]).await;
+        assert!(uma.follow(&e, &r).await.body.contains("Script deleted."));
+        assert!(e.store.scripts(acct).unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Mail filter{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">Mail filter</h1>
+<p class="text-body-secondary">Sieve scripts run on every message you receive. One script is active at a time; with none active, mail goes straight to your inbox. Mail quarantined as spam never reaches a script.</p>
+<div class="row g-4">
+  <div class="col-md-3">
+    <div class="list-group">
+      {% for s in scripts %}
+      <a class="list-group-item list-group-item-action d-flex justify-content-between align-items-center{% if s.current %} active{% endif %}" href="/ui/me/sieve?id={{ s.id }}">{{ s.name }}{% if s.active %} <span class="badge text-bg-success">active</span>{% endif %}</a>
+      {% endfor %}
+      <a class="list-group-item list-group-item-action" href="/ui/me/sieve">+ New script</a>
+    </div>
+  </div>
+  <div class="col-md-9">
+    <form method="post" action="/ui/me/sieve/save">
+      <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+      <div class="mb-3"><label class="form-label" for="name">Name</label><input class="form-control" id="name" name="name" value="{{ name }}" maxlength="255" required{% if current.is_some() %} readonly{% endif %}></div>
+      <div class="mb-3"><label class="form-label" for="content">Script</label><textarea class="form-control font-monospace" id="content" name="content" rows="18" spellcheck="false" autocapitalize="off" autocorrect="off">{{ content }}</textarea></div>
+      <div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="activate" name="activate" value="1"{% if is_active %} checked{% endif %}><label class="form-check-label" for="activate">Make this the active script</label></div>
+      <button class="btn btn-primary">Check and save</button>
+    </form>
+    {% if let Some(id) = current %}
+    <div class="d-flex gap-2 mt-3">
+      {% if is_active %}
+      <form method="post" action="/ui/me/sieve/active"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="id" value="{{ id }}"><input type="hidden" name="on" value="0"><button class="btn btn-outline-secondary">Turn filtering off</button></form>
+      {% else %}
+      <form method="post" action="/ui/me/sieve/delete"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="id" value="{{ id }}"><button class="btn btn-outline-danger">Delete</button></form>
+      {% endif %}
+    </div>
+    {% endif %}
+    <p class="small text-body-secondary mt-4">Supported extensions: {{ extensions }}. Actions that need others are refused when you save. A message a script cannot handle is delivered to your inbox rather than lost.</p>
+  </div>
+</div>
+{% endblock %}

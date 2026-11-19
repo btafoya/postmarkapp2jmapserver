@@ -15,6 +15,12 @@ const MAX_AUTO_PER_HOUR: i64 = 50;
 const LOOP_HEADER: &str = "X-P2J-Redirect";
 const MAX_HOPS: usize = 8;
 
+pub struct ScriptInfo {
+    pub id: u64,
+    pub name: String,
+    pub active: bool,
+}
+
 pub fn validate(script: &str) -> std::result::Result<(), String> {
     Compiler::new().compile(script.as_bytes()).map(|_| ()).map_err(|e| format!("line {}: {:?}", e.line_num(), e.error_type()))
 }
@@ -222,6 +228,34 @@ impl Store {
             };
             set_active(t, acct, id)?;
             Ok(())
+        })
+    }
+
+    /// The account's scripts by name, with which one is active.
+    pub fn scripts(&self, acct: u32) -> Result<Vec<ScriptInfo>> {
+        self.read(|c| {
+            let mut s = c.prepare("SELECT id, name, active FROM sieve_scripts WHERE account_id=? ORDER BY name")?;
+            let r = s.query_map([acct], |r| Ok(ScriptInfo { id: r.get::<_, i64>(0)? as u64, name: r.get(1)?, active: r.get(2)? }))?;
+            Ok(r.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    pub fn script_text(&self, acct: u32, id: u64) -> Result<Option<String>> {
+        let blob: Option<String> = self.read(|c| Ok(c.query_row("SELECT blob_id FROM sieve_scripts WHERE account_id=? AND id=?", params![acct, id as i64], |r| r.get(0)).optional()?))?;
+        Ok(match blob {
+            Some(b) => self.blob(&b)?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            None => None,
+        })
+    }
+
+    /// Delete a script that is not active. False when it is active or does not exist.
+    pub fn delete_script(&self, acct: u32, id: u64) -> Result<bool> {
+        self.txn(|t| {
+            let n = t.tx.execute("DELETE FROM sieve_scripts WHERE account_id=? AND id=? AND active=0", params![acct, id as i64])?;
+            if n > 0 {
+                t.change(acct, TY_SIEVE, id, Kind::Destroyed);
+            }
+            Ok(n > 0)
         })
     }
 
