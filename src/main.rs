@@ -69,7 +69,7 @@ async fn run() -> store::Result<()> {
             println!("{}", store.create_token(acct)?);
         }
         (None | Some("serve"), _) => {
-            // ponytail: one Postmark server token for everything; per-domain tokens arrive with the admin UI.
+            // ponytail: one Postmark server token for all sending; per-domain tokens are not built (stage 3.4 "Not built").
             let pm = outbound::Postmark::new(&env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| "https://api.postmarkapp.com".into()), &var("P2J_POSTMARK_TOKEN")?);
             let notify = Arc::new(tokio::sync::Notify::new());
             tokio::spawn({
@@ -111,7 +111,7 @@ async fn run() -> store::Result<()> {
             tracing::info!("listening on {listen}");
             axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }

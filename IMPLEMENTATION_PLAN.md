@@ -64,7 +64,8 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 
 ## Stage 3.4: Secrets, Cloudflare, Postmark automation
 **Goal**: encrypted secrets store (Postmark Account token, Cloudflare token), Cloudflare DNS client, Postmark Account/Server API client, the add-domain wizard (idempotent, resumable, existing-MX stop), reconcile/drift view.
-**Status**: Not Started
+**Status**: Complete (slices below)
+**Not built**: per-domain Postmark server tokens for sending (`P2J_POSTMARK_TOKEN` is still global), bounces/suppressions and inbound-error retry UI, GDPR removal, quota.
 
 ## Stage 3.5: Spam, quarantine, Sieve
 **Goal**: per-domain spam thresholds and Quarantine mailbox, Sieve scripts (editor, validate, activate, run at delivery), JMAP Sieve.
@@ -75,3 +76,35 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 - 3.4.2 Cloudflare DNS client (zones, records, batch, ownership tag) against a mock: Complete
 - 3.4.3 Postmark Account/Server API (hand-written: the `postmark` crate cannot set or read the inbound settings) against a modelling mock: Complete
 - 3.4.4 Add-domain wizard (idempotent, resumable, existing-MX stop) + drift view in the UI: Complete. Not built: reversing a setup (delete domain), per-domain hook secrets, Postmark message-stream management
+
+# Stage 4 — Sieve, push, search, JMAP completeness, ops
+
+## Stage 4.1: JMAP completeness
+**Goal**: `Mailbox/set`, `Email/queryChanges`, `Email/copy|import|parse`, `VacationResponse`, `Blob/*`, MDN; `header:*` properties.
+**Success Criteria**: Bulwark flows that use them work; RFC 8620/8621/9404/9007 examples pass.
+**Status**: Not Started
+
+## Stage 4.2: Push
+**Goal**: `eventSourceUrl` + EventSource (unbuffered through Caddy); WebPush (VAPID keys encrypted, subscriptions with expiry, payload encryption, dead-subscription cleanup); spam excluded from `emailPush`.
+**Status**: Not Started
+
+## Stage 4.3: Search
+**Goal**: FTS5 full-text index built in the background, `SearchSnippet`.
+**Success Criteria**: `Email/query` p95 < 200 ms at 1M messages (A0).
+**Status**: Not Started
+
+## Stage 4.4: Ops
+**Goal**: TOML config + env, systemd unit (`Type=notify`, hardening), Caddyfile, health endpoint, Prometheus metrics, disk-space guard (5xx instead of accepting unstorable mail), online backup (`VACUUM INTO` + `blobs/`), quota, `kill -9` burst test (A5).
+**Status**: Not Started
+
+## Stage 4.5: Passkeys (3.3b)
+**Goal**: WebAuthn enrol/sign-in, also at OIDC authorize.
+**Status**: Not Started
+
+# Stage 5 — Sharing
+**Goal**: delegation and shared mailboxes with ACLs (mail-sharing draft), send-on-behalf with `Sender`, deleted-item recovery, import/export (A6).
+**Status**: Not Started
+
+# Stage 6 — Contacts, Calendar, Files
+**Goal**: JSContact (RFC 9610), JSCalendar/JMAP Calendars, FileNode, iMIP over mail; Bulwark contacts/calendar/files tabs without errors (A4).
+**Status**: Not Started
