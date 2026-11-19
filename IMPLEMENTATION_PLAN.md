@@ -69,7 +69,9 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 
 ## Stage 3.5: Spam, quarantine, Sieve
 **Goal**: per-domain spam thresholds and Quarantine mailbox, Sieve scripts (editor, validate, activate, run at delivery), JMAP Sieve.
-**Status**: Not Started
+**Status**: In Progress
+- 3.5a Spam tiers + Quarantine: Complete. Per-domain `spam_settings` (junk / discard thresholds, retention days, default 30), routing in the inbound webhook, Quarantine mailbox created on first use (role `quarantine`, non-registry), hourly purge, CLI `spam <domain> <junk|-> <discard|-> [days]`. Not built: spam settings page in the UI, Quarantine view in the UI (visible over JMAP only), `spamtest` for Sieve.
+- 3.5b Sieve (editor, validate, activate, run at delivery, JMAP Sieve, vacation, redirect): Not Started
 
 ## Stage 3.4 slices
 - 3.4.1 Secrets vault (XChaCha20-Poly1305, key file / systemd credential), integrations page, audit log: Complete

@@ -117,6 +117,81 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
     })
 }
 
+impl Store {
+    /// Per-domain thresholds on X-Spam-Score; None turns a tier off. Quarantined mail is purged after `days`.
+    pub fn set_spam(&self, domain: &str, junk: Option<f64>, discard: Option<f64>, days: i64) -> Result<()> {
+        let id = self.domain_id(domain)?.ok_or("no such domain")?;
+        self.read(|c| {
+            Ok(c.execute(
+                "INSERT INTO spam_settings VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(domain_id) DO UPDATE SET junk=?2, discard=?3, quarantine_days=?4",
+                params![id, junk, discard, days],
+            )?)
+        })?;
+        Ok(())
+    }
+
+    /// Mailbox (role, name) a message with `score` belongs in: score >= discard is quarantined, >= junk is junk.
+    pub fn spam_target(&self, acct: u32, score: Option<f64>) -> Result<(&'static str, &'static str)> {
+        let Some(s) = score else { return Ok(("inbox", "Inbox")) };
+        let (junk, discard): (Option<f64>, Option<f64>) = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT junk, discard FROM spam_settings WHERE domain_id=(SELECT domain_id FROM accounts WHERE id=?)",
+                [acct],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None)))
+        })?;
+        Ok(if discard.is_some_and(|d| s >= d) {
+            ("quarantine", "Quarantine")
+        } else if junk.is_some_and(|j| s >= j) {
+            ("junk", "Junk")
+        } else {
+            ("inbox", "Inbox")
+        })
+    }
+
+    /// Id of the account's mailbox with `role`, created on first use (Quarantine is not made with the account).
+    pub fn mailbox_id_or_create(&self, acct: u32, role: &str, name: &str) -> Result<u64> {
+        self.txn(|t| {
+            if let Some(id) = t.tx.query_row("SELECT id FROM mailboxes WHERE account_id=? AND role=?", params![acct, role], |r| r.get::<_, i64>(0)).optional()? {
+                return Ok(id as u64);
+            }
+            let id = t.next_id(acct, TY_MAILBOX)?;
+            t.tx.execute("INSERT INTO mailboxes VALUES (?,?,?,?)", params![acct, id as i64, name, role])?;
+            t.change(acct, TY_MAILBOX, id, Kind::Created);
+            Ok(id)
+        })
+    }
+
+    /// Delete quarantined mail older than its domain's window (default 30 days). Returns how many were removed.
+    // ponytail: blob files are left behind, like every other deletion; sweep with refcounts later.
+    pub fn purge_quarantine(&self, now: i64) -> Result<usize> {
+        self.txn(|t| {
+            let old: Vec<(u32, i64, i64)> = {
+                let mut s = t.tx.prepare(
+                    "SELECT em.account_id, em.email_id, em.mailbox_id FROM email_mailboxes em
+                     JOIN mailboxes m ON m.account_id=em.account_id AND m.id=em.mailbox_id AND m.role='quarantine'
+                     JOIN accounts a ON a.id=em.account_id
+                     LEFT JOIN spam_settings s ON s.domain_id=a.domain_id
+                     WHERE em.received_at < ?1 - COALESCE(s.quarantine_days, 30) * 86400",
+                )?;
+                s.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?
+            };
+            for &(acct, email, mbox) in &old {
+                for tbl in ["email_keywords", "email_mailboxes"] {
+                    t.tx.execute(&format!("DELETE FROM {tbl} WHERE account_id=? AND email_id=?"), params![acct, email])?;
+                }
+                t.tx.execute("DELETE FROM emails WHERE account_id=? AND id=?", params![acct, email])?;
+                t.change(acct, TY_EMAIL, email as u64, Kind::Destroyed);
+                t.change(acct, TY_MAILBOX, mbox as u64, Kind::Updated);
+            }
+            Ok(old.len())
+        })
+    }
+}
+
 /// Email ids in a mailbox, newest first.
 pub fn query_mailbox(store: &Store, acct: u32, mbox: u64) -> Result<Vec<u64>> {
     store.read(|c| {

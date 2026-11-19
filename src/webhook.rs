@@ -86,12 +86,13 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         for acct in targets {
-            let inbox = store.mailbox_by_role(acct, "inbox")?.ok_or("no inbox")?;
+            let (role, name) = store.spam_target(acct, spam)?;
+            let mailbox_id = store.mailbox_id_or_create(acct, role, name)?;
             // Per target, so a retry after a partial failure delivers only to the targets still missing.
             mail::deliver(&store, mail::Delivery {
                 acct,
                 raw: raw.as_bytes(),
-                mailbox_id: inbox.id,
+                mailbox_id,
                 received_at: now,
                 spam_score: spam,
                 keywords: vec![],
@@ -163,6 +164,41 @@ mod tests {
         assert_eq!(m.preview.trim(), "hello there");
         assert!(store.blob(&m.blob_id).unwrap().is_some());
         assert_eq!(store.state(acct, crate::store::TY_EMAIL).unwrap(), 1); // duplicate wrote nothing
+    }
+
+    #[tokio::test]
+    async fn spam_tiers_route_to_junk_and_quarantine_which_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let acct = store.create_account("bob@example.com").unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let count = |role: &str| match store.mailbox_by_role(acct, role).unwrap() {
+            Some(m) => mail::query_mailbox(&store, acct, m.id).unwrap().len(),
+            None => 0,
+        };
+        let send = |id: &str, score: &str| {
+            let mut p = serde_json::from_str::<serde_json::Value>(&payload("bob@example.com")).unwrap();
+            p["MessageID"] = id.into();
+            p["Headers"][0]["Value"] = score.into();
+            post(&app, Some("pm:secret"), p.to_string())
+        };
+
+        // no thresholds: everything lands in the inbox
+        assert_eq!(send("m0", "99").await, StatusCode::OK);
+        assert_eq!((count("inbox"), count("junk"), count("quarantine")), (1, 0, 0));
+
+        store.set_spam("example.com", Some(5.0), Some(10.0), 30).unwrap();
+        for (id, score) in [("m1", "1.5"), ("m2", "5"), ("m3", "9.9"), ("m4", "10")] {
+            assert_eq!(send(id, score).await, StatusCode::OK);
+        }
+        assert_eq!((count("inbox"), count("junk"), count("quarantine")), (2, 2, 1));
+
+        // inside the window nothing goes; past it the quarantined copy is destroyed and reported in the changelog
+        let before = store.state(acct, crate::store::TY_EMAIL).unwrap();
+        assert_eq!(store.purge_quarantine(crate::store::now() + 29 * 86400).unwrap(), 0);
+        assert_eq!(store.purge_quarantine(crate::store::now() + 31 * 86400).unwrap(), 1);
+        assert_eq!((count("quarantine"), count("junk")), (0, 2));
+        assert_eq!(store.state(acct, crate::store::TY_EMAIL).unwrap(), before + 1);
     }
 
     #[tokio::test]

@@ -96,6 +96,8 @@ CREATE TABLE IF NOT EXISTS submissions (
   PRIMARY KEY (account_id, id));
 CREATE INDEX IF NOT EXISTS submissions_due ON submissions (status, next_try);
 CREATE INDEX IF NOT EXISTS submissions_pm ON submissions (pm_message_id);
+-- Per-domain spam tiers on X-Spam-Score: >= discard goes to Quarantine (kept quarantine_days), >= junk to Junk; NULL = tier off.
+CREATE TABLE IF NOT EXISTS spam_settings (domain_id INTEGER PRIMARY KEY, junk REAL, discard REAL, quarantine_days INTEGER NOT NULL DEFAULT 30);
 CREATE TABLE IF NOT EXISTS dedupe (key BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
 ";
 

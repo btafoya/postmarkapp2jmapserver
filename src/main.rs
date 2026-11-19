@@ -59,6 +59,19 @@ async fn run() -> store::Result<()> {
             store.register_client(id, uris, first_party)?;
             println!("registered client {id} with {} redirect URI(s){}", uris.len(), if first_party.is_some() { " (first-party)" } else { "" });
         }
+        (Some("spam"), Some(domain)) => {
+            // spam <domain> <junk|-> <discard|-> [days]: scores at or above a threshold go to Junk / Quarantine; "-" turns a tier off.
+            let tier = |i: usize| -> store::Result<Option<f64>> {
+                match args.get(i).map(String::as_str) {
+                    Some("-") => Ok(None),
+                    Some(v) => Ok(Some(v.parse()?)),
+                    None => Err("usage: spam <domain> <junk|-> <discard|-> [days]".into()),
+                }
+            };
+            let days = args.get(4).map(|d| d.parse()).transpose()?.unwrap_or(30);
+            store.set_spam(domain, tier(2)?, tier(3)?, days)?;
+            println!("spam tiers set for {domain} (quarantine kept {days} days)");
+        }
         (Some("totp-reset"), Some(email)) => {
             // Lost authenticator and recovery codes: the operator turns 2FA off; a superadmin must enrol again at next sign-in.
             store.totp_disable(store.account_by_email(email)?.ok_or("no such account")?)?;
@@ -78,6 +91,19 @@ async fn run() -> store::Result<()> {
                     loop {
                         while outbound::send_due(&store, &pm, store::now()).await > 0 {}
                         tokio::select! { _ = notify.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(10)) => {} }
+                    }
+                }
+            });
+            tokio::spawn({
+                let store = store.clone();
+                async move {
+                    loop {
+                        match store.purge_quarantine(store::now()) {
+                            Ok(n) if n > 0 => tracing::info!("purged {n} quarantined message(s)"),
+                            Err(e) => tracing::warn!("quarantine purge: {e}"),
+                            _ => {}
+                        }
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
                     }
                 }
             });
@@ -111,7 +137,7 @@ async fn run() -> store::Result<()> {
             tracing::info!("listening on {listen}");
             axum::serve(listener, app).with_graceful_shutdown(async { tokio::signal::ctrl_c().await.ok(); }).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | spam <domain> <junk|-> <discard|-> [days] | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }
