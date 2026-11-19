@@ -340,12 +340,30 @@ mod tests {
         let fwd = mail::email(&store, acct, mail::query_mailbox(&store, acct, sent.id).unwrap()[0]).unwrap().unwrap();
         let raw = String::from_utf8(store.blob(&fwd.blob_id).unwrap().unwrap()).unwrap();
         assert!(raw.contains("X-P2J-Redirect: bob@example.com") && raw.contains("Reply-To: <ann@x.org>"), "{raw}");
-        // our own marker coming back means a loop: the message is dropped
+        // our own marker coming back means a loop: kept here, not forwarded again, never dropped (the header can be forged)
         assert_eq!(send("r2", "1.5", Some(("X-P2J-Redirect", "bob@example.com"))).await, StatusCode::OK);
-        assert_eq!((queued().len(), inbox()), (2, 5));
+        assert_eq!((queued().len(), inbox()), (2, 6));
+        // a chain through other accounts is carried along, and too many hops count as a loop even without our own mark
+        assert_eq!(send("r4", "1.5", Some(("X-P2J-Redirect", "carl@example.com"))).await, StatusCode::OK);
+        assert_eq!(queued().len(), 3);
+        let sent_ids = mail::query_mailbox(&store, acct, sent.id).unwrap();
+        let chain = mail::email(&store, acct, sent_ids[0]).unwrap().unwrap();
+        let raw = String::from_utf8(store.blob(&chain.blob_id).unwrap().unwrap()).unwrap();
+        assert!(raw.contains("X-P2J-Redirect: carl@example.com") && raw.contains("X-P2J-Redirect: bob@example.com"), "{raw}");
+        let many = (0..8).map(|i| format!("hop{i}@example.net")).collect::<Vec<_>>().join("\r\nX-P2J-Redirect: ");
+        assert_eq!(send("r5", "1.5", Some(("X-P2J-Redirect", &many))).await, StatusCode::OK);
+        assert_eq!((queued().len(), inbox()), (3, 7));
         // spam is not forwarded; it stays in the mailbox instead of vanishing
         assert_eq!(send("r3", "7", None).await, StatusCode::OK);
-        assert_eq!((queued().len(), inbox()), (2, 6));
+        assert_eq!((queued().len(), inbox()), (3, 8));
+
+        // vacation never answers the null sender (bounces), even from a "normal" looking From
+        set("require [\"vacation\"];\nvacation :days 1 \"I am away\";");
+        store.read(|c| Ok(c.execute("DELETE FROM sieve_seen", [])?)).unwrap();
+        assert_eq!(send("n1", "1.5", Some(("Return-Path", "<>"))).await, StatusCode::OK);
+        assert_eq!(queued().len(), 3);
+        assert_eq!(send("n2", "1.5", None).await, StatusCode::OK);
+        assert_eq!(queued().len(), 4);
     }
 
     #[tokio::test]

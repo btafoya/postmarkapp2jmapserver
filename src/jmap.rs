@@ -17,6 +17,7 @@ use std::{collections::HashMap, sync::Arc};
 const CORE: &str = "urn:ietf:params:jmap:core";
 const MAIL: &str = "urn:ietf:params:jmap:mail";
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+use crate::jmap_sieve::CAPABILITY as SIEVE;
 /// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
 const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const MAX_CALLS: usize = 50;
@@ -127,9 +128,10 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
                 "collationAlgorithms": ["i;ascii-casemap", "i;octet"]},
             MAIL: mail_caps,
             SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}},
+            SIEVE: crate::jmap_sieve::capability(),
         },
-        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}}}},
-        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id},
+        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability()}}},
+        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id},
         "username": email,
         "apiUrl": format!("{base}/jmap"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
@@ -283,7 +285,7 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
     if !well_formed {
         return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
     }
-    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION)].contains(&u.as_str())) {
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE)].contains(&u.as_str())) {
         return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
     }
     let calls = req["methodCalls"].as_array().unwrap().clone();
@@ -517,6 +519,81 @@ mod tests {
         ])).await;
         assert_eq!((r[0][1]["destroyed"][0].as_str(), r[1][1]["notFound"][0].as_str(), r[2][1]["list"][0]["totalEmails"].as_i64()), (Some(eid), Some(eid), Some(0)));
         assert_eq!(store.state(a, TY_EMAIL).unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn sieve_scripts_over_jmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
+        let (tok, eve) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let (acc, eve_acc) = (account_id(a), account_id(b));
+        let upload = |app: Router, tok: String, acc: String, text: &'static str| async move {
+            let req = Request::post(format!("/jmap/upload/{acc}")).header("content-type", "application/sieve").body(Body::from(text)).unwrap();
+            let (st, _, body) = send(&app, Some(&tok), req).await;
+            assert_eq!(st, StatusCode::CREATED);
+            serde_json::from_slice::<Value>(&body).unwrap()["blobId"].as_str().unwrap().to_string()
+        };
+
+        // the session advertises the capability, with limits and the extensions delivery supports
+        let (_, _, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let s: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(s["primaryAccounts"]["urn:ietf:params:jmap:sieve"], acc.as_str());
+        assert!(s["capabilities"]["urn:ietf:params:jmap:sieve"]["sieveExtensions"].as_array().unwrap().contains(&json!("fileinto")));
+        assert!(s["accounts"][&acc]["accountCapabilities"]["urn:ietf:params:jmap:sieve"]["maxSizeScript"].is_number());
+
+        let good = upload(app.clone(), tok.clone(), acc.clone(), "discard;").await;
+        let bad = upload(app.clone(), tok.clone(), acc.clone(), "fileinto \"x\"; garbage(").await;
+        let r = rpc(&app, &tok, json!([
+            ["SieveScript/validate", {"accountId": acc, "blobId": good}, "v1"],
+            ["SieveScript/validate", {"accountId": acc, "blobId": bad}, "v2"],
+            ["SieveScript/validate", {"accountId": acc, "blobId": "bdeadbeef"}, "v3"],
+        ])).await;
+        assert!(r[0][1]["error"].is_null());
+        assert_eq!(r[1][1]["error"]["type"], "invalidSieve");
+        assert_eq!(r[2][1]["type"], "blobNotFound");
+
+        // create and activate in one call; activation is also reported as an implicit set
+        let r = rpc(&app, &tok, json!([["SieveScript/set", {"accountId": acc, "create": {"a": {"name": "main", "blobId": good}, "b": {"name": "broken", "blobId": bad}, "c": {"name": "main", "blobId": good}},
+            "onSuccessActivateScript": "#a"}, "s"]])).await;
+        let set = &r[0][1];
+        let sid = set["created"]["a"]["id"].as_str().unwrap().to_string();
+        assert_eq!(set["notCreated"]["b"]["type"], "invalidSieve");
+        assert_eq!(set["notCreated"]["c"]["type"], "alreadyExists");
+        assert_eq!(r[1][0], "SieveScript/set");
+        assert_eq!(r[1][1]["updated"][&sid]["isActive"], true);
+
+        let r = rpc(&app, &tok, json!([["SieveScript/get", {"accountId": acc, "ids": null}, "g"], ["SieveScript/query", {"accountId": acc, "filter": {"isActive": true}, "calculateTotal": true}, "q"]])).await;
+        assert_eq!(r[0][1]["list"], json!([{"id": sid, "name": "main", "blobId": good, "isActive": true}]));
+        assert_eq!((r[1][1]["ids"].clone(), r[1][1]["total"].clone()), (json!([sid]), json!(1)));
+
+        // the active script is the one delivery runs
+        let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        assert!(store.sieve_route(a, RAW.as_bytes(), None, inbox, "bob@example.com", "k").unwrap().is_none());
+
+        // another account sees nothing and cannot use this account's blob
+        let r = rpc(&app, &eve, json!([["SieveScript/get", {"accountId": eve_acc, "ids": null}, "g"], ["SieveScript/validate", {"accountId": eve_acc, "blobId": good}, "v"]])).await;
+        assert_eq!(r[0][1]["list"], json!([]));
+        assert_eq!(r[1][1]["type"], "blobNotFound");
+
+        // the active script cannot be destroyed, unless the same call deactivates it
+        let r = rpc(&app, &tok, json!([["SieveScript/set", {"accountId": acc, "destroy": [sid]}, "d"]])).await;
+        assert_eq!(r[0][1]["notDestroyed"][&sid]["type"], "scriptIsActive");
+        let r = rpc(&app, &tok, json!([["SieveScript/set", {"accountId": acc, "destroy": [sid], "onSuccessDeactivateScript": true}, "d"]])).await;
+        assert_eq!(r[0][1]["destroyed"], json!([sid]));
+        assert!(store.sieve_route(a, RAW.as_bytes(), None, inbox, "bob@example.com", "k").unwrap().is_some()); // filtering is off again
+
+        // update by blob, rename collisions, and /changes
+        let other = upload(app.clone(), tok.clone(), acc.clone(), "keep;").await;
+        let r = rpc(&app, &tok, json!([["SieveScript/set", {"accountId": acc, "create": {"x": {"name": "one", "blobId": good}, "y": {"name": "two", "blobId": good}}}, "s"]])).await;
+        let (one, two) = (r[0][1]["created"]["x"]["id"].as_str().unwrap().to_string(), r[0][1]["created"]["y"]["id"].as_str().unwrap().to_string());
+        let r = rpc(&app, &tok, json!([["SieveScript/set", {"accountId": acc, "update": {one.clone(): {"blobId": other}, two.clone(): {"name": "one"}, "xnope": {"name": "z"}}}, "u"],
+            ["SieveScript/changes", {"accountId": acc, "sinceState": "0"}, "c"]])).await;
+        assert!(r[0][1]["updated"][&one].is_null() && r[0][1]["updated"].as_object().unwrap().contains_key(&one));
+        assert_eq!(r[0][1]["notUpdated"][&two]["type"], "alreadyExists");
+        assert_eq!(r[0][1]["notUpdated"]["xnope"]["type"], "notFound");
+        assert_eq!(r[1][1]["created"].as_array().unwrap().len(), 2); // the destroyed one nets out
     }
 
     #[tokio::test]

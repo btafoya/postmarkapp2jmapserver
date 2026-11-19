@@ -11,8 +11,9 @@ use std::collections::HashMap;
 const SPAM_AT: f64 = 5.0;
 /// Automatic sends (vacation replies, redirects) per account per hour, each kind counted separately.
 const MAX_AUTO_PER_HOUR: i64 = 50;
-/// Marks a message we forwarded; seeing our own account in it again means a loop.
+/// Added once per forwarding hop with the forwarding account; seeing our own account, or this many hops, means a loop.
 const LOOP_HEADER: &str = "X-P2J-Redirect";
+const MAX_HOPS: usize = 8;
 
 pub fn validate(script: &str) -> std::result::Result<(), String> {
     Compiler::new().compile(script.as_bytes()).map(|_| ()).map_err(|e| format!("line {}: {:?}", e.line_num(), e.error_type()))
@@ -103,6 +104,25 @@ fn run(c: &Ctx, text: &str, raw: &[u8], score: Option<f64>, boxes: &[Mailbox]) -
     Ok(p)
 }
 
+/// Make script `id` the account's only active one (None: none). Returns the ids whose state changed.
+pub fn set_active(t: &mut Txn, acct: u32, id: Option<u64>) -> Result<Vec<u64>> {
+    let prev = t.tx.query_row("SELECT id FROM sieve_scripts WHERE account_id=? AND active=1", [acct], |r| r.get::<_, i64>(0)).optional()?.map(|i| i as u64);
+    if prev == id {
+        return Ok(vec![]);
+    }
+    t.tx.execute("UPDATE sieve_scripts SET active=0 WHERE account_id=?", [acct])?;
+    if let Some(i) = id {
+        if t.tx.execute("UPDATE sieve_scripts SET active=1 WHERE account_id=? AND id=?", params![acct, i as i64])? == 0 {
+            return Err("no such sieve script".into());
+        }
+    }
+    let changed: Vec<u64> = prev.into_iter().chain(id).collect();
+    for c in &changed {
+        t.change(acct, TY_SIEVE, *c, Kind::Updated);
+    }
+    Ok(changed)
+}
+
 /// Sieve flag to JMAP keyword.
 fn keyword(flag: &str) -> Option<String> {
     let f = flag.trim().to_lowercase();
@@ -119,15 +139,18 @@ fn keyword(flag: &str) -> Option<String> {
 /// The incoming message as a new one from `from`, with the sender in Reply-To and the loop header set.
 /// Postmark only sends from verified addresses, so the original From cannot be kept.
 // ponytail: inline images arrive as plain attachments; nested messages are not unpacked.
-fn redirect_message(raw: &[u8], from: &str, to: &str) -> Option<Vec<u8>> {
+fn redirect_message(raw: &[u8], from: &str, to: &str, marks: &[String]) -> Option<Vec<u8>> {
     let msg = MessageParser::default().parse(raw)?;
     let orig = msg.from().and_then(|a| a.first());
     let who = orig.and_then(|o| o.name().filter(|n| !n.is_empty()).or(o.address())).unwrap_or("sender");
     let mut b = MessageBuilder::new()
         .from((format!("{who} via {from}"), from.to_string()))
         .to(to.to_string())
-        .subject(msg.subject().unwrap_or_default().to_string())
-        .header(LOOP_HEADER, Text::new(from.to_string()));
+        .subject(msg.subject().unwrap_or_default().to_string());
+    // The whole chain travels with the message, so a loop through several accounts is still seen.
+    for m in marks.iter().map(String::as_str).chain([from]) {
+        b = b.header(LOOP_HEADER, Text::new(m.to_string()));
+    }
     if let Some(a) = orig.and_then(|o| o.address()) {
         b = b.reply_to(a.to_string());
     }
@@ -144,42 +167,70 @@ fn redirect_message(raw: &[u8], from: &str, to: &str) -> Option<Vec<u8>> {
     b.write_to_vec().ok()
 }
 
-/// True when the header block already carries our loop header for this account.
-fn is_loop(raw: &[u8], me: &str) -> bool {
+/// Every account that has already forwarded this message, oldest first.
+fn loop_marks(raw: &[u8]) -> Vec<String> {
+    let Some(msg) = MessageParser::default().parse(raw) else { return vec![] };
+    msg.headers().all(LOOP_HEADER).filter_map(|h| h.value().as_text().map(|t| t.trim().to_lowercase())).collect()
+}
+
+/// Who the message came from: Return-Path if present, else From; empty for the null sender (`Return-Path: <>`),
+/// which vacation never answers.
+// ponytail: no SPF/DKIM check, so a forged sender can still draw one vacation reply (capped and once per sender).
+fn envelope_sender(raw: &[u8]) -> String {
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
-    let head = String::from_utf8_lossy(&raw[..end]).to_lowercase();
-    head.contains(&format!("{}: {}", LOOP_HEADER.to_lowercase(), me.to_lowercase()))
+    if String::from_utf8_lossy(&raw[..end]).lines().any(|l| l.trim().eq_ignore_ascii_case("return-path: <>")) {
+        return String::new();
+    }
+    MessageParser::default().parse(raw).and_then(|m| m.return_address().map(str::to_lowercase)).unwrap_or_default()
 }
 
 impl Store {
-    /// Validate, then store (replacing the same name). Does not change which script is active.
-    pub fn put_script(&self, acct: u32, name: &str, content: &str) -> Result<()> {
-        validate(content).map_err(|e| format!("invalid sieve script: {e}"))?;
-        self.read(|c| {
-            Ok(c.execute(
-                "INSERT INTO sieve_scripts (account_id, name, content) VALUES (?1,?2,?3)
-                 ON CONFLICT(account_id, name) DO UPDATE SET content=?3",
-                params![acct, name, content],
-            )?)
-        })?;
-        Ok(())
+    /// Keep a script's text as a blob the account may download (JMAP `blobId`). Returns the blob id.
+    pub fn script_blob(&self, acct: u32, content: &[u8]) -> Result<String> {
+        let blob = self.put_blob(content)?;
+        self.read(|c| Ok(c.execute("INSERT OR IGNORE INTO uploads VALUES (?,?,?,'application/sieve')", params![acct, blob, content.len() as i64])?))?;
+        Ok(blob)
     }
 
-    /// Make `name` the active script, or turn filtering off with None.
-    pub fn activate_script(&self, acct: u32, name: Option<&str>) -> Result<()> {
+    /// Validate, then store under `name`, replacing the text if it exists. Does not change which script is active.
+    pub fn put_script(&self, acct: u32, name: &str, content: &str) -> Result<()> {
+        validate(content).map_err(|e| format!("invalid sieve script: {e}"))?;
+        let blob = self.script_blob(acct, content.as_bytes())?;
         self.txn(|t| {
-            t.tx.execute("UPDATE sieve_scripts SET active=0 WHERE account_id=?", [acct])?;
-            if let Some(n) = name {
-                if t.tx.execute("UPDATE sieve_scripts SET active=1 WHERE account_id=? AND name=?", params![acct, n])? == 0 {
-                    return Err(format!("no sieve script {n:?}").into());
+            let cur = t.tx.query_row("SELECT id FROM sieve_scripts WHERE account_id=? AND name=?", params![acct, name], |r| r.get::<_, i64>(0)).optional()?;
+            match cur {
+                Some(id) => {
+                    t.tx.execute("UPDATE sieve_scripts SET blob_id=? WHERE account_id=? AND id=?", params![blob, acct, id])?;
+                    t.change(acct, TY_SIEVE, id as u64, Kind::Updated);
+                }
+                None => {
+                    let id = t.next_id(acct, TY_SIEVE)?;
+                    t.tx.execute("INSERT INTO sieve_scripts (account_id, id, name, blob_id) VALUES (?,?,?,?)", params![acct, id as i64, name, blob])?;
+                    t.change(acct, TY_SIEVE, id, Kind::Created);
                 }
             }
             Ok(())
         })
     }
 
+    /// Make `name` the active script, or turn filtering off with None.
+    pub fn activate_script(&self, acct: u32, name: Option<&str>) -> Result<()> {
+        self.txn(|t| {
+            let id = match name {
+                None => None,
+                Some(n) => Some(t.tx.query_row("SELECT id FROM sieve_scripts WHERE account_id=? AND name=?", params![acct, n], |r| r.get::<_, i64>(0)).optional()?.ok_or_else(|| format!("no sieve script {n:?}"))? as u64),
+            };
+            set_active(t, acct, id)?;
+            Ok(())
+        })
+    }
+
     fn active_script(&self, acct: u32) -> Result<Option<String>> {
-        self.read(|c| Ok(c.query_row("SELECT content FROM sieve_scripts WHERE account_id=? AND active=1", [acct], |r| r.get(0)).optional()?))
+        let blob: Option<String> = self.read(|c| Ok(c.query_row("SELECT blob_id FROM sieve_scripts WHERE account_id=? AND active=1", [acct], |r| r.get(0)).optional()?))?;
+        Ok(match blob {
+            Some(b) => self.blob(&b)?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+            None => None,
+        })
     }
 
     /// Has `id` been seen and not yet expired? If not, remember it for `expiry` seconds.
@@ -235,11 +286,11 @@ impl Store {
         let fallback = Ok(Some((vec![default], vec![])));
         let Some(text) = self.active_script(acct)? else { return fallback };
         let me: String = self.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get(0))?))?;
-        if is_loop(raw, &me) {
-            tracing::warn!("sieve for {me}: forwarding loop, message dropped");
-            return Ok(None);
-        }
-        let sender = MessageParser::default().parse(raw).and_then(|m| m.from().and_then(|a| a.first()).and_then(|a| a.address()).map(str::to_lowercase)).unwrap_or_default();
+        // A message we (or another account here) already forwarded is kept, never forwarded again and never dropped:
+        // the marker is just a header, so anyone can forge it.
+        let marks = loop_marks(raw);
+        let looped = marks.len() >= MAX_HOPS || marks.contains(&me.to_lowercase());
+        let sender = envelope_sender(raw);
         let ctx = Ctx { store: self, acct, me: &me, rcpt, sender: &sender };
         let mut plan = match run(&ctx, &text, raw, score, &self.mailboxes(acct)?) {
             Ok(p) if !p.unsupported => p,
@@ -255,13 +306,18 @@ impl Store {
                 Send::Built { to, raw } => ("vacation", to, Some(raw)),
                 Send::Redirect { to } => ("redirect", to, None),
             };
+            if kind == "redirect" && looped {
+                tracing::warn!("sieve for {me}: forwarding loop, message kept instead of forwarded");
+                plan.keep = true;
+                continue;
+            }
             // Anything that cannot be sent is not an error for the mail itself; a redirect that fails keeps the message here.
             let key = hash(&["redirect", msg_key, &me, &to]);
             let already = kind == "redirect" && self.read(|c| Ok(c.query_row("SELECT 1 FROM dedupe WHERE key=?", [&key], |_| Ok(())).optional()?.is_some()))?;
             let sent = !already
                 && !spam
                 && self.take_auto_slot(acct, kind)?
-                && match raw_out.or_else(|| redirect_message(raw, &me, &to)) {
+                && match raw_out.or_else(|| redirect_message(raw, &me, &to, &marks)) {
                     Some(m) => crate::outbound::queue_auto(self, acct, &m, &me, &to).map_err(|e| tracing::warn!("sieve {kind} for {me}: {e}")).is_ok(),
                     None => false,
                 };

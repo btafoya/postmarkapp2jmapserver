@@ -624,6 +624,11 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "EmailSubmission/get" => crate::outbound::submission_get(s, acct, args),
         "EmailSubmission/set" => crate::outbound::submission_set(s, acct, args),
         "EmailSubmission/changes" => crate::outbound::submission_changes(s, acct, args),
+        "SieveScript/get" => crate::jmap_sieve::get(s, acct, args),
+        "SieveScript/set" => crate::jmap_sieve::set(s, acct, args),
+        "SieveScript/query" => crate::jmap_sieve::query(s, acct, args),
+        "SieveScript/validate" => crate::jmap_sieve::validate(s, acct, args),
+        "SieveScript/changes" => changes(s, acct, crate::store::TY_SIEVE, 'x', args),
         _ => Err(MErr("unknownMethod", format!("unknown method {name}"))),
     }
 }

@@ -15,6 +15,7 @@ pub const TY_EMAIL: u8 = 1;
 pub const TY_MAILBOX: u8 = 2;
 pub const TY_THREAD: u8 = 3;
 pub const TY_SUBM: u8 = 4;
+pub const TY_SIEVE: u8 = 5;
 pub const K_ACCOUNT: u8 = 0; // counter only
 
 #[derive(Clone, Debug)]
@@ -99,7 +100,9 @@ CREATE INDEX IF NOT EXISTS submissions_pm ON submissions (pm_message_id);
 -- Per-domain spam tiers on X-Spam-Score: >= discard goes to Quarantine (kept quarantine_days), >= junk to Junk; NULL = tier off.
 CREATE TABLE IF NOT EXISTS spam_settings (domain_id INTEGER PRIMARY KEY, junk REAL, discard REAL, quarantine_days INTEGER NOT NULL DEFAULT 30);
 -- Sieve scripts; at most one per account is active (the unique index enforces it).
-CREATE TABLE IF NOT EXISTS sieve_scripts (account_id INTEGER, name TEXT, content TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, name)) WITHOUT ROWID;
+-- The script text is a blob (so JMAP can download it); a dev database from before stage 3.5b-3 needs `DROP TABLE sieve_scripts`.
+CREATE TABLE IF NOT EXISTS sieve_scripts (account_id INTEGER, id INTEGER, name TEXT NOT NULL, blob_id TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS sieve_name ON sieve_scripts (account_id, name);
 CREATE UNIQUE INDEX IF NOT EXISTS sieve_active ON sieve_scripts (account_id) WHERE active=1;
 -- Vacation once-per-sender and `duplicate` ids (live until expires_at), and automatic sends counted for the hourly cap.
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;

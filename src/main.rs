@@ -3,6 +3,7 @@ mod cloudflare;
 mod directory;
 mod filter;
 mod jmap;
+mod jmap_sieve;
 mod jmap_mail;
 mod mail;
 mod oauth;
