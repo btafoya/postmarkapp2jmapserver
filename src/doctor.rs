@@ -391,7 +391,10 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
                         Some(b == *b"220")
                     };
                     match tokio::time::timeout(std::time::Duration::from_secs(3), banner).await {
-                        Ok(Some(true)) => r.ok(format!("SMTP submission answers on {a}")),
+                        Ok(Some(true)) => r.ok(match crate::smtp::reach_hint(a) {
+                            Some(h) => format!("SMTP submission answers on {a} ({h})"),
+                            None => format!("SMTP submission answers on {a}"),
+                        }),
                         _ => r.warn(format!("nothing answers SMTP on {a}: is the address up (a docker bridge may come up after the service), and is the service running?")),
                     }
                 }

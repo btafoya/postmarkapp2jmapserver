@@ -14,9 +14,10 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use rusqlite::params;
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
@@ -27,8 +28,11 @@ use tokio::{
 /// A command line (RFC 5321 asks for 512; AUTH continuation lines need room).
 const MAX_LINE: usize = 1024;
 const MAX_RCPTS: usize = 50;
-const IDLE: Duration = Duration::from_secs(60);
 const MAX_CONNS: usize = 32;
+/// Connections one source address may hold at once (a container is one address), so one noisy app cannot take every slot.
+const MAX_PER_IP: usize = 8;
+/// Memory reserved for message bodies in flight, in KiB: each transfer reserves one full message, the rest are told to retry (451).
+const DATA_BUDGET_KIB: usize = 128 * 1024;
 const MAX_BAD: u32 = 10;
 const MAX_AUTH_FAILS: u32 = 3;
 const LOG_KEEP_SECS: i64 = 30 * 24 * 3600;
@@ -177,6 +181,17 @@ impl Store {
         .map(|_| ())
     }
 
+    /// Does this login still exist with its account enabled? (Checked again while a connection is open, so deleting a login takes effect at once.)
+    pub fn smtp_login_active(&self, id: i64) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM smtp_credentials c JOIN accounts a ON a.id=c.account_id WHERE c.id=? AND a.enabled=1)",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     pub fn smtp_sent_last_hour(&self, id: i64) -> Result<i64> {
         self.read(|c| {
             Ok(c.query_row(
@@ -258,6 +273,27 @@ pub fn parse_listen(list: &str) -> std::result::Result<Vec<SocketAddr>, String> 
 
 // ---- the listener ----
 
+/// How long a client may take. `idle` is per command; `pre_auth` is the whole time allowed to log in (a connection that has not authenticated is the
+/// cheapest way to hold a slot); `data_total` bounds one message transfer; `session_max` bounds the connection.
+#[derive(Clone, Debug)]
+pub struct Timeouts {
+    pub idle: Duration,
+    pub pre_auth: Duration,
+    pub data_total: Duration,
+    pub session_max: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            idle: Duration::from_secs(60),
+            pre_auth: Duration::from_secs(30),
+            data_total: Duration::from_secs(300),
+            session_max: Duration::from_secs(3600),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
     pub store: Arc<Store>,
@@ -266,52 +302,179 @@ pub struct Server {
     /// Wakes the send worker when a message is queued.
     pub notify: Arc<Notify>,
     pub max_message: usize,
+    pub timeouts: Timeouts,
+    /// Messages being received per login, so the hourly cap holds across connections that are mid-transfer.
+    inflight: Arc<Mutex<HashMap<i64, i64>>>,
+    /// Bytes (KiB) of message bodies in flight, across all connections.
+    data_budget: Arc<Semaphore>,
+}
+
+impl Server {
+    pub fn new(
+        store: Arc<Store>,
+        vault: Vault,
+        limiter: Arc<Limiter>,
+        notify: Arc<Notify>,
+    ) -> Server {
+        Server {
+            store,
+            vault,
+            limiter,
+            notify,
+            max_message: outbound::MAX_MESSAGE,
+            timeouts: Timeouts::default(),
+            inflight: Default::default(),
+            data_budget: Arc::new(Semaphore::new(DATA_BUDGET_KIB)),
+        }
+    }
+}
+
+/// A message counted against its login's hourly cap while it is being received and queued.
+struct Reserved {
+    map: Arc<Mutex<HashMap<i64, i64>>>,
+    id: i64,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.id) {
+            *n -= 1;
+            if *n <= 0 {
+                m.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// Take a place under the cap: `sent` messages are already logged this hour, the ones in flight count too. None when the login is at its cap.
+fn reserve(srv: &Server, cred: &Cred, sent: i64) -> Option<Reserved> {
+    let mut m = srv.inflight.lock().unwrap_or_else(|e| e.into_inner());
+    let now_in_flight = m.get(&cred.id).copied().unwrap_or(0);
+    if sent + now_in_flight >= cred.per_hour {
+        return None;
+    }
+    *m.entry(cred.id).or_insert(0) += 1;
+    Some(Reserved {
+        map: srv.inflight.clone(),
+        id: cred.id,
+    })
+}
+
+/// Open connections per source address.
+#[derive(Default)]
+struct Peers(Mutex<HashMap<IpAddr, usize>>);
+
+struct PeerGuard {
+    peers: Arc<Peers>,
+    ip: IpAddr,
+}
+
+impl Drop for PeerGuard {
+    fn drop(&mut self) {
+        let mut m = self.peers.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl Peers {
+    fn enter(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<PeerGuard> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(ip).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(PeerGuard {
+            peers: self.clone(),
+            ip,
+        })
+    }
+}
+
+async fn refuse_connection(mut sock: tokio::net::TcpStream, text: &str) {
+    let _ = timeout(
+        Duration::from_secs(1),
+        sock.write_all(format!("{text}\r\n").as_bytes()),
+    )
+    .await;
+}
+
+/// Bind, retrying every `every` (a docker bridge address may come up after the service); logs once.
+async fn bind_retrying(addr: SocketAddr, every: Duration) -> tokio::net::TcpListener {
+    let mut warned = false;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => return l,
+            Err(e) => {
+                if !warned {
+                    tracing::warn!("smtp: cannot listen on {addr} yet ({e}); retrying");
+                    warned = true;
+                }
+                tokio::time::sleep(every).await;
+            }
+        }
+    }
+}
+
+/// Accept connections: at most `max_per_ip` from one address and as many in all as `permits` allows; the rest are told to come back later.
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    srv: Server,
+    permits: Arc<Semaphore>,
+    peers: Arc<Peers>,
+    max_per_ip: usize,
+) {
+    loop {
+        let Ok((sock, peer)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        let Some(guard) = peers.enter(peer.ip(), max_per_ip) else {
+            refuse_connection(sock, "421 4.7.0 too many connections from your address").await;
+            continue;
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            refuse_connection(sock, "421 4.3.2 busy, try again later").await;
+            continue;
+        };
+        let srv = srv.clone();
+        tokio::spawn(async move {
+            session(&srv, sock).await;
+            drop((permit, guard));
+        });
+    }
 }
 
 // ponytail: deviates from "no SMTP" (REQUIREMENTS: Transport): submission only, local addresses only, no TLS; upgrade path is STARTTLS if a non-local bind is ever wanted.
-/// Listen on every address; one that is not up yet (a docker bridge at boot) is retried, it does not stop the others or the server.
+/// Listen on every address; one that is not up yet is retried, it does not stop the others or the server.
 pub async fn run(srv: Server, addrs: Vec<SocketAddr>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNS));
+    let peers = Arc::new(Peers::default());
     for addr in addrs {
-        let (srv, permits) = (srv.clone(), permits.clone());
+        let (srv, permits, peers) = (srv.clone(), permits.clone(), peers.clone());
         tokio::spawn(async move {
-            let mut warned = false;
-            let listener = loop {
-                match tokio::net::TcpListener::bind(addr).await {
-                    Ok(l) => break l,
-                    Err(e) => {
-                        if !warned {
-                            tracing::warn!(
-                                "smtp: cannot listen on {addr} yet ({e}); retrying every 10 s"
-                            );
-                            warned = true;
-                        }
-                        tokio::time::sleep(Duration::from_secs(10)).await;
-                    }
-                }
-            };
+            let listener = bind_retrying(addr, Duration::from_secs(10)).await;
             tracing::info!("smtp submission listening on {addr}");
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                };
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    let _ = timeout(
-                        Duration::from_secs(1),
-                        sock.write_all(b"421 4.3.2 busy, try again later\r\n"),
-                    )
-                    .await;
-                    continue;
-                };
-                let srv = srv.clone();
-                tokio::spawn(async move {
-                    session(&srv, sock).await;
-                    drop(permit);
-                });
-            }
+            accept_loop(listener, srv, permits, peers, MAX_PER_IP).await;
         });
     }
+}
+
+/// What `doctor` adds when it finds the listener on a non-loopback address: containers also need the host firewall to let them in.
+pub fn reach_hint(addr: SocketAddr) -> Option<String> {
+    (!addr.ip().is_loopback()).then(|| {
+        format!(
+            "containers reach {addr} only if the host firewall allows it (for ufw: ufw allow from <the app's docker subnet> to {} port {} proto tcp)",
+            addr.ip(),
+            addr.port()
+        )
+    })
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -358,14 +521,38 @@ async fn read_line<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::R
     }
 }
 
-#[derive(Default)]
 struct Sess {
+    started: Instant,
     helo: bool,
     cred: Option<Cred>,
     from: Option<String>,
     rcpts: Vec<String>,
     bad: u32,
     auth_fails: u32,
+}
+
+impl Sess {
+    fn new() -> Sess {
+        Sess {
+            started: Instant::now(),
+            helo: false,
+            cred: None,
+            from: None,
+            rcpts: vec![],
+            bad: 0,
+            auth_fails: 0,
+        }
+    }
+}
+
+/// How long to wait for the client's next line: the idle time, cut short by the session limit and, until it has logged in, by the time allowed to log in.
+fn wait_for(srv: &Server, st: &Sess) -> Duration {
+    let (t, spent) = (&srv.timeouts, st.started.elapsed());
+    let mut wait = t.idle.min(t.session_max.saturating_sub(spent));
+    if st.cred.is_none() {
+        wait = wait.min(t.pre_auth.saturating_sub(spent));
+    }
+    wait
 }
 
 /// `FROM:<a@b> params` / `TO:<a@b>`: the address and whatever follows it.
@@ -393,12 +580,17 @@ fn valid_addr(a: &str) -> bool {
 pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S) {
     let (rd, mut wr) = tokio::io::split(io);
     let mut rd = BufReader::new(rd);
-    let mut st = Sess::default();
+    let mut st = Sess::new();
     if !say(&mut wr, "220 postmark2jmap ESMTP").await {
         return;
     }
     loop {
-        let line = match timeout(IDLE, read_line(&mut rd, MAX_LINE)).await {
+        let wait = wait_for(srv, &st);
+        if wait.is_zero() {
+            say(&mut wr, "421 4.4.2 time limit reached, closing").await;
+            return;
+        }
+        let line = match timeout(wait, read_line(&mut rd, MAX_LINE)).await {
             Ok(Ok(Line::Ok(l))) => l,
             Ok(Ok(Line::TooLong)) => {
                 say(&mut wr, "500 5.5.2 line too long").await;
@@ -462,8 +654,8 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S) {
     }
 }
 
-async fn prompt<R: AsyncBufRead + Unpin>(rd: &mut R) -> Option<String> {
-    match timeout(IDLE, read_line(rd, MAX_LINE)).await {
+async fn prompt<R: AsyncBufRead + Unpin>(rd: &mut R, wait: Duration) -> Option<String> {
+    match timeout(wait, read_line(rd, MAX_LINE)).await {
         Ok(Ok(Line::Ok(l))) => Some(String::from_utf8_lossy(&l).trim().to_string()),
         _ => None,
     }
@@ -498,7 +690,7 @@ async fn auth<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                     if !say(wr, "334 ").await {
                         return false;
                     }
-                    let Some(l) = prompt(rd).await else {
+                    let Some(l) = prompt(rd, wait_for(srv, st)).await else {
                         return false;
                     };
                     l
@@ -525,7 +717,7 @@ async fn auth<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
                     if !say(wr, "334 VXNlcm5hbWU6").await {
                         return false;
                     }
-                    let Some(l) = prompt(rd).await else {
+                    let Some(l) = prompt(rd, wait_for(srv, st)).await else {
                         return false;
                     };
                     l
@@ -537,7 +729,7 @@ async fn auth<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             if !say(wr, "334 UGFzc3dvcmQ6").await {
                 return false;
             }
-            let Some(p) = prompt(rd).await else {
+            let Some(p) = prompt(rd, wait_for(srv, st)).await else {
                 return false;
             };
             if p == "*" {
@@ -570,6 +762,12 @@ async fn auth<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             say(wr, "454 4.7.0 temporary authentication failure").await
         }
     }
+}
+
+/// Does the login still exist, with its account enabled?
+async fn login_active(srv: &Server, cred: &Cred) -> bool {
+    let (s2, id) = (srv.clone(), cred.id);
+    blocking(move || s2.store.smtp_login_active(id).unwrap_or(false)).await
 }
 
 fn domain_ready(srv: &Server, from: &str) -> bool {
@@ -621,6 +819,11 @@ async fn mail<W: AsyncWrite + Unpin>(srv: &Server, wr: &mut W, st: &mut Sess, ar
         )
         .await;
     }
+    // A login deleted or disabled while this connection was open stops here, not whenever the client hangs up.
+    if !login_active(srv, &cred).await {
+        say(wr, "421 4.7.0 this login is no longer valid, closing").await;
+        return false;
+    }
     // The pinned address may be an alias: if it was deleted or now delivers elsewhere, say so here rather than queue mail the send worker would refuse.
     let (s2, acct, pinned) = (srv.clone(), cred.acct, cred.from.clone());
     if !blocking(move || s2.store.can_send_as(acct, &pinned)).await {
@@ -670,26 +873,45 @@ async fn data<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     if st.rcpts.is_empty() {
         return say(wr, "554 5.5.1 no valid recipients").await;
     }
-    let (s2, id) = (srv.clone(), cred.id);
-    match blocking(move || s2.store.smtp_sent_last_hour(id)).await {
-        Ok(n) if n >= cred.per_hour => {
-            return say(
-                wr,
-                "450 4.7.1 too many messages this hour for this login, try later",
-            )
-            .await;
-        }
-        Ok(_) => {}
-        Err(_) => return say(wr, "451 4.3.0 try again later").await,
+    if !login_active(srv, &cred).await {
+        say(wr, "421 4.7.0 this login is no longer valid, closing").await;
+        return false;
     }
+    // Memory first: only as many transfers at once as the budget holds; the rest retry.
+    let kib = (srv.max_message / 1024 + 1) as u32;
+    let Ok(_memory) = srv.data_budget.clone().try_acquire_many_owned(kib) else {
+        return say(
+            wr,
+            "451 4.3.2 busy receiving other messages, try again shortly",
+        )
+        .await;
+    };
+    let (s2, id) = (srv.clone(), cred.id);
+    let sent = match blocking(move || s2.store.smtp_sent_last_hour(id)).await {
+        Ok(n) => n,
+        Err(_) => return say(wr, "451 4.3.0 try again later").await,
+    };
+    // Held until the message is queued: transfers still in progress count against the hourly cap too.
+    let Some(_slot) = reserve(srv, &cred, sent) else {
+        return say(
+            wr,
+            "450 4.7.1 too many messages this hour for this login, try later",
+        )
+        .await;
+    };
     if !say(wr, "354 end data with <CR><LF>.<CR><LF>").await {
         return false;
     }
     let max = srv.max_message;
+    let deadline = Instant::now() + srv.timeouts.data_total;
     let mut body: Vec<u8> = Vec::new();
     loop {
         let room = (max + 3).saturating_sub(body.len()).max(8);
-        let line = match timeout(IDLE, read_line(rd, room)).await {
+        let wait = srv
+            .timeouts
+            .idle
+            .min(deadline.saturating_duration_since(Instant::now()));
+        let line = match timeout(wait, read_line(rd, room)).await {
             Ok(Ok(Line::Ok(l))) => l,
             Ok(Ok(Line::TooLong)) => {
                 say(wr, "552 5.3.4 message too large").await;
@@ -777,13 +999,13 @@ mod tests {
         vault
             .put(&store, &wizard::server_token_name("d1.org"), "server-token")
             .unwrap();
-        let srv = Server {
+        let mut srv = Server::new(
             store,
             vault,
-            limiter: Arc::new(Limiter::default()),
-            notify: Arc::new(Notify::new()),
-            max_message: 100_000,
-        };
+            Arc::new(Limiter::default()),
+            Arc::new(Notify::new()),
+        );
+        srv.max_message = 100_000;
         Env {
             _dir: dir,
             srv,
@@ -829,6 +1051,10 @@ mod tests {
         }
         async fn raw(&mut self, text: &str) {
             self.wr.write_all(text.as_bytes()).await.unwrap();
+        }
+        /// Like `raw`, but a server that already hung up (after telling us why) is not an error.
+        async fn try_raw(&mut self, text: &str) {
+            let _ = self.wr.write_all(text.as_bytes()).await;
         }
         async fn cmd(&mut self, text: &str) -> String {
             self.raw(&format!("{text}\r\n")).await;
@@ -1186,6 +1412,297 @@ mod tests {
         );
         assert!(c.cmd("STARTTLS").await.starts_with("502"));
         assert!(c.cmd("VRFY uma").await.starts_with("502"));
+    }
+
+    #[tokio::test]
+    async fn a_login_deleted_or_disabled_mid_connection_is_cut_off() {
+        let e = setup();
+        let s = &e.srv.store;
+        let pw = s
+            .smtp_credential_create("seafile", "uma@d1.org", "", 100)
+            .unwrap();
+        let mut c = connect(&e.srv);
+        assert!(c.login("seafile", &pw).await.starts_with("235"));
+        assert!(c.cmd("MAIL FROM:<uma@d1.org>").await.starts_with("250"));
+        c.cmd("RSET").await;
+        let id = s.smtp_credential_for_login("seafile").unwrap().unwrap().id;
+        s.smtp_credential_delete(id).unwrap();
+        assert!(
+            c.cmd("MAIL FROM:<uma@d1.org>")
+                .await
+                .starts_with("421 4.7.0")
+        );
+        assert!(c.closed().await);
+        // the account disabled between RCPT and DATA
+        let pw = s
+            .smtp_credential_create("seafile2", "uma@d1.org", "", 100)
+            .unwrap();
+        let mut c = connect(&e.srv);
+        assert!(c.login("seafile2", &pw).await.starts_with("235"));
+        c.cmd("MAIL FROM:<uma@d1.org>").await;
+        c.cmd("RCPT TO:<bob@example.com>").await;
+        s.set_enabled("uma@d1.org", false).unwrap();
+        assert!(c.cmd("DATA").await.starts_with("421 4.7.0"));
+        assert!(c.closed().await);
+        assert_eq!(submissions(&e), 0);
+    }
+
+    /// Next reply if one arrives within `ms`, else None (the server is still waiting).
+    async fn reply_within(c: &mut Client, ms: u64) -> Option<String> {
+        timeout(Duration::from_millis(ms), c.reply()).await.ok()
+    }
+
+    #[tokio::test]
+    async fn time_limits_hold_even_against_a_client_that_keeps_talking() {
+        let mut e = setup();
+        let pw = e
+            .srv
+            .store
+            .smtp_credential_create("seafile", "uma@d1.org", "", 100)
+            .unwrap();
+        // silence: the idle limit
+        e.srv.timeouts = Timeouts {
+            idle: Duration::from_millis(300),
+            pre_auth: Duration::from_secs(30),
+            data_total: Duration::from_secs(30),
+            session_max: Duration::from_secs(30),
+        };
+        let mut c = connect(&e.srv);
+        c.reply().await;
+        assert!(c.reply().await.starts_with("421 4.4.2"));
+        assert!(c.closed().await);
+        // a client that never logs in cannot hold the connection by sending a harmless command every 100 ms
+        e.srv.timeouts = Timeouts {
+            idle: Duration::from_millis(400),
+            pre_auth: Duration::from_millis(700),
+            data_total: Duration::from_secs(30),
+            session_max: Duration::from_secs(30),
+        };
+        let mut c = connect(&e.srv);
+        c.reply().await;
+        let started = std::time::Instant::now();
+        let mut cut = false;
+        for _ in 0..40 {
+            c.try_raw("NOOP\r\n").await;
+            let r = c.reply().await;
+            if r.starts_with("421") {
+                cut = true;
+                break;
+            }
+            assert!(r.starts_with("250"), "{r}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            cut && started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        // a message transfer has its own total limit, however steadily the lines arrive
+        e.srv.timeouts = Timeouts {
+            idle: Duration::from_millis(400),
+            pre_auth: Duration::from_secs(30),
+            data_total: Duration::from_millis(900),
+            session_max: Duration::from_secs(60),
+        };
+        let mut c = connect(&e.srv);
+        assert!(c.login("seafile", &pw).await.starts_with("235"));
+        c.cmd("MAIL FROM:<uma@d1.org>").await;
+        c.cmd("RCPT TO:<bob@example.com>").await;
+        assert!(c.cmd("DATA").await.starts_with("354"));
+        let mut cut = None;
+        for _ in 0..40 {
+            c.try_raw("X-Filler: x\r\n").await;
+            if let Some(r) = reply_within(&mut c, 100).await {
+                cut = Some(r);
+                break;
+            }
+        }
+        assert!(
+            cut.is_some_and(|r| r.starts_with("421")),
+            "the transfer is cut off"
+        );
+        assert_eq!(submissions(&e), 0);
+        // a logged-in client is held to the session limit
+        e.srv.timeouts = Timeouts {
+            idle: Duration::from_millis(400),
+            pre_auth: Duration::from_secs(30),
+            data_total: Duration::from_secs(30),
+            session_max: Duration::from_secs(3),
+        };
+        let mut c = connect(&e.srv);
+        assert!(c.login("seafile", &pw).await.starts_with("235"));
+        let mut cut = false;
+        for _ in 0..100 {
+            c.try_raw("NOOP\r\n").await;
+            if c.reply().await.starts_with("421") {
+                cut = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            cut,
+            "even a busy, logged-in connection ends at the session limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn transfers_in_progress_count_against_the_hourly_cap() {
+        let e = setup();
+        let pw = e
+            .srv
+            .store
+            .smtp_credential_create("seafile", "uma@d1.org", "", 1)
+            .unwrap();
+        let mut a = connect(&e.srv);
+        let mut b = connect(&e.srv);
+        for c in [&mut a, &mut b] {
+            assert!(c.login("seafile", &pw).await.starts_with("235"));
+            c.cmd("MAIL FROM:<uma@d1.org>").await;
+            c.cmd("RCPT TO:<bob@example.com>").await;
+        }
+        assert!(
+            a.cmd("DATA").await.starts_with("354"),
+            "the first transfer starts"
+        );
+        assert!(
+            b.cmd("DATA").await.starts_with("450"),
+            "nothing is logged yet, but the one in flight already uses the cap"
+        );
+        a.raw(&msg("uma@d1.org", "bob@example.com", "one")).await;
+        assert!(a.reply().await.starts_with("250"));
+        assert!(b.cmd("DATA").await.starts_with("450"));
+        assert_eq!(submissions(&e), 1);
+    }
+
+    #[tokio::test]
+    async fn message_memory_is_budgeted_across_connections() {
+        let mut e = setup();
+        e.srv.data_budget = Arc::new(Semaphore::new(100_000 / 1024 + 1)); // room for one message at a time
+        let pw = e
+            .srv
+            .store
+            .smtp_credential_create("seafile", "uma@d1.org", "", 100)
+            .unwrap();
+        let mut a = connect(&e.srv);
+        let mut b = connect(&e.srv);
+        for c in [&mut a, &mut b] {
+            assert!(c.login("seafile", &pw).await.starts_with("235"));
+            c.cmd("MAIL FROM:<uma@d1.org>").await;
+            c.cmd("RCPT TO:<bob@example.com>").await;
+        }
+        assert!(a.cmd("DATA").await.starts_with("354"));
+        assert!(
+            b.cmd("DATA").await.starts_with("451 4.3.2"),
+            "no memory left: try again shortly"
+        );
+        a.raw(&msg("uma@d1.org", "bob@example.com", "one")).await;
+        assert!(a.reply().await.starts_with("250"));
+        assert!(
+            b.cmd("DATA").await.starts_with("354"),
+            "the memory came back"
+        );
+        b.raw(&msg("uma@d1.org", "bob@example.com", "two")).await;
+        assert!(b.reply().await.starts_with("250"));
+        assert_eq!(submissions(&e), 2);
+    }
+
+    async fn dial(addr: SocketAddr) -> BufReader<tokio::net::TcpStream> {
+        BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap())
+    }
+
+    async fn first_line(s: &mut BufReader<tokio::net::TcpStream>) -> String {
+        let mut l = String::new();
+        timeout(Duration::from_secs(5), s.read_line(&mut l))
+            .await
+            .expect("no greeting")
+            .unwrap();
+        l.trim_end().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_listener_limits_connections_per_address_and_in_total() {
+        let e = setup();
+        // per address: a third connection from 127.0.0.1 is refused until one closes
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(accept_loop(
+            l,
+            e.srv.clone(),
+            Arc::new(Semaphore::new(10)),
+            Arc::new(Peers::default()),
+            2,
+        ));
+        let mut a = dial(addr).await;
+        let mut b = dial(addr).await;
+        assert!(first_line(&mut a).await.starts_with("220"));
+        assert!(first_line(&mut b).await.starts_with("220"));
+        a.get_mut().write_all(b"NOOP\r\n").await.unwrap();
+        assert!(
+            first_line(&mut a).await.starts_with("250"),
+            "a real TCP session works"
+        );
+        let mut third = dial(addr).await;
+        assert!(first_line(&mut third).await.starts_with("421 4.7.0"));
+        drop((a, third));
+        let mut again = None;
+        for _ in 0..40 {
+            let mut c = dial(addr).await;
+            let l = first_line(&mut c).await;
+            if l.starts_with("220") {
+                again = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            again.is_some(),
+            "a slot comes back when a connection closes"
+        );
+        // in total: the connection beyond the permits is told to come back later
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(accept_loop(
+            l,
+            e.srv.clone(),
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Peers::default()),
+            10,
+        ));
+        let mut held = vec![dial(addr).await, dial(addr).await];
+        for h in &mut held {
+            assert!(first_line(h).await.starts_with("220"));
+        }
+        let mut over = dial(addr).await;
+        assert!(first_line(&mut over).await.starts_with("421 4.3.2"));
+    }
+
+    #[tokio::test]
+    async fn a_listener_waits_for_its_address_to_come_up() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let waiting = tokio::spawn(bind_retrying(addr, Duration::from_millis(50)));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !waiting.is_finished(),
+            "still retrying while the address is taken"
+        );
+        drop(occupied);
+        let l = timeout(Duration::from_secs(3), waiting)
+            .await
+            .expect("it binds once the address is free")
+            .unwrap();
+        assert_eq!(l.local_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn a_firewall_hint_is_given_for_non_loopback_addresses_only() {
+        assert!(reach_hint("127.0.0.1:2525".parse().unwrap()).is_none());
+        let h = reach_hint("172.18.0.1:2525".parse().unwrap()).unwrap();
+        assert!(
+            h.contains("ufw allow from") && h.contains("172.18.0.1") && h.contains("2525"),
+            "{h}"
+        );
     }
 
     #[test]

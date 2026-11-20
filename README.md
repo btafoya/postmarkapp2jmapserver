@@ -78,7 +78,7 @@ Environment only (the unit reads `/etc/postmark2jmap.env`, mode 600). See [`depl
 | `P2J_PUBLIC_URL` | Public `https://` address of this server. **Required** |
 | `P2J_DATA` | Data directory (default `data`; the unit sets `/var/lib/postmark2jmap`) |
 | `P2J_LISTEN` | Listen address (default `127.0.0.1:8080`) |
-| `P2J_SMTP_LISTEN` | Optional. `ADDR:PORT[,ADDR:PORT...]` (conventionally port 2525) for SMTP submission by apps on this host (Docker stacks, local processes); loopback, private and link-local addresses only. Logins are made on `/ui/smtp`; see `DESIGN-smtp-submission.md` |
+| `P2J_SMTP_LISTEN` | Optional. `ADDR:PORT[,ADDR:PORT...]` (conventionally port 2525) for SMTP submission by apps on this host (Docker stacks, local processes); loopback, private and link-local addresses only. Logins are made on `/ui/smtp`; containers need the host firewall to allow their subnet to that port and should each use their own compose network (see `DESIGN-smtp-submission.md`) |
 | `P2J_KEY_FILE` | Key for encrypting stored integration tokens (the unit passes it as a systemd credential; create with `keygen <path>`) |
 | `P2J_MIN_FREE_MB` | Refuse inbound mail (so Postmark retries) below this free disk (default 100) |
 | `P2J_MAX_UPLOAD_MB` | Upload size cap |

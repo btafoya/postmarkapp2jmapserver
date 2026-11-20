@@ -235,7 +235,7 @@ async fn run() -> store::Result<()> {
             // SMTP submission for local apps: off unless P2J_SMTP_LISTEN names local addresses; a bad value stops the start rather than listening somewhere unintended.
             if let Ok(list) = env::var("P2J_SMTP_LISTEN") {
                 let addrs = smtp::parse_listen(&list).map_err(|e| format!("P2J_SMTP_LISTEN: {e}"))?;
-                tokio::spawn(smtp::run(smtp::Server { store: store.clone(), vault: vault.clone(), limiter: j.limiter.clone(), notify: j.notify.clone(), max_message: outbound::MAX_MESSAGE }, addrs));
+                tokio::spawn(smtp::run(smtp::Server::new(store.clone(), vault.clone(), j.limiter.clone(), j.notify.clone()), addrs));
             }
             // Setup runs that were waiting on DNS are retried every five minutes.
             tokio::spawn({
