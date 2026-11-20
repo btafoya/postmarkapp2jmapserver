@@ -745,7 +745,9 @@ impl crate::store::Store {
         if parts.is_empty() || (self.imip_auth_required() && !authentic) {
             return Ok(0);
         }
-        let Some(sender) = msg.from().and_then(|a| a.first()).and_then(|a| a.address()).map(str::to_lowercase) else { return Ok(0) };
+        // Exactly one From header with exactly one address: with more, the DKIM verdict could be about a different author than the one used here.
+        let from_headers = msg.headers().iter().filter(|h| matches!(h.name(), mail_parser::HeaderName::From)).count();
+        let Some(sender) = msg.from().filter(|a| from_headers == 1 && a.iter().count() == 1).and_then(|a| a.first()).and_then(|a| a.address()).map(str::to_lowercase) else { return Ok(0) };
         let me: Vec<String> = self.sendable(acct)?.into_iter().map(|a| a.to_lowercase()).collect();
         let mut changed = 0;
         for part in parts {
@@ -1264,6 +1266,21 @@ mod inbound_tests {
         create(&s2, a2, &cal2, ev0.clone());
         let ics = reply_ics(&ev0, "ann@example.org", "accepted", None, 0, None).replace("METHOD:REPLY\r\n", "");
         assert_eq!(s2.process_itip(a2, &mail("ann@example.org", &ics, Some("REPLY")), true).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_message_with_more_than_one_author_is_not_acted_on() {
+        let (_d, s, a, cal) = setup();
+        let ev0 = base("evt-1", "bob@example.com");
+        create(&s, a, &cal, ev0.clone());
+        let ics = reply_ics(&ev0, "ann@example.org", "accepted", None, 0, None);
+        let good = String::from_utf8(mail("ann@example.org", &ics, None)).unwrap();
+        let two_addresses = good.replacen("From: ", "From: mallory@evil.example, ", 1);
+        let two_headers = format!("From: mallory@evil.example\r\n{good}");
+        for (label, raw) in [("two addresses", two_addresses), ("two headers", two_headers)] {
+            assert_eq!(s.process_itip(a, raw.as_bytes(), true).unwrap(), 0, "{label}");
+        }
+        assert_eq!(s.process_itip(a, good.as_bytes(), true).unwrap(), 1);
     }
 
     #[test]
