@@ -201,7 +201,7 @@ fn import_one(s: &Store, acct: u32, o: &Value, boxes: &HashSet<u64>) -> Result<m
     if s.quota(acct).map_err(server)?.is_some_and(|q| s.used_bytes(acct).unwrap_or(0) + bytes.len() as u64 > q) {
         return Err(json!({"type": "overQuota"}));
     }
-    let id = mail::deliver(s, mail::Delivery { acct, raw: &bytes, mailbox_ids, received_at: received, spam_score: None, keywords, dedupe: None })
+    let id = mail::deliver(s, mail::Delivery { acct, raw: &bytes, mailbox_ids, received_at: received, spam_score: None, keywords, new_mail: false, dedupe: None })
         .map_err(|_| json!({"type": "invalidEmail", "description": "not a parseable message"}))?
         .ok_or_else(|| json!({"type": "serverFail"}))?;
     mail::email(s, acct, id).map_err(server)?.ok_or_else(|| json!({"type": "serverFail"}))

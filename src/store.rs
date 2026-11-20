@@ -17,6 +17,8 @@ pub const TY_THREAD: u8 = 3;
 pub const TY_SUBM: u8 = 4;
 pub const TY_SIEVE: u8 = 5;
 pub const TY_VACATION: u8 = 6;
+/// RFC 8621 §1.5 EmailDelivery: moves only when new mail lands in the inbox or a custom folder, never for spam, drafts, sent copies or imports.
+pub const TY_DELIVERY: u8 = 7;
 pub const K_ACCOUNT: u8 = 0; // counter only
 
 #[derive(Clone, Debug)]
@@ -115,6 +117,11 @@ CREATE TABLE IF NOT EXISTS quotas (account_id INTEGER PRIMARY KEY, bytes INTEGER
 -- Full-text index over subject, body text and people, keyed by emails.rowid. `acct` holds a token like a7 so a search is scoped to one account inside the index. Contentless: it stores tokens only (rebuild with `reindex`).
 CREATE VIRTUAL TABLE IF NOT EXISTS email_fts USING fts5(acct, subject, body, addrs, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS email_fts_delete AFTER DELETE ON emails BEGIN DELETE FROM email_fts WHERE rowid=old.rowid; END;
+-- JMAP PushSubscriptions: an HTTPS endpoint (a relay) that is sent StateChange messages once the client has proven it received the verification code.
+CREATE TABLE IF NOT EXISTS push_subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, device_client_id TEXT NOT NULL, url TEXT NOT NULL,
+  verification_code TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0, verify_sent INTEGER NOT NULL DEFAULT 0, verify_attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL, types TEXT, last_states TEXT NOT NULL DEFAULT '{}', failures INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS push_by_account ON push_subscriptions (account_id);
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auto_sent (account_id INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS auto_sent_recent ON auto_sent (account_id, kind, at);
@@ -172,6 +179,11 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), events: tokio::sync::broadcast::channel(256).0 })
+    }
+
+    /// Wake the push worker (account 0 stands for "look for pending work", which no real account has).
+    pub fn wake_push(&self) {
+        let _ = self.events.send(0);
     }
 
     /// Hear about every committed change, as the account id it touched.

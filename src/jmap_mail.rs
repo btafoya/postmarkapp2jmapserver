@@ -750,6 +750,8 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "SieveScript/query" => crate::jmap_sieve::query(s, acct, args),
         "SieveScript/validate" => crate::jmap_sieve::validate(s, acct, args),
         "SieveScript/changes" => changes(s, acct, crate::store::TY_SIEVE, 'x', args),
+        "PushSubscription/get" => crate::push::sub_get(s, acct, args),
+        "PushSubscription/set" => crate::push::sub_set(s, acct, args),
         "VacationResponse/get" => crate::jmap_sieve::vacation_get(s, acct, args),
         "VacationResponse/set" => crate::jmap_sieve::vacation_set(s, acct, args),
         _ => Err(MErr("unknownMethod", format!("unknown method {name}"))),

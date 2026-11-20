@@ -35,6 +35,9 @@ pub struct Delivery<'a> {
     pub received_at: i64,
     pub spam_score: Option<f64>,
     pub keywords: Vec<String>,
+    /// Mail arriving from outside (an inbound message, a bounce notice) as opposed to something the user did (a draft, an import, a sent copy).
+    /// Only this raises the EmailDelivery state that push notifications follow.
+    pub new_mail: bool,
     /// Checked and recorded in the same transaction as the message, so a retry can never duplicate it.
     pub dedupe: Option<Vec<u8>>,
 }
@@ -129,9 +132,16 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
         )?;
         let rowid = t.tx.last_insert_rowid();
         t.tx.execute("INSERT INTO email_fts(rowid, acct, subject, body, addrs) VALUES (?,?,?,?,?)", params![rowid, format!("a{}", d.acct), msg.subject().unwrap_or_default(), body, people])?;
+        let mut notify = false;
         for m in &d.mailbox_ids {
             t.tx.execute("INSERT OR IGNORE INTO email_mailboxes VALUES (?,?,?,?)", params![d.acct, *m as i64, d.received_at, id as i64])?;
             t.change(d.acct, TY_MAILBOX, *m, Kind::Updated); // counts changed
+            // The inbox and the user's own folders announce new mail; Junk, Quarantine, Trash, Drafts and Sent never do.
+            let role: Option<String> = t.tx.query_row("SELECT role FROM mailboxes WHERE account_id=? AND id=?", params![d.acct, *m as i64], |r| r.get(0))?;
+            notify |= role.is_none() || role.as_deref() == Some("inbox");
+        }
+        if d.new_mail && notify {
+            t.change(d.acct, TY_DELIVERY, id, Kind::Created);
         }
         for k in &d.keywords {
             t.tx.execute("INSERT OR IGNORE INTO email_keywords VALUES (?,?,?)", params![d.acct, id as i64, k])?;

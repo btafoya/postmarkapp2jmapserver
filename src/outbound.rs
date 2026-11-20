@@ -146,7 +146,7 @@ pub fn create_draft(s: &Store, acct: u32, o: &Value) -> Result<Value, Value> {
         Some(k) => k.iter().filter(|(_, v)| *v == &json!(true)).map(|(k, _)| k.to_lowercase()).collect(),
         None => vec!["$draft".into()],
     };
-    let eid = mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_ids: vec![mailbox], received_at, spam_score: None, keywords: kws, dedupe: None })
+    let eid = mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_ids: vec![mailbox], received_at, spam_score: None, keywords: kws, new_mail: false, dedupe: None })
         .map_err(|e| json!({"type": "serverFail", "description": e.to_string()}))?
         .ok_or_else(|| json!({"type": "serverFail"}))?;
     let m = mail::email(s, acct, eid).ok().flatten().ok_or_else(|| json!({"type": "serverFail"}))?;
@@ -437,7 +437,7 @@ fn enqueue(s: &Store, acct: u32, eid: u64, thread_id: u64, from: &str, prepared:
 pub fn queue_auto(s: &Store, acct: u32, raw: &[u8], from: &str, to: &str) -> StoreResult<()> {
     let prepared = build_payload(raw, from, Some(vec![to.to_string()])).map_err(|(_, m)| m)?;
     let sent = s.mailbox_by_role(acct, "sent")?.ok_or("no Sent mailbox")?;
-    let eid = mail::deliver(s, mail::Delivery { acct, raw, mailbox_ids: vec![sent.id], received_at: now(), spam_score: None, keywords: vec!["$seen".into()], dedupe: None })?.ok_or("not stored")?;
+    let eid = mail::deliver(s, mail::Delivery { acct, raw, mailbox_ids: vec![sent.id], received_at: now(), spam_score: None, keywords: vec!["$seen".into()], new_mail: false, dedupe: None })?.ok_or("not stored")?;
     let m = mail::email(s, acct, eid)?.ok_or("stored message vanished")?;
     enqueue(s, acct, eid, m.thread_id, from, &prepared)?;
     Ok(())
@@ -652,7 +652,7 @@ fn send_failure_notice(s: &Store, acct: u32, sid: u64, dedupe: &str, reason: &st
         .text_body(format!("Your message \"{subject}\" to {} could not be delivered.\n\nReason: {reason}\n", to.join(", ")))
         .write_to_vec()?;
     let inbox = s.mailbox_by_role(acct, "inbox")?.ok_or("no inbox")?;
-    mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_ids: vec![inbox.id], received_at: now(), spam_score: None, keywords: vec![], dedupe: Some(hash(&["dsn", dedupe, &email])) })?;
+    mail::deliver(s, mail::Delivery { acct, raw: &raw, mailbox_ids: vec![inbox.id], received_at: now(), spam_score: None, keywords: vec![], new_mail: true, dedupe: Some(hash(&["dsn", dedupe, &email])) })?;
     Ok(())
 }
 

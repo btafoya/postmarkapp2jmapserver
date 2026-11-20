@@ -11,6 +11,7 @@ mod jmap_mailbox;
 mod mail;
 mod oauth;
 mod pm_admin;
+mod push;
 mod outbound;
 mod secrets;
 mod store;
@@ -151,6 +152,7 @@ async fn run() -> store::Result<()> {
                 pm_base: env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| pm_admin::DEFAULT_BASE.into()),
                 hook_auth: var("P2J_INBOUND_AUTH")?,
             };
+            tokio::spawn(push::run(store.clone(), push::Pusher::new()));
             let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify).with_vault(secrets::Vault::from_env()?);
             let j = j.with_integrations(integrations);
             // Setup runs that were waiting on DNS are retried every five minutes.

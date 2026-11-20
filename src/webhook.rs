@@ -130,6 +130,7 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
                 received_at: now,
                 spam_score: spam,
                 keywords,
+                new_mail: true,
                 dedupe: Some(key),
             })?;
         }

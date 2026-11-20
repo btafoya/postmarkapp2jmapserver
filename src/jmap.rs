@@ -247,7 +247,7 @@ fn run(s: &Store, acct: u32, calls: &[Value]) -> Vec<Value> {
         let (name, args, cid) = (c[0].as_str().unwrap_or(""), &c[1], c[2].clone());
         let out = resolve_refs(args, &done, &mut budget).and_then(|mut a| {
             substitute(&mut a, &created_ids);
-            if name != "Core/echo" && a["accountId"].as_str() != Some(&account_id(acct)) {
+            if name != "Core/echo" && !name.starts_with("PushSubscription/") && a["accountId"].as_str() != Some(&account_id(acct)) {
                 return Err(MErr("accountNotFound", "unknown accountId".into()));
             }
             call(s, acct, name, &a)
@@ -431,7 +431,7 @@ mod tests {
         let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
         let (tok, eve) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
         let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
-        mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
+        mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap();
         let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
         let acc = account_id(a);
 
@@ -703,7 +703,7 @@ mod tests {
         let (tok, eve_tok) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
         let deliver = |acct: u32| {
             let inbox = store.mailbox_by_role(acct, "inbox").unwrap().unwrap().id;
-            mail::deliver(&store, mail::Delivery { acct, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
+            mail::deliver(&store, mail::Delivery { acct, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap();
         };
         let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
         let open = |token: Option<&str>, query: &str| {
@@ -752,7 +752,7 @@ mod tests {
             async move {
                 for _ in 0..8 {
                     let inbox = store.mailbox_by_role(b, "inbox").unwrap().unwrap().id;
-                    mail::deliver(&store, mail::Delivery { acct: b, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
+                    mail::deliver(&store, mail::Delivery { acct: b, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap();
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
             }
@@ -786,7 +786,7 @@ mod tests {
         let a = store.create_account("bob@example.com").unwrap();
         let tok = store.create_token(a).unwrap();
         let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
-        let put = |raw: String| format!("e{:x}", mail::deliver(&store, mail::Delivery { acct: a, raw: raw.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap().unwrap());
+        let put = |raw: String| format!("e{:x}", mail::deliver(&store, mail::Delivery { acct: a, raw: raw.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap().unwrap());
         // the word is far past the 255-character preview
         let deep = put(format!("From: a@x.org\r\nTo: bob@example.com\r\nSubject: Quarterly report\r\n\r\n{}zebra crossing ahead\r\n", "lorem ipsum ".repeat(50)));
         let cafe = put("From: =?utf-8?Q?Zo=C3=AB?= <zoe@bakery.example>\r\nTo: bob@example.com\r\nSubject: =?utf-8?Q?Caf=C3=A9_menu?=\r\n\r\ncroissants & coffee\r\n".into());
@@ -809,7 +809,7 @@ mod tests {
         let eve = store.create_account("eve@example.com").unwrap();
         let eve_tok = store.create_token(eve).unwrap();
         let eve_inbox = store.mailbox_by_role(eve, "inbox").unwrap().unwrap().id;
-        let eve_mail = format!("e{:x}", mail::deliver(&store, mail::Delivery { acct: eve, raw: b"From: a@x.org\r\nTo: eve@example.com\r\nSubject: Zebra facts\r\n\r\nzebra stripes and a secret\r\n", mailbox_ids: vec![eve_inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap().unwrap());
+        let eve_mail = format!("e{:x}", mail::deliver(&store, mail::Delivery { acct: eve, raw: b"From: a@x.org\r\nTo: eve@example.com\r\nSubject: Zebra facts\r\n\r\nzebra stripes and a secret\r\n", mailbox_ids: vec![eve_inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap().unwrap());
         let eve_find = |f: Value| {
             let (app, tok, acc) = (app.clone(), eve_tok.clone(), account_id(eve));
             async move { rpc(&app, &tok, json!([["Email/query", {"accountId": acc, "filter": f}, "q"]])).await[0][1]["ids"].clone() }
@@ -867,7 +867,7 @@ mod tests {
         let a = store.create_account("bob@example.com").unwrap();
         let tok = store.create_token(a).unwrap();
         let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
-        let put = |raw: &str| mail::deliver(&store, mail::Delivery { acct: a, raw: raw.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap().unwrap();
+        let put = |raw: &str| mail::deliver(&store, mail::Delivery { acct: a, raw: raw.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap().unwrap();
         let hit = put("From: a@x.org\r\nTo: bob@example.com\r\nSubject: Quarterly <b>report</b> for Q3\r\n\r\nThe REPORT is attached. Nothing else & more.\r\n");
         let miss = put("From: a@x.org\r\nTo: bob@example.com\r\nSubject: Lunch\r\n\r\nSee you at noon.\r\n");
         let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
@@ -938,7 +938,7 @@ mod tests {
         // quota: no object while unlimited; with a limit it reports the bytes the account holds
         let r = rpc(&app, &tok, json!([["Quota/get", {"accountId": acc, "ids": null}, "q"]])).await;
         assert_eq!(r[0][1]["list"], json!([]));
-        let m = mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap().unwrap();
+        let m = mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap().unwrap();
         let size = mail::email(&store, a, m).unwrap().unwrap().size as u64;
         store.set_quota("bob@example.com", Some(1 << 20)).unwrap();
         let r = rpc(&app, &tok, json!([["Quota/get", {"accountId": acc, "ids": ["storage", "other"]}, "q"]])).await;
