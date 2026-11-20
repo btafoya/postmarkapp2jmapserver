@@ -1149,7 +1149,7 @@ mod tests {
         for i in 4..9 {
             assert_eq!(r[i][1]["type"], "accountNotSupportedByMethod", "{}", r[i][1]);
         }
-        assert_eq!(r[9][1]["type"], "accountNotSupportedByMethod"); // writing mail needs the next slice
+        assert_eq!((r[9][1]["notUpdated"][&shared_id]["type"].clone(), r[9][1]["notDestroyed"][&shared_id]["type"].clone()), (json!("forbidden"), json!("forbidden"))); // a read-only share changes nothing
         let m = &r[10][1];
         assert_eq!((m["notCreated"]["n"]["type"].clone(), m["notDestroyed"][&team]["type"].clone(), m["notDestroyed"][&inbox_id]["type"].clone(), m["notUpdated"][&team]["type"].clone(), m["notUpdated"][&inbox_id]["type"].clone()),
             (json!("forbidden"), json!("forbidden"), json!("notFound"), json!("invalidProperties"), json!("notFound")));
@@ -1198,6 +1198,106 @@ mod tests {
         assert!(denied(&call(&at, all_calls(&b)).await));
         let left: i64 = store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM mailbox_shares", [], |r| r.get(0))?)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_mail_can_be_changed_only_as_far_as_the_rights_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (bob, ann, eve) = (store.create_account("bob@example.com").unwrap(), store.create_account("ann@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
+        let (bt, at, et) = (store.create_token(bob).unwrap(), store.create_token(ann).unwrap(), store.create_token(eve).unwrap());
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let b = account_id(bob);
+        let call = |tok: &String, calls: Value| { let (app, tok) = (app.clone(), tok.clone()); async move { rpc(&app, &tok, calls).await } };
+        let ann_pid = call(&bt, json!([["Principal/query", {"accountId": b, "filter": {"email": "ann@example.com"}}, "q"]])).await[0][1]["ids"][0].as_str().unwrap().to_string();
+
+        // Team: she may read and mark read; Work: read, add, remove, keywords; Locked: read only; the inbox is private
+        let r = call(&bt, json!([["Mailbox/set", {"accountId": b, "create": {"t": {"name": "Team"}, "w": {"name": "Work"}, "l": {"name": "Locked"}}}, "m"]])).await;
+        let mb = |k: &str| r[0][1]["created"][k]["id"].as_str().unwrap().to_string();
+        let (team, work, locked) = (mb("t"), mb("w"), mb("l"));
+        let inbox = id('m', store.mailbox_by_role(bob, "inbox").unwrap().unwrap().id);
+        let grant = call(&bt, json!([["Mailbox/set", {"accountId": b, "update": {
+            team.clone(): {"shareWith": {ann_pid.clone(): {"mayReadItems": true, "maySetSeen": true}}},
+            work.clone(): {"shareWith": {ann_pid.clone(): {"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "maySetKeywords": true}}},
+            locked.clone(): {"shareWith": {ann_pid.clone(): {"mayReadItems": true}}}}}, "s"]])).await;
+        assert!(grant[0][1]["notUpdated"].is_null(), "{}", grant[0][1]);
+        let put = |subject: &str, boxes: &[&String]| {
+            let raw = format!("From: x@x.org\r\nTo: bob@example.com\r\nSubject: {subject}\r\nMessage-ID: <{subject}@x.org>\r\n\r\nbody of {subject}\r\n");
+            let n = mail::deliver(&store, mail::Delivery { acct: bob, raw: raw.as_bytes(), mailbox_ids: boxes.iter().map(|m| parse_id('m', m).unwrap()).collect(), received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap().unwrap();
+            id('e', n)
+        };
+        let (t1, t2, w1, w2, w3, l1, p1, hid) = (put("t1", &[&team]), put("t2", &[&team]), put("w1", &[&work]), put("w2", &[&work]), put("w3", &[&work]), put("l1", &[&locked]), put("p1", &[&inbox]), put("hid", &[&work, &inbox]));
+        let set = |tok: &String, acc: &str, patch: Value| { let c = call(tok, json!([["Email/set", {"accountId": acc, "update": patch}, "s"]])); async move { let r = c.await; (r[0][1]["updated"].clone(), r[0][1]["notUpdated"].clone(), r[0].clone()) } };
+        let ty = |nu: &Value, k: &String| nu[k]["type"].as_str().unwrap_or("-").to_string();
+
+        // keywords follow the keyword rights of every mailbox the message is in
+        let (up, nu, _) = set(&at, &b, json!({t1.clone(): {"keywords/$seen": true}})).await;
+        assert!(up[&t1].is_null() && nu.as_object().is_none_or(|m| m.is_empty()), "{up} {nu}"); // Team allows $seen
+        let (_, nu, _) = set(&at, &b, json!({t2.clone(): {"keywords/$flagged": true}, l1.clone(): {"keywords/$seen": true}, w1.clone(): {"keywords/$seen": true}})).await;
+        assert_eq!((ty(&nu, &t2), ty(&nu, &l1), ty(&nu, &w1)), ("forbidden".into(), "forbidden".into(), "forbidden".into())); // keywords not allowed in Team; nothing in Locked; Work has no maySetSeen
+        let (up, nu, _) = set(&at, &b, json!({w1.clone(): {"keywords/$flagged": true}})).await;
+        assert!(up[&w1].is_null() && nu.as_object().is_none_or(|m| m.is_empty()), "{up} {nu}");
+        let (_, nu, _) = set(&at, &b, json!({hid.clone(): {"keywords/$flagged": true}})).await;
+        assert_eq!(ty(&nu, &hid), "forbidden"); // also in the private inbox, where she has no rights
+        // bob sees exactly those changes in his own account
+        let r = call(&bt, json!([["Email/get", {"accountId": b, "ids": [t1, t2, w1, l1], "properties": ["keywords"]}, "g"]])).await;
+        let kw = |i: &str| r[0][1]["list"].as_array().unwrap().iter().find(|x| x["id"] == i).unwrap()["keywords"].clone();
+        assert_eq!((kw(&t1), kw(&t2), kw(&w1), kw(&l1)), (json!({"$seen": true}), json!({}), json!({"$flagged": true}), json!({})));
+
+        // moving needs "add" where it goes and "remove" where it leaves
+        let (_, nu, _) = set(&at, &b, json!({
+            w2.clone(): {"mailboxIds": {team.clone(): true}},                                   // out of Work (ok) into Team (no add)
+            t2.clone(): {format!("mailboxIds/{work}"): true},                                    // into Work (ok): stays in Team, so Team's rights must... see below
+            w3.clone(): {"mailboxIds": {inbox.clone(): true}},                                   // into a mailbox she cannot see
+            hid.clone(): {"mailboxIds": {work.clone(): true}}                                    // would drop it from the private inbox
+        })).await;
+        assert_eq!((ty(&nu, &w2), ty(&nu, &w3), ty(&nu, &hid)), ("forbidden".into(), "invalidProperties".into(), "forbidden".into()));
+        let r = call(&bt, json!([["Email/get", {"accountId": b, "ids": [w2, hid], "properties": ["mailboxIds"]}, "g"]])).await;
+        assert_eq!((r[0][1]["list"][0]["mailboxIds"].clone(), r[0][1]["list"][1]["mailboxIds"].clone()), (json!({work.clone(): true}), json!({work.clone(): true, inbox.clone(): true})));
+        // a move within what she may do: add to Work, then take it out of Work again
+        let (up, nu, _) = set(&at, &b, json!({t2.clone(): {format!("mailboxIds/{work}"): true}})).await;
+        assert!(nu.as_object().is_none_or(|m| m.is_empty()) && up[&t2].is_null(), "{up} {nu}"); // Team keeps it, so she needs no right there
+        let r = call(&bt, json!([["Email/get", {"accountId": b, "ids": [t2], "properties": ["mailboxIds"]}, "g"]])).await;
+        let in_work = r[0][1]["list"][0]["mailboxIds"][&work] == true;
+        assert!(in_work, "adding to Work is allowed by her add right there");
+
+        // hidden messages do not exist for her, whatever she asks
+        let (_, nu, resp) = set(&at, &b, json!({p1.clone(): {"keywords/$seen": true}, "enonexistent": {"bogus": 1}})).await;
+        assert_eq!((ty(&nu, &p1), ty(&nu, &"enonexistent".to_string())), ("notFound".into(), "notFound".into()), "{resp}");
+        let (_, nu, _) = set(&at, &b, json!({p1.clone(): {"nonsense/path": 5}})).await;
+        assert_eq!(ty(&nu, &p1), "notFound"); // not "invalidProperties": that would confirm the message exists
+
+        // destroying needs the remove right in every mailbox the message is in
+        let r = call(&at, json!([["Email/set", {"accountId": b, "destroy": [w3, t1, hid, p1, l1, "enonexistent"]}, "d"]])).await;
+        let d = &r[0][1];
+        assert_eq!(d["destroyed"], json!([w3]));
+        assert_eq!((ty(&d["notDestroyed"], &t1), ty(&d["notDestroyed"], &hid), ty(&d["notDestroyed"], &p1), ty(&d["notDestroyed"], &l1)), ("forbidden".into(), "forbidden".into(), "notFound".into(), "forbidden".into()));
+        let r = call(&bt, json!([["Email/get", {"accountId": b, "ids": [w3, t1, hid, p1], "properties": ["id"]}, "g"]])).await;
+        assert_eq!(r[0][1]["notFound"], json!([w3]));
+
+        // drafts: only where she may add; no attachments, no other mailboxes, no imports
+        let draft = |mb: &str| json!({"mailboxIds": {mb: true}, "from": [{"email": "bob@example.com"}], "to": [{"email": "z@z.org"}], "subject": "Hi", "textBody": [{"partId": "1", "type": "text/plain"}], "bodyValues": {"1": {"value": "hello"}}});
+        let mut with_att = draft(&work);
+        with_att["attachments"] = json!([{"blobId": "b00", "type": "text/plain"}]);
+        let r = call(&at, json!([["Email/set", {"accountId": b, "create": {"ok": draft(&work), "team": draft(&team), "locked": draft(&locked), "priv": draft(&inbox), "att": with_att}}, "c"]])).await;
+        let c = &r[0][1];
+        assert!(c["created"]["ok"]["id"].is_string(), "{c}");
+        assert_eq!((ty(&c["notCreated"], &"team".to_string()), ty(&c["notCreated"], &"locked".to_string()), ty(&c["notCreated"], &"priv".to_string()), ty(&c["notCreated"], &"att".to_string())),
+            ("forbidden".into(), "forbidden".into(), "invalidProperties".into(), "invalidProperties".into()));
+        let r = call(&bt, json!([["Email/query", {"accountId": b, "filter": {"inMailbox": work, "text": "hello"}}, "q"]])).await;
+        assert_eq!(r[0][1]["ids"].as_array().unwrap().len(), 1);
+        let r = call(&at, json!([["Email/import", {"accountId": b, "emails": {"x": {"blobId": "b1", "mailboxIds": {work.clone(): true}}}}, "i"]])).await;
+        assert_eq!(r[0][1]["type"], "accountNotSupportedByMethod");
+
+        // a user with nothing shared changes nothing; revoking stops her at once; the owner's own writes are unaffected
+        let r = call(&et, json!([["Email/set", {"accountId": b, "update": {w1.clone(): {"keywords/$seen": true}}, "destroy": [w2.clone()]}, "s"]])).await;
+        assert_eq!(r[0][1]["type"], "accountNotFound");
+        let r = call(&bt, json!([["Mailbox/set", {"accountId": b, "update": {work.clone(): {format!("shareWith/{ann_pid}"): null}}}, "s"]])).await;
+        assert!(r[0][1]["notUpdated"].is_null());
+        let r = call(&at, json!([["Email/set", {"accountId": b, "update": {w1.clone(): {"keywords/$answered": true}}}, "s"]])).await;
+        assert_eq!(r[0][1]["notUpdated"][&w1]["type"], "notFound"); // Work is no longer shared: it is as if it were not there
+        let (up, nu, _) = set(&bt, &b, json!({p1.clone(): {"keywords/$seen": true}})).await;
+        assert!(up[&p1].is_null() && nu.as_object().is_none_or(|m| m.is_empty()));
     }
 
     #[tokio::test]

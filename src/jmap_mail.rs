@@ -501,7 +501,14 @@ pub fn email_get(s: &Store, acct: u32, args: &Value) -> M {
 
 // ---- Email/set (update, destroy; create arrives with EmailSubmission) ----
 
+/// Checks one existing message before it is changed or destroyed; `Some((keywords, mailboxes))` is the state an update would leave it in. Run inside the transaction, so it sees what is written.
+pub type Guard<'a> = &'a dyn Fn(&rusqlite::Connection, &mail::EmailMeta, Option<(&BTreeSet<String>, &BTreeSet<u64>)>) -> Result<(), Value>;
+
 pub fn email_set(s: &Store, acct: u32, args: &Value) -> M {
+    email_set_guarded(s, acct, args, None)
+}
+
+pub fn email_set_guarded(s: &Store, acct: u32, args: &Value, guard: Option<Guard>) -> M {
     let old = s.state(acct, TY_EMAIL)?;
     if let Some(i) = args["ifInState"].as_str() {
         if i != old.to_string() {
@@ -555,6 +562,11 @@ pub fn email_set(s: &Store, acct: u32, args: &Value) -> M {
             if err.is_none() && (mbs.is_empty() || !mbs.iter().all(|b| boxes.contains(b))) {
                 err = Some(json!({"type": "invalidProperties", "properties": ["mailboxIds"]}));
             }
+            if err.is_none() {
+                if let Some(Err(e)) = guard.map(|g| g(&t.tx, &cur, Some((&kws, &mbs)))) {
+                    err = Some(e);
+                }
+            }
             if let Some(e) = err {
                 not_updated.insert(raw.clone(), e);
                 continue;
@@ -578,6 +590,10 @@ pub fn email_set(s: &Store, acct: u32, args: &Value) -> M {
                 not_destroyed.insert(raw.to_string(), json!({"type": "notFound"}));
                 continue;
             };
+            if let Some(Err(e)) = guard.map(|g| g(&t.tx, &cur, None)) {
+                not_destroyed.insert(raw.to_string(), e);
+                continue;
+            }
             for tbl in ["email_keywords", "email_mailboxes"] {
                 t.tx.execute(&format!("DELETE FROM {tbl} WHERE account_id=? AND email_id=?"), params![acct, cur.id as i64])?;
             }

@@ -324,6 +324,7 @@ pub fn call(s: &Store, who: u32, owner: u32, name: &str, args: &Value) -> M {
         "Mailbox/get" => mailbox_get(s, owner, &acc, args),
         "Mailbox/set" => mailbox_set(s, who, owner, &acc, args),
         "Email/get" => email_get(s, owner, &acc, args),
+        "Email/set" => email_set(s, who, owner, &acc, args),
         "Email/query" => email_query(s, owner, &acc, args),
         "Thread/get" => thread_get(s, owner, &acc, args),
         "SearchSnippet/get" => snippet_get(s, owner, &acc, args),
@@ -483,5 +484,110 @@ fn snippet_get(s: &Store, owner: u32, acc: &Access, args: &Value) -> M {
     inner["emailIds"] = Value::Array(ok);
     let mut out = crate::jmap_mail::search_snippet_get(s, owner, &inner)?;
     out["notFound"].as_array_mut().expect("notFound is an array").extend(hidden);
+    Ok(out)
+}
+
+// ---- changing shared mail ----
+
+/// What the user's rights allow for one existing message, checked inside the transaction that changes it (rights are read again there, so a share revoked a moment
+/// ago stops the change). A right must hold in every mailbox the message is in: a message that is also in a mailbox the user cannot see cannot be changed
+/// in ways that would reach into it.
+fn email_guard(who: u32, owner: u32) -> impl Fn(&Connection, &crate::mail::EmailMeta, Option<(&std::collections::BTreeSet<String>, &std::collections::BTreeSet<u64>)>) -> Result<(), Value> {
+    move |c, m, change| {
+        let acc = access(c, who, owner).map_err(|_| json!({"type": "serverFail"}))?.ok_or_else(|| json!({"type": "notFound"}))?;
+        if !m.mailbox_ids.iter().any(|b| acc.rights(*b) & READ != 0) {
+            return Err(json!({"type": "notFound"}));
+        }
+        let forbidden = |why: &str| Err(json!({"type": "forbidden", "description": why}));
+        let all = |bit: u32| m.mailbox_ids.iter().all(|b| acc.rights(*b) & bit != 0);
+        let Some((kws, mbs)) = change else {
+            return if all(REMOVE) { Ok(()) } else { forbidden("no right to remove this message") };
+        };
+        let cur_k: std::collections::BTreeSet<&String> = m.keywords.iter().collect();
+        let new_k: std::collections::BTreeSet<&String> = kws.iter().collect();
+        let changed: Vec<&String> = cur_k.symmetric_difference(&new_k).copied().collect();
+        if changed.iter().any(|k| k.as_str() == "$seen") && !all(SEEN) {
+            return forbidden("no right to mark this message read or unread");
+        }
+        if changed.iter().any(|k| k.as_str() != "$seen") && !all(KEYWORDS) {
+            return forbidden("no right to change keywords on this message");
+        }
+        let cur_m: std::collections::BTreeSet<u64> = m.mailbox_ids.iter().copied().collect();
+        for b in mbs.difference(&cur_m) {
+            match acc.rights(*b) {
+                0 => return Err(json!({"type": "invalidProperties", "properties": ["mailboxIds"]})), // not a mailbox they can see
+                r if r & ADD == 0 => return forbidden("no right to add messages to that mailbox"),
+                _ => {}
+            }
+        }
+        for b in cur_m.difference(mbs) {
+            if acc.rights(*b) & REMOVE == 0 {
+                return forbidden("no right to remove messages from that mailbox");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn email_set(s: &Store, who: u32, owner: u32, acc: &Access, args: &Value) -> M {
+    let not_found = || json!({"type": "notFound"});
+    let (mut denied_created, mut denied_updated, mut denied_destroyed) = (Map::new(), Map::new(), Map::new());
+    let mut inner = args.clone();
+    // Messages the user cannot see do not exist for them, whatever else is wrong with the request.
+    let seen_set = |raw: &str| -> Result<bool, MErr> { Ok(match parse_id('e', raw) { Some(n) => !s.read(|c| visible_emails(c, owner, acc, &[n]))?.is_empty(), None => false }) };
+    if let Some(m) = args["update"].as_object() {
+        let mut keep = Map::new();
+        for (k, v) in m {
+            if seen_set(k)? { keep.insert(k.clone(), v.clone()); } else { denied_updated.insert(k.clone(), not_found()); }
+        }
+        inner["update"] = Value::Object(keep);
+    }
+    if let Some(l) = args["destroy"].as_array() {
+        let mut keep = vec![];
+        for v in l {
+            match v.as_str() {
+                Some(k) if seen_set(k)? => keep.push(v.clone()),
+                Some(k) => {
+                    denied_destroyed.insert(k.to_string(), not_found());
+                }
+                None => {}
+            }
+        }
+        inner["destroy"] = Value::Array(keep);
+    }
+    // New messages (drafts) need the right to add to the mailbox; attachments would reach into the owner's blobs, so they are not offered here.
+    if let Some(m) = args["create"].as_object() {
+        let mut keep = Map::new();
+        for (cid, o) in m {
+            let boxes: Vec<u64> = o["mailboxIds"].as_object().into_iter().flat_map(|b| b.keys()).filter_map(|k| parse_id('m', k)).collect();
+            let err = if o["attachments"].as_array().is_some_and(|a| !a.is_empty()) {
+                Some(json!({"type": "invalidProperties", "properties": ["attachments"], "description": "attachments are not supported on a shared account"}))
+            } else if boxes.len() != 1 || acc.rights(boxes[0]) == 0 {
+                Some(json!({"type": "invalidProperties", "properties": ["mailboxIds"]}))
+            } else if acc.rights(boxes[0]) & ADD == 0 {
+                Some(json!({"type": "forbidden", "description": "no right to add messages to that mailbox"}))
+            } else {
+                None
+            };
+            match err {
+                Some(e) => {
+                    denied_created.insert(cid.clone(), e);
+                }
+                None => {
+                    keep.insert(cid.clone(), o.clone());
+                }
+            }
+        }
+        inner["create"] = Value::Object(keep);
+    }
+    let guard = email_guard(who, owner);
+    let mut out = crate::jmap_mail::email_set_guarded(s, owner, &inner, Some(&guard))?;
+    for (key, denied) in [("notCreated", denied_created), ("notUpdated", denied_updated), ("notDestroyed", denied_destroyed)] {
+        if let Some(m) = out[key].as_object_mut() {
+            m.extend(denied);
+        } else if !denied.is_empty() {
+            out[key] = Value::Object(denied);
+        }
+    }
     Ok(out)
 }
