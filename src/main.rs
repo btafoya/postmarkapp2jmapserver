@@ -6,6 +6,7 @@ mod directory;
 mod filenode;
 mod filter;
 mod itip;
+mod icsparse;
 mod jmap;
 mod jmap_events;
 mod jmap_account;
@@ -34,6 +35,12 @@ fn var(k: &str) -> store::Result<String> {
 async fn run() -> store::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let store = Arc::new(store::Store::open(Path::new(&env::var("P2J_DATA").unwrap_or_else(|_| "data".into())))?);
+    // Calendar replies, updates and cancellations that arrive by mail change events only if the sender's own domain signed the message (DKIM).
+    // "off" accepts them from any sender, which lets anyone forge an attendee's answer or an organizer's change: use it only if your senders cannot sign.
+    if env::var("P2J_IMIP_AUTH").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
+        tracing::warn!("P2J_IMIP_AUTH=off: scheduling mail is accepted without checking who sent it");
+        store.set_imip_auth(false);
+    }
     if let Ok(mb) = env::var("P2J_MIN_FREE_MB") {
         store.set_min_free(mb.parse::<u64>().map_err(|_| "P2J_MIN_FREE_MB must be a whole number")? << 20);
     }

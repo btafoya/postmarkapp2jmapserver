@@ -884,6 +884,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invitations_are_parsed_and_replies_become_notifications_over_jmap() {
+        use mail_builder::{MessageBuilder, headers::content_type::ContentType};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
+        let (tok, eve_tok) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let (acc, eve_acc) = (account_id(a), account_id(b));
+        let one = |calls: Value| { let (app, tok) = (app.clone(), tok.clone()); async move { rpc(&app, &tok, calls).await } };
+        let upload = |text: String| {
+            let (app, tok, acc) = (app.clone(), tok.clone(), acc.clone());
+            async move {
+                let (st, _, body) = send(&app, Some(&tok), Request::post(format!("/jmap/upload/{acc}")).header("content-type", "text/calendar").body(Body::from(text)).unwrap()).await;
+                assert_eq!(st, StatusCode::CREATED);
+                serde_json::from_slice::<Value>(&body).unwrap()["blobId"].as_str().unwrap().to_string()
+            }
+        };
+
+        // parsing: a Google-style invitation read as an event with its iTIP method; junk and unknown blobs are reported, not guessed at
+        let google = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nPRODID:-//Google Inc//Google Calendar//EN\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART:20260310T140000Z\r\nDTEND:20260310T150000Z\r\nDTSTAMP:20260301T120000Z\r\nORGANIZER;CN=Ann Lee:mailto:ann@example.org\r\nUID:abc123@google.com\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Bob:mailto:bob@example.com\r\nSEQUENCE:0\r\nSTATUS:CONFIRMED\r\nSUMMARY:Roadmap review\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let (good, junk) = (upload(google.to_string()).await, upload("this is not a calendar".to_string()).await);
+        let r = one(json!([["CalendarEvent/parse", {"accountId": acc, "blobIds": [good, junk, "bdeadbeef"]}, "p"]])).await;
+        let p = &r[0][1];
+        assert_eq!((p["notParsable"].clone(), p["notFound"].clone()), (json!([junk]), json!(["bdeadbeef"])));
+        let e = &p["parsed"][&good][0];
+        assert_eq!((e["method"].clone(), e["uid"].clone(), e["title"].clone(), e["start"].clone(), e["duration"].clone(), e["status"].clone()), (json!("REQUEST"), json!("abc123@google.com"), json!("Roadmap review"), json!("2026-03-10T14:00:00"), json!("PT1H"), json!("confirmed")));
+        assert_eq!(e["participants"].as_object().unwrap().len(), 2);
+        assert!(e.get("id").is_none() && e.get("calendarIds").is_none()); // a parsed event is not in any calendar yet
+        // the calendar part of a received mail is parsed through the mail's own blob id
+        let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        let raw = MessageBuilder::new().from("ann@example.org".to_string()).to("bob@example.com".to_string()).subject("Invitation").text_body("hello")
+            .attachment(ContentType::new("text/calendar").attribute("method", "REQUEST"), "invite.ics", google.as_bytes().to_vec()).write_to_vec().unwrap();
+        let eid = mail::deliver(&store, mail::Delivery { acct: a, raw: &raw, mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: true, dedupe: None }).unwrap().unwrap();
+        let m = mail::email(&store, a, eid).unwrap().unwrap();
+        let msg = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let part = msg.parts().position(|p| p.content_type().is_some_and(|c| c.subtype() == Some("calendar"))).unwrap();
+        let r = one(json!([["CalendarEvent/parse", {"accountId": acc, "blobIds": [format!("{}-{part}", m.blob_id)]}, "p"]])).await;
+        assert_eq!(r[0][1]["parsed"][format!("{}-{part}", m.blob_id)][0]["title"], "Roadmap review");
+        // another user cannot parse our blobs
+        let r = rpc(&app, &eve_tok, json!([["CalendarEvent/parse", {"accountId": eve_acc, "blobIds": [good]}, "p"]])).await;
+        assert_eq!((r[0][1]["notFound"].clone(), r[0][1]["parsed"].clone()), (json!([good]), Value::Null));
+
+        // notifications: an attendee's reply by mail changes the organizer's event and leaves one, which the user can read and acknowledge
+        let home = one(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": ["id"]}, "g"]])).await[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+        let r = one(json!([["CalendarEvent/set", {"accountId": acc, "create": {"e": {"calendarIds": {home.clone(): true}, "uid": "mine-1", "title": "Planning", "start": "2026-06-01T10:00:00", "duration": "PT1H",
+            "participants": {"o": {"email": "bob@example.com", "roles": {"owner": true}}, "a": {"name": "Ann", "email": "ann@example.org"}}}}}, "s"]])).await;
+        let ev = r[0][1]["created"]["e"]["id"].as_str().unwrap().to_string();
+        let r0 = one(json!([["CalendarEventNotification/query", {"accountId": acc}, "q"]])).await;
+        assert_eq!((r0[0][1]["ids"].clone(), r0[0][1]["total"].clone()), (json!([]), json!(0)));
+        let state0 = one(json!([["CalendarEventNotification/get", {"accountId": acc, "ids": []}, "g"]])).await[0][1]["state"].clone();
+        let mut e = json!({"uid": "mine-1", "title": "Planning", "start": "2026-06-01T10:00:00", "duration": "PT1H", "sequence": 0, "participants": {"o": {"email": "bob@example.com", "roles": {"owner": true}}, "a": {"name": "Ann", "email": "ann@example.org", "participationStatus": "accepted", "participationComment": "Count me in"}}});
+        let ics = crate::itip::build("REPLY", e.as_object_mut().unwrap(), Some(&std::collections::BTreeSet::from(["ann@example.org".to_string()])), 1_800_000_000);
+        let reply = MessageBuilder::new().from("ann@example.org".to_string()).to("bob@example.com".to_string()).subject("Accepted").text_body("ok")
+            .attachment(ContentType::new("text/calendar").attribute("method", "REPLY"), "reply.ics", ics.into_bytes()).write_to_vec().unwrap();
+        assert_eq!(store.process_itip(a, &reply, true).unwrap(), 1);
+        let r = one(json!([["CalendarEventNotification/query", {"accountId": acc, "sort": [{"property": "created", "isAscending": true}], "limit": 50}, "q"],
+            ["CalendarEventNotification/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "CalendarEventNotification/query", "path": "/ids"}, "properties": ["id", "created", "changedBy", "comment", "type", "calendarEventId", "isDraft", "event"]}, "g"],
+            ["CalendarEvent/get", {"accountId": acc, "ids": [ev], "properties": ["participants"]}, "e"]])).await;
+        assert_eq!(r[0][1]["total"], 1);
+        let n = &r[1][1]["list"][0];
+        assert_eq!((n["type"].clone(), n["changedBy"].clone(), n["comment"].clone(), n["calendarEventId"].clone(), n["isDraft"].clone()), (json!("updated"), json!({"name": "Ann", "email": "ann@example.org"}), json!("Count me in"), json!(ev), json!(false)));
+        assert_eq!((n["event"]["title"].clone(), n["event"]["participants"]["a"]["participationStatus"].clone()), (json!("Planning"), json!("accepted")));
+        assert!(n["created"].is_string());
+        assert_eq!(r[2][1]["list"][0]["participants"]["a"]["participationStatus"], "accepted");
+        let nid = n["id"].as_str().unwrap().to_string();
+        // the state moves, changes reports it, acknowledging deletes it, and nobody else sees it
+        let r = one(json!([["CalendarEventNotification/get", {"accountId": acc, "ids": []}, "g"], ["CalendarEventNotification/changes", {"accountId": acc, "sinceState": "0"}, "c"]])).await;
+        assert_ne!(r[0][1]["state"], state0);
+        assert_eq!(r[1][1]["created"], json!([nid]));
+        let r = rpc(&app, &eve_tok, json!([["CalendarEventNotification/query", {"accountId": eve_acc}, "q"], ["CalendarEventNotification/get", {"accountId": eve_acc, "ids": [nid]}, "g"], ["CalendarEventNotification/set", {"accountId": eve_acc, "destroy": [nid]}, "s"]])).await;
+        assert_eq!((r[0][1]["total"].clone(), r[1][1]["notFound"].clone(), r[2][1]["notDestroyed"][&nid]["type"].clone()), (json!(0), json!([nid]), json!("notFound")));
+        let r = one(json!([["CalendarEventNotification/set", {"accountId": acc, "destroy": [nid.clone(), nid.clone(), "nzzz"], "create": {"x": {}}, "update": {nid.clone(): {}}}, "s"],
+            ["CalendarEventNotification/query", {"accountId": acc}, "q"]])).await;
+        let set = &r[0][1];
+        assert_eq!((set["destroyed"].clone(), set["notDestroyed"][&nid]["type"].clone(), set["notDestroyed"]["nzzz"]["type"].clone(), set["notCreated"]["x"]["type"].clone()), (json!([nid]), json!("notFound"), json!("notFound"), json!("forbidden")));
+        assert_eq!(r[1][1]["total"], 0);
+        let names: Vec<&str> = crate::jmap_events::states(&store, a).keys().copied().collect();
+        assert!(names.contains(&"CalendarEventNotification"));
+    }
+
+    #[tokio::test]
     async fn calendars_over_jmap() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());

@@ -27,6 +27,8 @@ pub const TY_FILENODE: u8 = 10;
 /// Calendars and the events (and tasks) in them.
 pub const TY_CALENDAR: u8 = 11;
 pub const TY_CALEVENT: u8 = 12;
+/// Changes other participants made to events, which arrived as scheduling mail (CalendarEventNotification).
+pub const TY_CALNOTE: u8 = 13;
 pub const K_ACCOUNT: u8 = 0; // counter only
 
 #[derive(Clone, Debug)]
@@ -153,6 +155,9 @@ CREATE TABLE IF NOT EXISTS calendar_events (account_id INTEGER, id INTEGER, uid 
   utc_start INTEGER, utc_end INTEGER, recurring INTEGER NOT NULL DEFAULT 0, rec_until INTEGER, title_t TEXT NOT NULL, text_t TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS calendar_event_uid ON calendar_events (account_id, uid);
 CREATE INDEX IF NOT EXISTS calendar_event_start ON calendar_events (account_id, utc_start);
+-- Replies, updates and cancellations from other participants that were applied to an event, for the user to acknowledge.
+CREATE TABLE IF NOT EXISTS calendar_notifications (account_id INTEGER, id INTEGER, created INTEGER NOT NULL, kind TEXT NOT NULL, event_id INTEGER, by_name TEXT, by_email TEXT NOT NULL,
+  comment TEXT, event TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS calendar_event_cals (account_id INTEGER, event_id INTEGER, calendar_id INTEGER, PRIMARY KEY (account_id, event_id, calendar_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS calendar_event_cals_by_cal ON calendar_event_cals (account_id, calendar_id, event_id);
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
@@ -192,6 +197,8 @@ pub struct Store {
     blobs: PathBuf,
     /// Free bytes the data disk must keep; below it inbound mail is refused with a 5xx so Postmark retries (N2).
     min_free: AtomicU64,
+    /// Whether scheduling mail (replies, updates, cancellations) must come with a valid DKIM signature from the sender's own domain before it changes an event.
+    imip_auth: std::sync::atomic::AtomicBool,
     /// Account ids whose data just changed (sent after the commit); the EventSource streams listen to it.
     events: tokio::sync::broadcast::Sender<u32>,
 }
@@ -211,7 +218,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), events: tokio::sync::broadcast::channel(256).0 })
+        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), imip_auth: std::sync::atomic::AtomicBool::new(true), events: tokio::sync::broadcast::channel(256).0 })
     }
 
     /// Wake the push worker (account 0 stands for "look for pending work", which no real account has).
@@ -226,6 +233,14 @@ impl Store {
 
     pub fn set_min_free(&self, bytes: u64) {
         self.min_free.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn set_imip_auth(&self, required: bool) {
+        self.imip_auth.store(required, Ordering::Relaxed);
+    }
+
+    pub fn imip_auth_required(&self) -> bool {
+        self.imip_auth.load(Ordering::Relaxed)
     }
 
     /// False when the data disk has less free space than `min_free`: mail we cannot store must not be acknowledged.

@@ -90,6 +90,9 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
         .filter_map(|x| x.value.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite()) // "NaN" parses, sorts above every number and fails every threshold
         .max_by(f64::total_cmp);
+    // Whether the sender is who it says (a valid DKIM signature from the author's domain), for scheduling mail. Every copy of the header must say so.
+    let tests: Vec<&str> = p.headers.iter().filter(|x| x.name.eq_ignore_ascii_case("X-Spam-Tests")).map(|x| x.value.as_str()).collect();
+    let authentic = crate::itip::author_authenticated(&tests);
     let store = h.store.clone();
     // SQLite is blocking; keep it off the async workers.
     let res = tokio::task::spawn_blocking(move || -> crate::store::Result<StatusCode> {
@@ -122,8 +125,9 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
             // Quarantined mail skips Sieve: a script may file or flag mail, never resurrect it (F6a).
             let routed = if role == "quarantine" { Some((vec![default], vec![])) } else { store.sieve_route(acct, raw.as_bytes(), spam, default, &rcpt, &p.message_id)? };
             let Some((mailbox_ids, keywords)) = routed else { continue }; // the script discarded it
+            let in_inbox = role == "inbox";
             // Per target, so a retry after a partial failure delivers only to the targets still missing.
-            mail::deliver(&store, mail::Delivery {
+            let stored = mail::deliver(&store, mail::Delivery {
                 acct,
                 raw: raw.as_bytes(),
                 mailbox_ids,
@@ -133,6 +137,13 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
                 new_mail: true,
                 dedupe: Some(key),
             })?;
+            // Calendar replies, updates and cancellations act on the calendar, once per message (not on a retry), never for spam or quarantined mail.
+            // The mail is already stored, so a problem here is logged and does not make Postmark retry.
+            if stored.is_some() && in_inbox {
+                if let Err(e) = store.process_itip(acct, raw.as_bytes(), authentic) {
+                    tracing::warn!("scheduling mail: {e}");
+                }
+            }
         }
         Ok(if deferred { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK })
     })
@@ -219,6 +230,61 @@ mod tests {
         store.set_min_free(1); // Postmark's retry succeeds once there is room
         assert_eq!(post(&app, Some("pm:secret"), payload("bob@example.com")).await, StatusCode::OK);
         assert_eq!(mail::query_mailbox(&store, acct, inbox.id).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn calendar_replies_by_mail_act_only_when_signed_by_the_authors_domain_and_not_for_spam_or_retries() {
+        use mail_builder::{MessageBuilder, headers::content_type::ContentType};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let acct = store.create_account("bob@example.com").unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let cal = crate::calendar::calendar_get(&store, acct, &serde_json::json!({"accountId": "x", "ids": null, "properties": ["id"]})).ok().unwrap()["list"][0]["id"].as_str().unwrap().to_string();
+        let event = serde_json::json!({"uid": "evt-1", "title": "Review", "start": "2026-06-01T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H", "sequence": 0,
+            "participants": {"o": {"email": "bob@example.com", "roles": {"owner": true}}, "a": {"name": "Ann", "email": "ann@example.org"}}});
+        let mut with_cal = event.clone();
+        with_cal["calendarIds"] = serde_json::json!({cal: true});
+        crate::calendar::event_set(&store, acct, &serde_json::json!({"accountId": "x", "create": {"e": with_cal}})).ok().unwrap();
+        let status = || crate::calendar::event_by_uid(&store, acct, "evt-1").unwrap().unwrap()["participants"]["a"]["participationStatus"].clone();
+        let notes = || crate::calendar::notification_query(&store, acct, &serde_json::json!({"accountId": "x"})).ok().unwrap()["total"].as_i64().unwrap();
+        let inbox_count = |role: &str| {
+            let m = store.mailbox_by_role(acct, role).unwrap();
+            m.map(|m| mail::query_mailbox(&store, acct, m.id).unwrap().len()).unwrap_or(0)
+        };
+        // a reply from ann as a mail program sends it, in the shape Postmark delivers it
+        let reply = |msg_id: &str, answer: &str, tests: &[&str], score: &str| {
+            let mut e = event.as_object().unwrap().clone();
+            e["participants"]["a"]["participationStatus"] = serde_json::json!(answer);
+            let ics = crate::itip::build("REPLY", &e, Some(&std::collections::BTreeSet::from(["ann@example.org".to_string()])), 1_800_000_000);
+            let raw = MessageBuilder::new().from("ann@example.org".to_string()).to("bob@example.com".to_string()).subject("Reply").text_body("answer attached")
+                .attachment(ContentType::new("text/calendar").attribute("method", "REPLY"), "reply.ics", ics.into_bytes()).write_to_vec().unwrap();
+            let mut headers = vec![serde_json::json!({"Name": "X-Spam-Score", "Value": score})];
+            headers.extend(tests.iter().map(|t| serde_json::json!({"Name": "X-Spam-Tests", "Value": t})));
+            serde_json::json!({"MessageID": msg_id, "OriginalRecipient": "bob@example.com", "RawEmail": String::from_utf8(raw).unwrap(), "Headers": headers}).to_string()
+        };
+        const SIGNED: &str = "DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS";
+
+        // signed by ann's own domain: applied, with a notification
+        assert_eq!(post(&app, Some("pm:secret"), reply("m1", "accepted", &[SIGNED], "0.1")).await, StatusCode::OK);
+        assert_eq!((status(), notes(), inbox_count("inbox")), (serde_json::json!("accepted"), 1, 1));
+        // Postmark's retry of the same message: delivered once, applied once
+        assert_eq!(post(&app, Some("pm:secret"), reply("m1", "accepted", &[SIGNED], "0.1")).await, StatusCode::OK);
+        assert_eq!((notes(), inbox_count("inbox")), (1, 1));
+        // not signed by her domain: the mail is delivered like any other, but the calendar is not touched
+        assert_eq!(post(&app, Some("pm:secret"), reply("m2", "declined", &["DKIM_SIGNED,DKIM_VALID,SPF_PASS"], "0.1")).await, StatusCode::OK);
+        assert_eq!((status(), notes(), inbox_count("inbox")), (serde_json::json!("accepted"), 1, 2));
+        // a forger adding its own "signed" header cannot outvote the one Postmark wrote
+        assert_eq!(post(&app, Some("pm:secret"), reply("m3", "declined", &[SIGNED, "SPF_FAIL"], "0.1")).await, StatusCode::OK);
+        assert_eq!((status(), notes()), (serde_json::json!("accepted"), 1));
+        assert_eq!(post(&app, Some("pm:secret"), reply("m4", "declined", &["SPF_FAIL", SIGNED], "0.1")).await, StatusCode::OK);
+        assert_eq!((status(), notes()), (serde_json::json!("accepted"), 1));
+        // spam does not act either, even when its headers look right: it is stored in Junk and the calendar is left alone
+        store.set_spam("example.com", Some(5.0), None, 30).unwrap();
+        assert_eq!(post(&app, Some("pm:secret"), reply("m5", "declined", &[SIGNED], "9.0")).await, StatusCode::OK);
+        assert_eq!((status(), notes(), inbox_count("junk")), (serde_json::json!("accepted"), 1, 1));
+        // the same kind of message, clean and signed, does act: nothing above was a fluke
+        assert_eq!(post(&app, Some("pm:secret"), reply("m6", "declined", &[SIGNED], "0.1")).await, StatusCode::OK);
+        assert_eq!((status(), notes()), (serde_json::json!("declined"), 2));
     }
 
     #[tokio::test]

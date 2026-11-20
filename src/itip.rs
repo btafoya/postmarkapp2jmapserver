@@ -2,7 +2,7 @@
 //! when a CalendarEvent/set asks for `sendSchedulingMessages`, and the sending, through the same Postmark queue as every other mail.
 use crate::calendar::{duration_secs, local_to_utc, patch_doc, zone};
 use jiff::{Span, Timestamp, civil::DateTime};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 pub const PRODID: &str = "-//postmark2jmap//Calendar//EN";
@@ -538,6 +538,238 @@ pub fn send(s: &crate::store::Store, acct: u32, o: &Outgoing) -> Vec<(String, &'
     status
 }
 
+// ---- incoming scheduling mail ----
+
+/// A vendor property (RFC 8984 allows them): the DTSTAMP, in epoch seconds, of the last scheduling message applied to the event.
+const LAST_STAMP: &str = "p2j:lastStamp";
+
+fn sequence_of(ev: &Map<String, Value>) -> u64 {
+    ev.get("sequence").and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn participant_key(ev: &Map<String, Value>, addr: &str) -> Option<String> {
+    ev.get("participants")?.as_object()?.iter().find(|(_, p)| address_of(p).as_deref() == Some(addr)).map(|(k, _)| k.clone())
+}
+
+/// Do the two events happen at the same moment, whatever zone and format they are written in?
+fn same_moment(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    match (crate::calendar::timing(a), crate::calendar::timing(b)) {
+        (Ok(x), Ok(y)) => x == y && a.get("showWithoutTime") == b.get("showWithoutTime"),
+        _ => false,
+    }
+}
+
+fn place_names(ev: &Map<String, Value>) -> BTreeSet<String> {
+    ev.get("locations").and_then(Value::as_object).into_iter().flat_map(|m| m.values()).filter_map(|l| l.get("name").and_then(Value::as_str).map(String::from)).collect()
+}
+
+fn plain_rule(ev: &Map<String, Value>) -> Option<Value> {
+    rule(ev, "recurrenceRule", "recurrenceRules").map(|mut r| {
+        if let Some(o) = r.as_object_mut() {
+            o.remove("@type");
+        }
+        r
+    })
+}
+
+/// Does an update change the place, the status or the rule, so that the user's earlier answer may no longer hold? (The time is judged by `same_moment`.)
+fn concerns_attendance(cur: &Map<String, Value>, next: &Map<String, Value>) -> bool {
+    place_names(cur) != place_names(next) || cur.get("status") != next.get("status") || plain_rule(cur) != plain_rule(next)
+}
+
+/// A participant keeps the id it has in the stored event when the same address comes back in an update: overrides and clients refer to it by that id.
+fn keep_participant_ids(next: &mut Map<String, Value>, cur: &Map<String, Value>) {
+    let Some(incoming) = next.get("participants").and_then(Value::as_object) else { return };
+    let rekeyed: Map<String, Value> = incoming.iter().map(|(k, p)| (address_of(p).and_then(|a| participant_key(cur, &a)).unwrap_or_else(|| k.clone()), p.clone())).collect();
+    next.insert("participants".into(), Value::Object(rekeyed));
+}
+
+/// Apply one event of one scheduling message to the account's calendar. Every rule below exists to keep a stranger's mail from changing someone's calendar:
+/// the sender must be the party the message speaks for (the organizer for updates and cancellations, the attendee for a reply), the event must already be in
+/// the calendar and be organized by that same party, and older messages never override newer ones. A REQUEST for an event the account does not have is not
+/// added: that is a decision for the user (Bulwark shows it as an invitation to accept), and auto-adding would let anyone fill a calendar.
+fn apply(s: &crate::store::Store, acct: u32, me: &[String], sender: &str, method: &str, p: crate::icsparse::Parsed) -> crate::store::Result<bool> {
+    let Some(uid) = p.event.get("uid").and_then(Value::as_str).map(String::from) else { return Ok(false) };
+    let in_msg_org = organizer(&p.event).map(|(a, _)| a);
+    let (comment, stamp, rid) = (p.comment.clone(), p.stamp, p.recurrence_id.clone());
+    match method {
+        "REQUEST" | "CANCEL" => {
+            // The message must come from the organizer it names, and never be about an event the account organizes itself.
+            if in_msg_org.as_deref() != Some(sender) || me.iter().any(|m| m == sender) {
+                return Ok(false);
+            }
+            let cancel = method == "CANCEL";
+            let by_name = organizer(&p.event).and_then(|(_, n)| n);
+            let new = p.event.clone();
+            let my = me.to_vec();
+            let sender = sender.to_string();
+            crate::calendar::remote_change(s, acct, &uid, move |cur| {
+                // Only the organizer the event already has may change it: another party cannot take an event over by reusing its uid.
+                if organizer(cur)?.0 != sender || my.contains(&sender) {
+                    return None;
+                }
+                let (old_seq, new_seq) = (sequence_of(cur), sequence_of(&new));
+                // The organizer's own clock decides between two messages of the same version: the DTSTAMP of the last one applied is kept with the event.
+                let last = cur.get(LAST_STAMP).and_then(Value::as_i64);
+                let newer = new_seq > old_seq || (new_seq == old_seq && !cancel && match (stamp, last) { (Some(a), Some(b)) => a > b, (_, None) => true, (None, Some(_)) => false });
+                if !newer && !(cancel && new_seq >= old_seq) {
+                    return None;
+                }
+                let who = Remote { by_name, by_email: sender.clone(), comment, kind: if cancel { "destroyed" } else { "updated" } };
+                let mut ev = cur.clone();
+                if let Some(st) = stamp {
+                    ev.insert(LAST_STAMP.into(), json!(st));
+                }
+                if let Some(key) = rid {
+                    // One occurrence: a cancellation excludes it, an update becomes an override of just what differs.
+                    let ov = ev.entry("recurrenceOverrides").or_insert_with(|| json!({}));
+                    let patch: Map<String, Value> = if cancel {
+                        Map::from_iter([("excluded".to_string(), json!(true))])
+                    } else {
+                        new.iter().filter(|(k, v)| !matches!(k.as_str(), "@type" | "uid" | "recurrenceId" | "recurrenceIdTimeZone" | "participants" | "sequence") && cur.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect()
+                    };
+                    ov.as_object_mut()?.insert(key, Value::Object(patch));
+                    ev.insert("sequence".into(), json!(new_seq.max(old_seq)));
+                    return Some((ev, who));
+                }
+                if cancel {
+                    ev.insert("status".into(), json!("cancelled"));
+                    ev.insert("sequence".into(), json!(new_seq.max(old_seq)));
+                    return Some((ev, who));
+                }
+                let mut next = new.clone();
+                if let Some(st) = stamp {
+                    next.insert(LAST_STAMP.into(), json!(st));
+                }
+                keep_participant_ids(&mut next, cur);
+                // What the user keeps for themselves is not the organizer's to change.
+                for k in ["alerts", "useDefaultAlerts", "color", "keywords", "categories"] {
+                    match cur.get(k) {
+                        Some(v) => next.insert(k.into(), v.clone()),
+                        None => next.remove(k),
+                    };
+                }
+                // The same moment may arrive written differently (a single event travels in UTC): then the user's own way of showing it stays.
+                let same = same_moment(cur, &next);
+                if same {
+                    for k in ["start", "timeZone", "duration", "showWithoutTime"] {
+                        match cur.get(k) {
+                            Some(v) => next.insert(k.into(), v.clone()),
+                            None => next.remove(k),
+                        };
+                    }
+                }
+                // The user's own answer stands unless the change is one that asks for a new answer (a new time, place, status or rule).
+                if same && !concerns_attendance(cur, &next) {
+                    for addr in &my {
+                        if let (Some(old_key), Some(new_key)) = (participant_key(cur, addr), participant_key(&next, addr)) {
+                            for f in ["participationStatus", "participationComment"] {
+                                match cur["participants"][&old_key].get(f) {
+                                    Some(v) => next["participants"][&new_key][f] = v.clone(),
+                                    None => {
+                                        next["participants"][&new_key].as_object_mut().map(|o| o.remove(f));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some((next, who))
+            })
+        }
+        "REPLY" => {
+            // A reply speaks for one attendee: the sender must be that attendee.
+            let Some(att_key) = participant_key(&p.event, sender) else { return Ok(false) };
+            let reply = p.event["participants"][&att_key].clone();
+            let Some(status) = reply.get("participationStatus").and_then(Value::as_str).map(String::from).filter(|s| ["accepted", "declined", "tentative", "delegated", "needs-action"].contains(&s.as_str())) else { return Ok(false) };
+            let (my, sender, new_seq) = (me.to_vec(), sender.to_string(), sequence_of(&p.event));
+            crate::calendar::remote_change(s, acct, &uid, move |cur| {
+                // Only the organizer's own copy takes replies, about attendees it invited, and not from before its latest version.
+                if !my.contains(&organizer(cur)?.0) || new_seq < sequence_of(cur) {
+                    return None;
+                }
+                let key = participant_key(cur, &sender)?;
+                let mut ev = cur.clone();
+                let (before_status, before_comment) = match &rid {
+                    Some(r) => (
+                        cur.get("recurrenceOverrides").and_then(|o| o.get(r)).and_then(|o| o.get(format!("participants/{key}/participationStatus"))).and_then(Value::as_str).map(String::from),
+                        cur.get("recurrenceOverrides").and_then(|o| o.get(r)).and_then(|o| o.get(format!("participants/{key}/participationComment"))).and_then(Value::as_str).map(String::from),
+                    ),
+                    None => (
+                        cur["participants"][&key].get("participationStatus").and_then(Value::as_str).map(String::from),
+                        cur["participants"][&key].get("participationComment").and_then(Value::as_str).map(String::from),
+                    ),
+                };
+                if before_status.as_deref() == Some(status.as_str()) && before_comment == comment {
+                    return None; // nothing new: no notification either
+                }
+                match &rid {
+                    // One occurrence: the answer is recorded in that occurrence's override.
+                    Some(r) => {
+                        let o = ev.entry("recurrenceOverrides").or_insert_with(|| json!({})).as_object_mut()?.entry(r.clone()).or_insert_with(|| json!({})).as_object_mut()?;
+                        o.insert(format!("participants/{key}/participationStatus"), json!(status));
+                        if let Some(c) = &comment {
+                            o.insert(format!("participants/{key}/participationComment"), json!(c));
+                        }
+                    }
+                    None => {
+                        let part = ev.get_mut("participants")?.get_mut(&key)?.as_object_mut()?;
+                        part.insert("participationStatus".into(), json!(status));
+                        match &comment {
+                            Some(c) => part.insert("participationComment".into(), json!(c)),
+                            None => part.remove("participationComment"),
+                        };
+                    }
+                }
+                let who = Remote { by_name: cur["participants"][&key].get("name").and_then(Value::as_str).map(String::from), by_email: sender.clone(), comment, kind: "updated" };
+                Some((ev, who))
+            })
+        }
+        _ => Ok(false),
+    }
+}
+
+use crate::calendar::Remote;
+
+fn is_calendar_part(p: &mail_parser::MessagePart) -> bool {
+    p.content_type().is_some_and(|c| (c.ctype().eq_ignore_ascii_case("text") && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("calendar"))) || (c.ctype().eq_ignore_ascii_case("application") && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("ics"))))
+}
+
+impl crate::store::Store {
+    /// Act on the scheduling messages (iMIP) in a received mail: a reply updates the organizer's copy of an event, an update from the organizer changes the
+    /// attendee's copy, a cancellation marks it cancelled, and each leaves a notification. `authentic` says the mail passed the author-domain DKIM check;
+    /// unless the check is switched off with `set_imip_auth(false)`, mail that did not pass changes nothing. Returns how many events were changed.
+    pub fn process_itip(&self, acct: u32, raw: &[u8], authentic: bool) -> crate::store::Result<usize> {
+        let Some(msg) = mail_parser::MessageParser::default().parse(raw) else { return Ok(0) };
+        let parts: Vec<_> = msg.parts().filter(|p| is_calendar_part(p)).take(3).collect();
+        if parts.is_empty() || (self.imip_auth_required() && !authentic) {
+            return Ok(0);
+        }
+        let Some(sender) = msg.from().and_then(|a| a.first()).and_then(|a| a.address()).map(str::to_lowercase) else { return Ok(0) };
+        let me: Vec<String> = self.sendable(acct)?.into_iter().map(|a| a.to_lowercase()).collect();
+        let mut changed = 0;
+        for part in parts {
+            let Ok(text) = String::from_utf8(part.decoded().to_vec()) else { continue };
+            let Ok(cal) = crate::icsparse::parse(&text) else { continue };
+            let method = cal.method.clone().or_else(|| part.content_type().and_then(|c| c.attribute("method")).map(str::to_uppercase)).unwrap_or_default();
+            for ev in cal.events {
+                match apply(self, acct, &me, &sender, &method, ev) {
+                    Ok(true) => changed += 1,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("scheduling message from {sender}: {e}"),
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Postmark runs SpamAssassin on inbound mail and lists what it found in `X-Spam-Tests`; `DKIM_VALID_AU` means a valid signature from the author's own domain
+/// (so the From address is not forged). A sender can add headers of its own, so every copy must say it: a forged one cannot outvote Postmark's.
+pub fn author_authenticated(tests: &[&str]) -> bool {
+    !tests.is_empty() && tests.iter().all(|t| t.split(',').any(|x| x.trim().eq_ignore_ascii_case("DKIM_VALID_AU")))
+}
+
 /// Whether a time zone name is usable in a message (checked, since a bad one would make the message unreadable to others).
 #[allow(dead_code)]
 pub fn known_zone(z: &str) -> bool {
@@ -547,7 +779,7 @@ pub fn known_zone(z: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
 
     fn ev(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
@@ -800,5 +1032,249 @@ mod tests {
         assert_eq!(l.iter().filter(|x| *x == "BEGIN:VEVENT").count(), 1);
         assert!(!l.iter().any(|x| x.contains("evil@example.net") && x.starts_with("ATTENDEE:")), "{}", l.join("\n"));
         assert!(l.contains(&"SUMMARY:Hello\\nBEGIN:VEVENT\\nATTENDEE:mailto:evil@example.net".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod inbound_tests {
+    use super::*;
+    use crate::{calendar, store::Store};
+    use mail_builder::{MessageBuilder, headers::content_type::ContentType};
+
+    fn setup() -> (tempfile::TempDir, Store, u32, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = s.create_account("bob@example.com").unwrap();
+        let cal = calendar::calendar_get(&s, a, &json!({"accountId": "x", "ids": null, "properties": ["id"]})).ok().unwrap()["list"][0]["id"].as_str().unwrap().to_string();
+        (dir, s, a, cal)
+    }
+
+    fn create(s: &Store, a: u32, cal: &str, mut ev: Value) -> String {
+        ev["calendarIds"] = json!({cal: true});
+        let r = calendar::event_set(s, a, &json!({"accountId": "x", "create": {"e": ev}})).ok().unwrap();
+        r["created"]["e"]["id"].as_str().unwrap_or_else(|| panic!("not created: {}", r["notCreated"])).to_string()
+    }
+
+    fn update(s: &Store, a: u32, id: &str, patch: Value) {
+        let r = calendar::event_set(s, a, &json!({"accountId": "x", "update": {id: patch}})).ok().unwrap();
+        assert!(r["updated"][id].is_object(), "{}", r["notUpdated"]);
+    }
+
+    fn ev(s: &Store, a: u32, uid: &str) -> Map<String, Value> {
+        calendar::event_by_uid(s, a, uid).unwrap().unwrap_or_else(|| panic!("no event {uid}"))
+    }
+
+    fn notes(s: &Store, a: u32) -> Vec<Value> {
+        let r = calendar::notification_get(s, a, &json!({"accountId": "x", "ids": null})).ok().unwrap();
+        r["list"].as_array().unwrap().clone()
+    }
+
+    /// A received message carrying one calendar part, as a mail program would send it.
+    fn mail(from: &str, ics: &str, method_in_header: Option<&str>) -> Vec<u8> {
+        let mut ct = ContentType::new("text/calendar").attribute("charset", "UTF-8");
+        if let Some(m) = method_in_header {
+            ct = ct.attribute("method", m);
+        }
+        MessageBuilder::new().from(from.to_string()).to("bob@example.com".to_string()).subject("Calendar").text_body("see the attachment").attachment(ct, "invite.ics", ics.as_bytes().to_vec()).write_to_vec().unwrap()
+    }
+
+    const STAMP: i64 = 1_800_000_000;
+
+    fn base(uid: &str, org: &str) -> Value {
+        json!({"uid": uid, "title": "Review", "start": "2026-06-01T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H", "sequence": 0,
+            "participants": {"o": {"name": "Org", "email": org, "roles": {"owner": true}, "participationStatus": "accepted"}, "a": {"name": "Ann", "email": "ann@example.org"}, "b": {"name": "Bob", "email": "bob@example.com", "participationStatus": "needs-action"}, "c": {"email": "cy@example.org"}}})
+    }
+
+    /// The ICS an attendee's program would send back: the event with that attendee's answer in it.
+    fn reply_ics(event: &Value, who: &str, status: &str, comment: Option<&str>, seq: u64, rid: Option<&str>) -> String {
+        let mut e = event.as_object().unwrap().clone();
+        e.insert("sequence".into(), json!(seq));
+        let key = participant_key(&e, who).unwrap_or_else(|| "zz".into());
+        if e["participants"].get(&key).is_none() {
+            e["participants"][&key] = json!({"email": who});
+        }
+        e["participants"][&key]["participationStatus"] = json!(status);
+        if let Some(c) = comment {
+            e["participants"][&key]["participationComment"] = json!(c);
+        }
+        let ics = build("REPLY", &e, Some(&BTreeSet::from([who.to_string()])), STAMP);
+        match rid {
+            Some(r) => ics.replace("SEQUENCE:", &format!("RECURRENCE-ID;TZID=Europe/Berlin:{}\r\nSEQUENCE:", r.replace(['-', ':'], ""))),
+            None => ics,
+        }
+    }
+
+    #[test]
+    fn an_attendees_reply_updates_the_organizers_copy_once_and_leaves_a_notification() {
+        let (_d, s, a, cal) = setup();
+        let ev0 = base("evt-1", "bob@example.com");
+        create(&s, a, &cal, ev0.clone());
+        let reply = |status: &str, comment: Option<&str>, from: &str, who: &str| mail(from, &reply_ics(&ev0, who, status, comment, 0, None), None);
+
+        assert_eq!(s.process_itip(a, &reply("accepted", Some("See you; bring slides"), "ann@example.org", "ann@example.org"), true).unwrap(), 1);
+        let e = ev(&s, a, "evt-1");
+        let ann = &e["participants"][participant_key(&e, "ann@example.org").unwrap()];
+        assert_eq!((ann["participationStatus"].clone(), ann["participationComment"].clone(), ann["name"].clone()), (json!("accepted"), json!("See you; bring slides"), json!("Ann")));
+        let n = notes(&s, a);
+        assert_eq!(n.len(), 1);
+        assert_eq!((n[0]["type"].clone(), n[0]["changedBy"]["email"].clone(), n[0]["changedBy"]["name"].clone(), n[0]["comment"].clone(), n[0]["calendarEventId"].clone()), (json!("updated"), json!("ann@example.org"), json!("Ann"), json!("See you; bring slides"), e["id"].clone()));
+        assert_eq!(n[0]["event"]["uid"], "evt-1");
+        // the same message again changes nothing and does not notify twice; a changed answer does
+        assert_eq!(s.process_itip(a, &reply("accepted", Some("See you; bring slides"), "ann@example.org", "ann@example.org"), true).unwrap(), 0);
+        assert_eq!(notes(&s, a).len(), 1);
+        assert_eq!(s.process_itip(a, &reply("declined", None, "ann@example.org", "ann@example.org"), true).unwrap(), 1);
+        let e = ev(&s, a, "evt-1");
+        let ann = &e["participants"][participant_key(&e, "ann@example.org").unwrap()];
+        assert_eq!(ann["participationStatus"], "declined");
+        assert!(ann.get("participationComment").is_none()); // the new reply carried no comment
+        assert_eq!(notes(&s, a).len(), 2);
+
+        // everything that must not count: nobody's answer is changed and nothing is left to read
+        let before = ev(&s, a, "evt-1");
+        let refused = |label: &str, raw: Vec<u8>, authentic: bool| {
+            assert_eq!(s.process_itip(a, &raw, authentic).unwrap(), 0, "{label}");
+            assert_eq!(ev(&s, a, "evt-1"), before, "{label}");
+            assert_eq!(notes(&s, a).len(), 2, "{label}");
+        };
+        refused("the sender's domain did not sign it", reply("accepted", None, "ann@example.org", "ann@example.org"), false);
+        refused("somebody else sending ann's answer", reply("accepted", None, "mallory@evil.example", "ann@example.org"), true);
+        refused("ann answering for cy", reply("accepted", None, "ann@example.org", "cy@example.org"), true);
+        refused("an attendee who is not on the event", reply("accepted", None, "zed@example.org", "zed@example.org"), true);
+        refused("no calendar in the mail", MessageBuilder::new().from("ann@example.org".to_string()).to("bob@example.com".to_string()).subject("hi").text_body("plain").write_to_vec().unwrap(), true);
+        refused("no method anywhere", mail("ann@example.org", &reply_ics(&ev0, "ann@example.org", "accepted", None, 0, None).replace("METHOD:REPLY\r\n", ""), None), true);
+        refused("an unknown event", mail("ann@example.org", &reply_ics(&base("other", "bob@example.com"), "ann@example.org", "accepted", None, 0, None), None), true);
+        refused("garbage", mail("ann@example.org", "BEGIN:VCALENDAR\r\nnonsense", None), true);
+        // an event the account does not organize takes no replies, whoever sends them
+        let ev2 = base("evt-2", "ann@example.org");
+        create(&s, a, &cal, ev2.clone());
+        let n_before = notes(&s, a).len();
+        assert_eq!(s.process_itip(a, &mail("cy@example.org", &reply_ics(&ev2, "cy@example.org", "accepted", None, 0, None), None), true).unwrap(), 0);
+        assert_eq!(notes(&s, a).len(), n_before);
+        // a reply from before the organizer's latest change is stale
+        update(&s, a, &ev(&s, a, "evt-1")["id"].as_str().unwrap().to_string(), json!({"start": "2026-06-02T10:00:00"}));
+        assert_eq!(ev(&s, a, "evt-1")["sequence"], 1);
+        let n_before = notes(&s, a).len();
+        assert_eq!(s.process_itip(a, &reply("tentative", None, "ann@example.org", "ann@example.org"), true).unwrap(), 0); // carries SEQUENCE:0
+        assert_eq!(s.process_itip(a, &mail("ann@example.org", &reply_ics(&ev0, "ann@example.org", "tentative", None, 1, None), None), true).unwrap(), 1);
+        assert_eq!(notes(&s, a).len(), n_before + 1);
+        // with the check switched off (an operator's choice) an unsigned message is accepted
+        s.set_imip_auth(false);
+        assert_eq!(s.process_itip(a, &mail("cy@example.org", &reply_ics(&ev0, "cy@example.org", "accepted", None, 1, None), None), false).unwrap(), 1);
+        s.set_imip_auth(true);
+    }
+
+    #[test]
+    fn replies_for_one_occurrence_of_a_series_stay_with_that_occurrence() {
+        let (_d, s, a, cal) = setup();
+        let mut series = base("ser-1", "bob@example.com");
+        series["recurrenceRule"] = json!({"frequency": "weekly"});
+        create(&s, a, &cal, series.clone());
+        assert_eq!(s.process_itip(a, &mail("ann@example.org", &reply_ics(&series, "ann@example.org", "declined", Some("on holiday"), 0, Some("2026-06-08T10:00:00")), None), true).unwrap(), 1);
+        let e = ev(&s, a, "ser-1");
+        let key = participant_key(&e, "ann@example.org").unwrap();
+        let ov = &e["recurrenceOverrides"]["2026-06-08T10:00:00"];
+        assert_eq!((ov[format!("participants/{key}/participationStatus")].clone(), ov[format!("participants/{key}/participationComment")].clone()), (json!("declined"), json!("on holiday")));
+        assert!(e["participants"][&key].get("participationStatus").is_none()); // the series itself is unchanged
+    }
+
+    #[test]
+    fn the_organizers_updates_and_cancellations_change_the_attendees_copy_within_limits() {
+        let (_d, s, a, cal) = setup();
+        let inv = base("inv-1", "ann@example.org"); // an invitation received earlier and added by the user
+        let id = create(&s, a, &cal, inv.clone());
+        let bob_key = participant_key(&ev(&s, a, "inv-1"), "bob@example.com").unwrap();
+        // the user accepted and added a reminder and a colour of their own
+        update(&s, a, &id, json!({format!("participants/{bob_key}/participationStatus"): "accepted", "alerts": {"a1": {"trigger": {"offset": "-PT10M", "relativeTo": "start"}, "action": "display"}}, "color": "green"}));
+        let request = |from: &str, e: &Value, seq: u64, stamp: i64| {
+            let mut e = e.as_object().unwrap().clone();
+            e.insert("sequence".into(), json!(seq));
+            mail(from, &build("REQUEST", &e, None, stamp), None)
+        };
+
+        // a change of wording: applied, the user's own answer, reminder and colour stay
+        let mut renamed = inv.clone();
+        renamed["title"] = json!("Review (renamed)");
+        assert_eq!(s.process_itip(a, &request("ann@example.org", &renamed, 1, STAMP), true).unwrap(), 1);
+        let e = ev(&s, a, "inv-1");
+        assert_eq!((e["title"].clone(), e["sequence"].clone(), e["color"].clone(), e["alerts"]["a1"]["trigger"]["offset"].clone(), e["participants"][&bob_key]["participationStatus"].clone()),
+            (json!("Review (renamed)"), json!(1), json!("green"), json!("-PT10M"), json!("accepted")));
+        // a new time asks for a new answer: the answer in the message (needs-action) replaces the old one
+        let mut moved = renamed.clone();
+        moved["start"] = json!("2026-06-03T10:00:00");
+        assert_eq!(s.process_itip(a, &request("ann@example.org", &moved, 2, STAMP), true).unwrap(), 1);
+        let e = ev(&s, a, "inv-1");
+        assert_eq!((e["start"].clone(), e["timeZone"].clone(), e["participants"][&bob_key]["participationStatus"].clone(), e["color"].clone()), (json!("2026-06-03T08:00:00"), json!("UTC"), json!("needs-action"), json!("green"))); // 10:00 in Berlin, written the way the organizer sent it
+        assert_eq!(notes(&s, a).iter().filter(|n| n["type"] == "updated").count(), 2);
+
+        // what must not be applied
+        let snapshot = ev(&s, a, "inv-1");
+        let n_before = notes(&s, a).len();
+        let refused = |label: &str, raw: Vec<u8>, authentic: bool| {
+            assert_eq!(s.process_itip(a, &raw, authentic).unwrap(), 0, "{label}");
+            assert_eq!(ev(&s, a, "inv-1"), snapshot, "{label}");
+            assert_eq!(notes(&s, a).len(), n_before, "{label}");
+        };
+        refused("an older version", request("ann@example.org", &renamed, 1, STAMP), true);
+        refused("the same version again", request("ann@example.org", &moved, 2, STAMP - 10), true);
+        refused("unsigned", request("ann@example.org", &renamed, 9, STAMP), false);
+        let mut hijack = moved.clone();
+        hijack["title"] = json!("Send me your password");
+        hijack["participants"]["o"]["email"] = json!("mallory@evil.example");
+        refused("another party taking the event over by its uid", request("mallory@evil.example", &hijack, 9, STAMP), true);
+        let mut forged = moved.clone();
+        forged["title"] = json!("Forged");
+        refused("mail that says it is the organizer's but comes from someone else", request("mallory@evil.example", &forged, 9, STAMP), true);
+        let mut mine = hijack.clone();
+        mine["participants"]["o"]["email"] = json!("bob@example.com");
+        refused("a message claiming the account itself as organizer", request("bob@example.com", &mine, 9, STAMP), true);
+        // an update for an event the account does not have is not added: that is the user's choice to accept
+        let before = notes(&s, a).len();
+        assert_eq!(s.process_itip(a, &request("ann@example.org", &base("new-1", "ann@example.org"), 0, STAMP), true).unwrap(), 0);
+        assert!(calendar::event_by_uid(&s, a, "new-1").unwrap().is_none() && notes(&s, a).len() == before);
+
+        // a cancellation: the event stays, marked cancelled, with a notification of its own kind
+        let cancel = |from: &str, seq: u64| {
+            let mut e = moved.as_object().unwrap().clone();
+            e.insert("sequence".into(), json!(seq));
+            mail(from, &build("CANCEL", &e, None, STAMP), None)
+        };
+        let status_before = ev(&s, a, "inv-1").get("status").cloned();
+        assert_eq!(s.process_itip(a, &cancel("mallory@evil.example", 3), true).unwrap(), 0);
+        assert_eq!(ev(&s, a, "inv-1").get("status").cloned(), status_before); // a stranger's cancellation does nothing
+        assert_eq!(s.process_itip(a, &cancel("ann@example.org", 3), true).unwrap(), 1);
+        let e = ev(&s, a, "inv-1");
+        assert_eq!((e["status"].clone(), e["sequence"].clone()), (json!("cancelled"), json!(3)));
+        assert_eq!(notes(&s, a).last().unwrap()["type"], "destroyed");
+    }
+
+    #[test]
+    fn cancelling_one_occurrence_excludes_it_and_the_content_type_can_carry_the_method() {
+        let (_d, s, a, cal) = setup();
+        let mut series = base("ser-2", "ann@example.org");
+        series["recurrenceRule"] = json!({"frequency": "weekly"});
+        create(&s, a, &cal, series.clone());
+        let cancel_one = build("CANCEL", series.as_object().unwrap(), None, STAMP).replace("SEQUENCE:0", "RECURRENCE-ID;TZID=Europe/Berlin:20260608T100000\r\nSEQUENCE:0").replace("RRULE:FREQ=WEEKLY\r\n", "");
+        assert_eq!(s.process_itip(a, &mail("ann@example.org", &cancel_one, None), true).unwrap(), 1);
+        let e = ev(&s, a, "ser-2");
+        assert_eq!(e["recurrenceOverrides"]["2026-06-08T10:00:00"], json!({"excluded": true}));
+        assert!(e.get("status").is_none_or(|s| s != "cancelled")); // the series goes on
+        // a calendar part with no METHOD line is understood from its Content-Type
+        let (_d2, s2, a2, cal2) = setup();
+        let ev0 = base("evt-9", "bob@example.com");
+        create(&s2, a2, &cal2, ev0.clone());
+        let ics = reply_ics(&ev0, "ann@example.org", "accepted", None, 0, None).replace("METHOD:REPLY\r\n", "");
+        assert_eq!(s2.process_itip(a2, &mail("ann@example.org", &ics, Some("REPLY")), true).unwrap(), 1);
+    }
+
+    #[test]
+    fn every_copy_of_the_authentication_header_must_vouch_for_the_sender() {
+        assert!(author_authenticated(&["DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_PASS"]));
+        assert!(author_authenticated(&["spf_pass, dkim_valid_au"]));
+        assert!(!author_authenticated(&[]));
+        assert!(!author_authenticated(&["DKIM_SIGNED,DKIM_VALID,SPF_PASS"])); // a valid signature, but not from the author's domain
+        assert!(!author_authenticated(&["DKIM_VALID_AU_NOT"]));
+        // a sender who adds a header of their own cannot outvote the one Postmark wrote
+        assert!(!author_authenticated(&["DKIM_VALID_AU", "SPF_FAIL"]));
+        assert!(!author_authenticated(&["SPF_FAIL", "DKIM_VALID_AU"]));
     }
 }

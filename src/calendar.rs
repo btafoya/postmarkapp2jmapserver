@@ -3,7 +3,7 @@
 //! "synthetic ids" with an error, which makes Bulwark expand recurrences itself.
 use crate::{
     jmap_mail::{M, MErr, bad, id, parse_id, rfc3339},
-    store::{Kind, Result as StoreResult, Store, TY_CALENDAR, TY_CALEVENT, Txn, now},
+    store::{Kind, Result as StoreResult, Store, TY_CALENDAR, TY_CALEVENT, TY_CALNOTE, Txn, now},
 };
 use jiff::{civil::DateTime, tz::TimeZone};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
@@ -85,7 +85,7 @@ pub(crate) fn duration_secs(s: &str) -> Option<i64> {
 
 /// (utcStart, utcEnd, recurring, until) of an event. Floating events (no timeZone) are read as UTC.
 // ponytail: floating and all-day events are placed in UTC, so a range query can be off by the viewer's offset at the edges.
-fn timing(m: &Map<String, Value>) -> Result<(Option<i64>, Option<i64>, bool, Option<i64>), String> {
+pub(crate) fn timing(m: &Map<String, Value>) -> Result<(Option<i64>, Option<i64>, bool, Option<i64>), String> {
     let tz = m.get("timeZone").and_then(Value::as_str);
     let start = match m.get("start").and_then(Value::as_str) {
         Some(s) => Some(local_to_utc(s, tz)?),
@@ -893,19 +893,175 @@ pub fn event_query(s: &Store, acct: u32, args: &Value) -> M {
 
 // ---- the small objects Bulwark asks for around events ----
 
-/// Invitations and changes are not delivered by this server yet, so there are never any notifications.
-pub fn notification_query(args: &Value) -> M {
-    Ok(json!({"accountId": args["accountId"], "queryState": "0", "canCalculateChanges": false, "position": 0, "ids": [], "total": 0}))
+/// Who made a change that arrived by mail, and what they said about it.
+pub(crate) struct Remote {
+    pub by_name: Option<String>,
+    pub by_email: String,
+    pub comment: Option<String>,
+    /// `updated`, or `destroyed` for a cancellation.
+    pub kind: &'static str,
 }
 
-pub fn notification_get(args: &Value) -> M {
-    let ids: Vec<&str> = args["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    Ok(json!({"accountId": args["accountId"], "state": "0", "list": [], "notFound": ids}))
+/// Newest notifications kept per account; older ones are dropped.
+const MAX_NOTIFICATIONS: i64 = 500;
+
+/// Change the event with this uid because of a scheduling message (an update from the organizer, an attendee's reply, a cancellation), and leave a
+/// notification. `f` sees the event as clients see it and returns its new body, or None to leave it alone; it runs under the store's lock, so it must not call the store.
+/// Returns whether the event was changed.
+pub(crate) fn remote_change(s: &Store, acct: u32, uid: &str, f: impl FnOnce(&Map<String, Value>) -> Option<(Map<String, Value>, Remote)>) -> StoreResult<bool> {
+    s.txn(|t| {
+        let Some(n) = t.tx.query_row("SELECT id FROM calendar_events WHERE account_id=? AND uid=?", params![acct, uid], |r| r.get::<_, i64>(0)).optional()? else { return Ok(false) };
+        let Some(row) = load_event(&t.tx, acct, n as u64)? else { return Ok(false) };
+        let Some((mut ev, who)) = f(&row.json().as_object().cloned().unwrap_or_default()) else { return Ok(false) };
+        for k in SERVER_OWNED.iter().chain(CLIENT_ONLY.iter()) {
+            ev.remove(*k);
+        }
+        ev.entry("@type").or_insert(json!("Event"));
+        if validate(&ev).is_err() || serde_json::to_string(&ev).map_or(0, |x| x.len()) > MAX_EVENT {
+            return Ok(false);
+        }
+        let ts = now();
+        if write_event(t, acct, row.id, &row.uid, &ev, &row.cals, row.created, ts, false)?.is_err() {
+            return Ok(false);
+        }
+        t.change(acct, TY_CALEVENT, row.id, Kind::Updated);
+        let after = load_event(&t.tx, acct, row.id)?.map(|r| r.json()).unwrap_or(Value::Null);
+        let nid = t.next_id(acct, TY_CALNOTE)?;
+        t.tx.execute(
+            "INSERT INTO calendar_notifications VALUES (?,?,?,?,?,?,?,?,?)",
+            params![acct, nid as i64, ts, who.kind, row.id as i64, who.by_name, who.by_email, who.comment, after.to_string()],
+        )?;
+        t.change(acct, TY_CALNOTE, nid, Kind::Created);
+        // Only the newest are kept.
+        let old: Vec<i64> = {
+            let mut st = t.tx.prepare("SELECT id FROM calendar_notifications WHERE account_id=? ORDER BY id DESC LIMIT -1 OFFSET ?")?;
+            st.query_map(params![acct, MAX_NOTIFICATIONS], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?
+        };
+        for o in old {
+            t.tx.execute("DELETE FROM calendar_notifications WHERE account_id=? AND id=?", params![acct, o])?;
+            t.change(acct, TY_CALNOTE, o as u64, Kind::Destroyed);
+        }
+        Ok(true)
+    })
 }
 
-pub fn notification_set(args: &Value) -> M {
-    let missing = |k: &str| -> Map<String, Value> { args[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(|i| (i.to_string(), json!({"type": "notFound"}))).collect() };
-    Ok(json!({"accountId": args["accountId"], "oldState": "0", "newState": "0", "created": null, "updated": null, "destroyed": null, "notDestroyed": nul(missing("destroy"))}))
+/// The event with this uid as clients see it, if the account has one.
+#[cfg(test)]
+pub(crate) fn event_by_uid(s: &Store, acct: u32, uid: &str) -> StoreResult<Option<Map<String, Value>>> {
+    s.read(|c| {
+        let Some(n) = c.query_row("SELECT id FROM calendar_events WHERE account_id=? AND uid=?", params![acct, uid], |r| r.get::<_, i64>(0)).optional()? else { return Ok(None) };
+        Ok(load_event(c, acct, n as u64)?.and_then(|r| r.json().as_object().cloned()))
+    })
+}
+
+fn notification_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let (id_, created, kind, event_id): (i64, i64, String, Option<i64>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+    let (name, email, comment, event): (Option<String>, String, Option<String>, String) = (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
+    Ok(json!({"id": id('n', id_ as u64), "created": rfc3339(created), "type": kind, "calendarEventId": event_id.map(|e| id('v', e as u64)), "changedBy": {"name": name, "email": email},
+        "comment": comment, "isDraft": false, "event": serde_json::from_str::<Value>(&event).unwrap_or(Value::Null)}))
+}
+
+const NOTIFICATION_COLS: &str = "id, created, kind, event_id, by_name, by_email, comment, event";
+
+/// RFC 9553-style notifications about changes other participants made to events in the account (replies, updates, cancellations that arrived by mail).
+pub fn notification_query(s: &Store, acct: u32, args: &Value) -> M {
+    let asc = args["sort"].as_array().and_then(|a| a.first()).map_or(true, |x| x["isAscending"].as_bool().unwrap_or(true));
+    let (pos, limit) = (args["position"].as_i64().unwrap_or(0).max(0), args["limit"].as_u64().unwrap_or(MAX_QUERY as u64).min(MAX_QUERY as u64));
+    let (ids, total): (Vec<i64>, i64) = s.read(|c| {
+        let total = c.query_row("SELECT COUNT(*) FROM calendar_notifications WHERE account_id=?", [acct], |r| r.get(0))?;
+        let mut st = c.prepare(&format!("SELECT id FROM calendar_notifications WHERE account_id=? ORDER BY created {0}, id {0} LIMIT ? OFFSET ?", if asc { "ASC" } else { "DESC" }))?;
+        let ids = st.query_map(params![acct, limit as i64, pos], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok((ids, total))
+    })?;
+    Ok(json!({"accountId": args["accountId"], "queryState": s.state(acct, TY_CALNOTE)?.to_string(), "canCalculateChanges": false, "position": pos, "ids": ids.into_iter().map(|i| id('n', i as u64)).collect::<Vec<_>>(), "total": total}))
+}
+
+pub fn notification_get(s: &Store, acct: u32, args: &Value) -> M {
+    let keep: Option<Vec<&str>> = args["properties"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect());
+    let pick = |mut v: Value| {
+        if let (Some(k), Some(o)) = (&keep, v.as_object_mut()) {
+            o.retain(|name, _| name == "id" || k.contains(&name.as_str()));
+        }
+        v
+    };
+    let (mut list, mut not_found) = (vec![], vec![]);
+    s.read(|c| {
+        match args["ids"].as_array() {
+            None => {
+                let mut st = c.prepare(&format!("SELECT {NOTIFICATION_COLS} FROM calendar_notifications WHERE account_id=? ORDER BY id LIMIT ?"))?;
+                for r in st.query_map(params![acct, MAX_OBJECTS as i64], notification_json)? {
+                    list.push(pick(r?));
+                }
+            }
+            Some(ids) if ids.len() > MAX_OBJECTS => return Err("requestTooLarge".into()),
+            Some(ids) => {
+                for raw in ids.iter().filter_map(Value::as_str) {
+                    let n = parse_id('n', raw).and_then(|n| c.query_row(&format!("SELECT {NOTIFICATION_COLS} FROM calendar_notifications WHERE account_id=? AND id=?"), params![acct, n as i64], notification_json).optional().ok().flatten());
+                    match n {
+                        Some(v) => list.push(pick(v)),
+                        None => not_found.push(raw.to_string()),
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(|e| if e.to_string() == "requestTooLarge" { MErr("requestTooLarge", "ask for fewer notifications".into()) } else { MErr::from(e) })?;
+    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_CALNOTE)?.to_string(), "list": list, "notFound": not_found}))
+}
+
+/// Notifications are only ever acknowledged (deleted) by the user.
+pub fn notification_set(s: &Store, acct: u32, args: &Value) -> M {
+    let old = s.state(acct, TY_CALNOTE)?;
+    let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
+    s.txn(|t| {
+        for raw in args["destroy"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let n = parse_id('n', raw);
+            let gone = n.map(|n| t.tx.execute("DELETE FROM calendar_notifications WHERE account_id=? AND id=?", params![acct, n as i64])).transpose()?.unwrap_or(0) > 0;
+            if gone {
+                t.change(acct, TY_CALNOTE, n.unwrap_or(0), Kind::Destroyed);
+                destroyed.push(raw.to_string());
+            } else {
+                not_destroyed.insert(raw.to_string(), json!({"type": "notFound"}));
+            }
+        }
+        Ok(())
+    })?;
+    let refused = |k: &str| -> Map<String, Value> { args[k].as_object().into_iter().flatten().map(|(c, _)| (c.clone(), json!({"type": "forbidden"}))).collect() };
+    Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_CALNOTE)?.to_string(), "created": null, "updated": null,
+        "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) }, "notCreated": nul(refused("create")), "notUpdated": nul(refused("update")), "notDestroyed": nul(not_destroyed)}))
+}
+
+/// `CalendarEvent/parse`: read uploaded `.ics` files (or the calendar part of a received message) as events. Each event carries the iTIP `method` if the file had one.
+pub fn event_parse(s: &Store, acct: u32, args: &Value) -> M {
+    let ids = args["blobIds"].as_array().ok_or_else(|| bad("blobIds"))?;
+    if ids.len() > MAX_OBJECTS {
+        return Err(MErr("requestTooLarge", "too many blobIds".into()));
+    }
+    let (mut parsed, mut not_parsable, mut not_found) = (Map::new(), vec![], vec![]);
+    for raw in ids.iter().filter_map(Value::as_str) {
+        match crate::jmap::load_blob(s, acct, raw)? {
+            None => not_found.push(raw.to_string()),
+            Some((bytes, _)) => match std::str::from_utf8(&bytes).ok().and_then(|t| crate::icsparse::parse(t).ok()).filter(|c| !c.events.is_empty()) {
+                None => not_parsable.push(raw.to_string()),
+                Some(c) => {
+                    let events: Vec<Value> = c
+                        .events
+                        .into_iter()
+                        .map(|p| {
+                            let mut e = p.event;
+                            if let Some(m) = &c.method {
+                                e.insert("method".into(), json!(m));
+                            }
+                            Value::Object(e)
+                        })
+                        .collect();
+                    parsed.insert(raw.to_string(), Value::Array(events));
+                }
+            },
+        }
+    }
+    Ok(json!({"accountId": args["accountId"], "parsed": nul(parsed), "notParsable": not_parsable, "notFound": not_found}))
 }
 
 /// The addresses the account may invite from: its own and its aliases, as `mailto:` scheduling addresses.
