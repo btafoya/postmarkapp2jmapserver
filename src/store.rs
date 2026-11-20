@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS vacation (account_id INTEGER PRIMARY KEY, enabled INT
 CREATE TABLE IF NOT EXISTS identity_props (account_id INTEGER, email TEXT, name TEXT NOT NULL DEFAULT '', text_sig TEXT NOT NULL DEFAULT '', html_sig TEXT NOT NULL DEFAULT '', PRIMARY KEY (account_id, email)) WITHOUT ROWID;
 -- Storage limit in bytes for an account; no row = unlimited.
 CREATE TABLE IF NOT EXISTS quotas (account_id INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);
+-- Full-text index over subject, body text and people, keyed by emails.rowid. `acct` holds a token like a7 so a search is scoped to one account inside the index. Contentless: it stores tokens only (rebuild with `reindex`).
+CREATE VIRTUAL TABLE IF NOT EXISTS email_fts USING fts5(acct, subject, body, addrs, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS email_fts_delete AFTER DELETE ON emails BEGIN DELETE FROM email_fts WHERE rowid=old.rowid; END;
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auto_sent (account_id INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS auto_sent_recent ON auto_sent (account_id, kind, at);

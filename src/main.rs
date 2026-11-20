@@ -75,6 +75,7 @@ async fn run() -> store::Result<()> {
             }
             println!("quota updated for {email}");
         }
+        (Some("reindex"), _) => println!("indexed {} messages for search", store.reindex_search()?),
         (Some("backup"), Some(dest)) => {
             store.backup(Path::new(dest))?;
             println!("backup written to {dest} (a data directory: point P2J_DATA at it to restore; the key file is not included)");
@@ -175,7 +176,7 @@ async fn run() -> store::Result<()> {
             notify_ready();
             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | backup <empty-dir> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }

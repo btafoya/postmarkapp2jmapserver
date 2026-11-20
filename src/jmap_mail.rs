@@ -203,10 +203,39 @@ fn like(s: &str) -> String {
     format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 
-fn filter_sql(f: &Value, p: &mut Vec<Sql>) -> Result<String, MErr> {
+/// A full-text condition on `col` (None: subject, body and people). Every word must match, each as a prefix.
+/// Words are split on non-alphanumerics the way the index tokenizes, so nothing in the text can become query syntax.
+fn fts(p: &mut Vec<Sql>, acct: u32, col: Option<&str>, v: &Value) -> Result<String, MErr> {
+    let raw = v.as_str().ok_or_else(|| bad("text filter must be a string"))?;
+    let words: Vec<String> = raw.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(16).map(|w| format!("\"{w}\"*")).collect();
+    if words.is_empty() {
+        // Punctuation only: nothing to tokenize, so scan the subject and preview for the characters themselves.
+        let t = like(raw);
+        p.extend([Sql::Text(t.clone()), Sql::Text(t)]);
+        return Ok("(e.subject LIKE ? ESCAPE '\\' OR e.preview LIKE ? ESCAPE '\\')".into());
+    }
+    let q = words.join(" ");
+    // The account token keeps the match list to this account; without it a common word lists every account's mail.
+    p.push(Sql::Text(match col {
+        Some(c) => format!("acct : \"a{acct}\" AND {c} : ({q})"),
+        None => format!("acct : \"a{acct}\" AND ({q})"),
+    }));
+    Ok("e.rowid IN (SELECT rowid FROM email_fts WHERE email_fts MATCH ?)".into())
+}
+
+/// Does every match have to satisfy a full-text term (one at the top, or inside AND nodes only)?
+fn has_positive_text(f: &Value) -> bool {
+    match f["operator"].as_str() {
+        Some("AND") => f["conditions"].as_array().is_some_and(|c| c.iter().any(has_positive_text)),
+        Some(_) => false,
+        None => ["text", "body", "subject"].iter().any(|k| f.get(*k).is_some_and(|v| v.as_str().is_some_and(|s| s.chars().any(char::is_alphanumeric)))),
+    }
+}
+
+fn filter_sql(f: &Value, p: &mut Vec<Sql>, acct: u32) -> Result<String, MErr> {
     let o = f.as_object().ok_or_else(|| bad("filter must be an object"))?;
     if let Some(op) = o.get("operator") {
-        let parts = o["conditions"].as_array().ok_or_else(|| bad("conditions"))?.iter().map(|c| filter_sql(c, p)).collect::<Result<Vec<_>, _>>()?;
+        let parts = o["conditions"].as_array().ok_or_else(|| bad("conditions"))?.iter().map(|c| filter_sql(c, p, acct)).collect::<Result<Vec<_>, _>>()?;
         if parts.is_empty() {
             return Ok("1".into());
         }
@@ -246,9 +275,9 @@ fn filter_sql(f: &Value, p: &mut Vec<Sql>) -> Result<String, MErr> {
             "minSize" => { p.push(Sql::Integer(num(v)?)); "e.size >= ?".into() }
             "maxSize" => { p.push(Sql::Integer(num(v)?)); "e.size < ?".into() }
             "hasAttachment" => { p.push(Sql::Integer(v.as_bool().ok_or_else(|| bad("bool"))? as i64)); "e.has_attachment = ?".into() }
-            // ponytail: text/body search scans the stored preview, not the full body; FTS5 in stage 4.
-            "text" => text(p, &["e.subject", "e.from_addrs", "e.to_addrs", "e.cc_addrs", "e.preview"], v)?,
-            "body" => text(p, &["e.preview"], v)?,
+            // Full-text (FTS5): whole words, the last one as a prefix, so "quart" finds "quarterly".
+            "text" => fts(p, acct, None, v)?,
+            "body" => fts(p, acct, Some("body"), v)?,
             "from" => text(p, &["e.from_addrs"], v)?,
             "to" => text(p, &["e.to_addrs"], v)?,
             "cc" => text(p, &["e.cc_addrs"], v)?,
@@ -258,7 +287,7 @@ fn filter_sql(f: &Value, p: &mut Vec<Sql>) -> Result<String, MErr> {
                 p.extend(ids.iter().map(|i| Sql::Integer(*i as i64)));
                 format!("EXISTS (SELECT 1 FROM email_mailboxes m WHERE m.account_id=e.account_id AND m.email_id=e.id{not_in})")
             }
-            "subject" => text(p, &["e.subject"], v)?,
+            "subject" => fts(p, acct, Some("subject"), v)?,
             _ => return Err(MErr("unsupportedFilter", format!("unsupported filter {k}"))),
         });
     }
@@ -294,10 +323,13 @@ pub fn email_query(s: &Store, acct: u32, args: &Value) -> M {
     let mut p = vec![Sql::Integer(acct as i64)];
     let filt = match &args["filter"] {
         Value::Null => "1".to_string(),
-        f => filter_sql(f, &mut p)?,
+        f => filter_sql(f, &mut p, acct)?,
     };
     let order = order_sql(args)?;
-    let where_ = format!("e.account_id = ? AND {filt}");
+    // `+` stops SQLite using the account index, so a positive full-text term (a short list) drives the lookup instead of a scan
+    // of the whole account; with OR or NOT around it that would turn into a scan of every account, so it is left alone.
+    let account = if has_positive_text(&args["filter"]) { "+e.account_id" } else { "e.account_id" };
+    let where_ = format!("{account} = ? AND {filt}");
     let collapse = args["collapseThreads"].as_bool().unwrap_or(false);
     let pos = args["position"].as_i64().unwrap_or(0);
     let limit = args["limit"].as_u64().unwrap_or(MAX_OBJECTS as u64).min(MAX_OBJECTS as u64) as usize;
@@ -654,6 +686,19 @@ fn highlight(text: &str, terms: &[String]) -> Option<String> {
     Some(out + &esc(&text[at..]))
 }
 
+/// Up to 255 characters of `body` around its first match, marked, with "…" where it was cut. None when nothing matches.
+fn preview_around(body: &str, terms: &[String]) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let first = terms.iter().filter_map(|t| lower.find(t.as_str())).min()?;
+    // A little lead-in before the match, then whitespace collapsed so line breaks do not eat the budget.
+    let start = body[..first].char_indices().rev().nth(39).map(|(i, _)| i).unwrap_or(0);
+    let rest = &body[start..];
+    let window: String = rest.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(255).collect();
+    let cut = window.len() < rest.split_whitespace().collect::<Vec<_>>().join(" ").len();
+    let marked = highlight(&window, terms)?;
+    Some(format!("{}{marked}{}", if start > 0 { "…" } else { "" }, if cut { "…" } else { "" }))
+}
+
 pub fn search_snippet_get(s: &Store, acct: u32, args: &Value) -> M {
     let ids = args["emailIds"].as_array().ok_or_else(|| bad("emailIds"))?;
     if ids.len() > MAX_OBJECTS {
@@ -667,8 +712,9 @@ pub fn search_snippet_get(s: &Store, acct: u32, args: &Value) -> M {
         match parse_id('e', raw).and_then(|n| mail::email(s, acct, n).transpose()).transpose()? {
             None => not_found.push(raw.to_string()),
             Some(m) => {
-                let preview: String = m.preview.chars().take(255).collect();
-                list.push(json!({"emailId": raw, "subject": highlight(&m.subject, &terms), "preview": highlight(&preview, &terms)}));
+                // The whole stored body, so a match deep in a long message still shows; the short preview if the blob is unreadable.
+                let body = s.blob(&m.blob_id)?.map(|raw| mail::body_text(&raw)).unwrap_or(m.preview);
+                list.push(json!({"emailId": raw, "subject": highlight(&m.subject, &terms), "preview": preview_around(&body, &terms)}));
             }
         }
     }

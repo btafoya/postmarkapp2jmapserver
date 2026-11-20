@@ -48,6 +48,28 @@ fn addrs(a: Option<mail_parser::AddressList>) -> Vec<Addr> {
     .unwrap_or_default()
 }
 
+/// Most body text indexed per message (and read for snippets); the rest of a huge message is not searchable.
+const MAX_INDEXED_BODY: usize = 1 << 20;
+
+/// What the full-text index holds for a message: its readable text (HTML converted) and the people on it.
+pub fn search_fields(msg: &mail_parser::Message) -> (String, String) {
+    let mut body = msg.text_bodies().collect::<Vec<_>>().join("\n");
+    if body.len() > MAX_INDEXED_BODY {
+        let mut end = MAX_INDEXED_BODY;
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body.truncate(end);
+    }
+    let people = [msg.from(), msg.to(), msg.cc()].into_iter().flat_map(addrs).map(|a| format!("{} {}", a.name.unwrap_or_default(), a.email)).collect::<Vec<_>>().join(" ");
+    (body, people)
+}
+
+/// The searchable body text of a stored message.
+pub fn body_text(raw: &[u8]) -> String {
+    MessageParser::default().parse(raw).map(|m| search_fields(&m).0).unwrap_or_default()
+}
+
 fn j(v: &[Addr]) -> String {
     serde_json::to_string(v).unwrap()
 }
@@ -70,6 +92,7 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
     let cc = j(&addrs(msg.cc()));
     let preview = msg.body_preview(256).map(|p| p.trim().to_string()).unwrap_or_default();
     let has_attachment = msg.attachments().len() > 0;
+    let (body, people) = search_fields(&msg);
 
     store.txn(|t| {
         if let Some(k) = &d.dedupe {
@@ -104,6 +127,8 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
                 msg.subject().unwrap_or_default(), from, to, cc, preview, has_attachment, d.spam_score
             ],
         )?;
+        let rowid = t.tx.last_insert_rowid();
+        t.tx.execute("INSERT INTO email_fts(rowid, acct, subject, body, addrs) VALUES (?,?,?,?,?)", params![rowid, format!("a{}", d.acct), msg.subject().unwrap_or_default(), body, people])?;
         for m in &d.mailbox_ids {
             t.tx.execute("INSERT OR IGNORE INTO email_mailboxes VALUES (?,?,?,?)", params![d.acct, *m as i64, d.received_at, id as i64])?;
             t.change(d.acct, TY_MAILBOX, *m, Kind::Updated); // counts changed
@@ -117,6 +142,33 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
 }
 
 impl Store {
+    /// Rebuild the full-text index from the stored messages (after an upgrade from before it existed, or if it is lost).
+    /// Returns how many messages were indexed. Safe to run while the server is up: it works in small transactions.
+    pub fn reindex_search(&self) -> Result<usize> {
+        self.txn(|t| Ok(t.tx.execute("INSERT INTO email_fts(email_fts) VALUES('delete-all')", [])?))?;
+        let (mut last, mut n) = (0i64, 0);
+        loop {
+            let batch: Vec<(i64, u32, String)> = self.read(|c| {
+                let mut s = c.prepare("SELECT rowid, account_id, blob_id FROM emails WHERE rowid>? ORDER BY rowid LIMIT 200")?;
+                Ok(s.query_map([last], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?)
+            })?;
+            let Some(&(end, _, _)) = batch.last() else { return Ok(n) };
+            for (rowid, acct, blob) in batch {
+                let Some(bytes) = self.blob(&blob)? else { continue };
+                let Some(msg) = MessageParser::default().parse(&bytes) else { continue };
+                let (body, people) = search_fields(&msg);
+                self.txn(|t| {
+                    // A delivery that raced us may have indexed this row already.
+                    t.tx.execute("DELETE FROM email_fts WHERE rowid=?", [rowid])?;
+                    t.tx.execute("INSERT INTO email_fts(rowid, acct, subject, body, addrs) VALUES (?,?,?,?,?)", params![rowid, format!("a{acct}"), msg.subject().unwrap_or_default(), body, people])?;
+                    Ok(())
+                })?;
+                n += 1;
+            }
+            last = end;
+        }
+    }
+
     /// Was a message with this dedupe key already stored?
     pub fn delivered(&self, key: &[u8]) -> Result<bool> {
         self.read(|c| Ok(c.query_row("SELECT 1 FROM dedupe WHERE key=?", [key], |_| Ok(())).optional()?.is_some()))

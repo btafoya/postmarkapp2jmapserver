@@ -689,6 +689,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_text_search_covers_the_whole_body_and_follows_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let a = store.create_account("bob@example.com").unwrap();
+        let tok = store.create_token(a).unwrap();
+        let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        let put = |raw: String| format!("e{:x}", mail::deliver(&store, mail::Delivery { acct: a, raw: raw.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap().unwrap());
+        // the word is far past the 255-character preview
+        let deep = put(format!("From: a@x.org\r\nTo: bob@example.com\r\nSubject: Quarterly report\r\n\r\n{}zebra crossing ahead\r\n", "lorem ipsum ".repeat(50)));
+        let cafe = put("From: =?utf-8?Q?Zo=C3=AB?= <zoe@bakery.example>\r\nTo: bob@example.com\r\nSubject: =?utf-8?Q?Caf=C3=A9_menu?=\r\n\r\ncroissants & coffee\r\n".into());
+        let html = put("From: a@x.org\r\nTo: bob@example.com\r\nSubject: Billing\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Invoice <b>7741</b> attached</p>\r\n".into());
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let acc = account_id(a);
+        let find = |f: Value| {
+            let (app, tok, acc) = (app.clone(), tok.clone(), acc.clone());
+            async move {
+                let r = rpc(&app, &tok, json!([["Email/query", {"accountId": acc, "filter": f, "sort": [{"property": "subject"}]}, "q"]])).await;
+                assert_eq!(r[0][0], "Email/query", "{}", r[0][1]);
+                let mut ids: Vec<String> = r[0][1]["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect();
+                ids.sort();
+                ids
+            }
+        };
+        let sorted = |mut v: Vec<&String>| { v.sort(); v.into_iter().cloned().collect::<Vec<_>>() };
+
+        // another account holding the same words: neither sees the other's mail, on the plain, AND and NOT paths
+        let eve = store.create_account("eve@example.com").unwrap();
+        let eve_tok = store.create_token(eve).unwrap();
+        let eve_inbox = store.mailbox_by_role(eve, "inbox").unwrap().unwrap().id;
+        let eve_mail = format!("e{:x}", mail::deliver(&store, mail::Delivery { acct: eve, raw: b"From: a@x.org\r\nTo: eve@example.com\r\nSubject: Zebra facts\r\n\r\nzebra stripes and a secret\r\n", mailbox_ids: vec![eve_inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap().unwrap());
+        let eve_find = |f: Value| {
+            let (app, tok, acc) = (app.clone(), eve_tok.clone(), account_id(eve));
+            async move { rpc(&app, &tok, json!([["Email/query", {"accountId": acc, "filter": f}, "q"]])).await[0][1]["ids"].clone() }
+        };
+        assert_eq!(find(json!({"text": "zebra"})).await, [deep.clone()]);
+        assert_eq!(eve_find(json!({"text": "zebra"})).await, json!([eve_mail]));
+        assert_eq!(eve_find(json!({"operator": "AND", "conditions": [{"text": "zebra"}, {"text": "secret"}]})).await, json!([eve_mail]));
+        assert_eq!(eve_find(json!({"operator": "NOT", "conditions": [{"text": "secret"}]})).await, json!([]));
+        assert_eq!(eve_find(json!({"operator": "OR", "conditions": [{"text": "quarterly"}, {"text": "cafe"}]})).await, json!([])); // bob's words find nothing of eve's
+        assert_eq!(find(json!({"text": "secret"})).await, Vec::<String>::new());
+
+        // words anywhere in the body, as prefixes, all of them required
+        assert_eq!(find(json!({"text": "zebra"})).await, [deep.clone()]);
+        assert_eq!(find(json!({"text": "zebr cross"})).await, [deep.clone()]);
+        assert_eq!(find(json!({"text": "zebra giraffe"})).await, Vec::<String>::new());
+        assert_eq!(find(json!({"text": "quart report"})).await, [deep.clone()]);
+        // accents are ignored, people are searchable, HTML is searched as text and its tags are not
+        assert_eq!(find(json!({"text": "cafe"})).await, [cafe.clone()]);
+        assert_eq!(find(json!({"text": "zoe bakery"})).await, [cafe.clone()]);
+        assert_eq!(find(json!({"text": "invoice 7741"})).await, [html.clone()]);
+        assert_eq!(find(json!({"text": "strong"})).await, Vec::<String>::new());
+        // body and subject filters stay in their own column
+        assert_eq!((find(json!({"subject": "zebra"})).await, find(json!({"body": "report"})).await), (vec![], vec![]));
+        assert_eq!((find(json!({"subject": "report"})).await, find(json!({"body": "zebra"})).await), ([deep.clone()].to_vec(), [deep.clone()].to_vec()));
+        assert_eq!(find(json!({"operator": "NOT", "conditions": [{"text": "zebra"}]})).await, sorted(vec![&cafe, &html]));
+        // query text cannot become query syntax; punctuation alone falls back to a plain scan
+        for hostile in ["x\" OR \"y", "NEAR(a b)", "a AND", "*", "-zebra", "body:zebra", "(", "\""] {
+            find(json!({"text": hostile})).await;
+        }
+        assert_eq!(find(json!({"text": "-zebra"})).await, [deep.clone()]); // the minus is just punctuation
+        assert_eq!(find(json!({"text": "&"})).await, [cafe.clone()]);
+
+        // the snippet comes from the whole body: the match is shown with lead-in, cut with ellipses
+        let r = rpc(&app, &tok, json!([["SearchSnippet/get", {"accountId": acc, "filter": {"text": "zebra"}, "emailIds": [deep]}, "s"]])).await;
+        let preview = r[0][1]["list"][0]["preview"].as_str().unwrap();
+        assert!(preview.starts_with('…') && preview.contains("<mark>zebra</mark> crossing ahead"), "{preview}");
+        assert!(preview.chars().count() < 300);
+
+        // deleting a message removes it from the index; a lost index is rebuilt from the stored mail
+        let r = rpc(&app, &tok, json!([["Email/set", {"accountId": acc, "destroy": [deep]}, "d"]])).await;
+        assert_eq!(r[0][1]["destroyed"], json!([deep]));
+        assert_eq!(find(json!({"text": "zebra"})).await, Vec::<String>::new());
+        store.read(|c| Ok(c.execute("INSERT INTO email_fts(email_fts) VALUES('delete-all')", [])?)).unwrap();
+        assert_eq!(find(json!({"text": "cafe"})).await, Vec::<String>::new());
+        assert_eq!(store.reindex_search().unwrap(), 3); // every account's remaining mail
+        assert_eq!(find(json!({"text": "cafe"})).await, [cafe]);
+        assert_eq!(eve_find(json!({"text": "zebra"})).await, json!([eve_mail])); // the rebuilt index still keeps accounts apart
+        assert_eq!(find(json!({"text": "zebra"})).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn search_snippets_highlight_what_the_search_matched() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
