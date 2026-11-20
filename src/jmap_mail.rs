@@ -607,6 +607,70 @@ pub fn identity_get(s: &Store, acct: u32, args: &Value) -> M {
     Ok(json!({"accountId": args["accountId"], "state": state, "list": list, "notFound": not_found}))
 }
 
+// ---- SearchSnippet/get (RFC 8621 §5) ----
+
+/// Words to highlight: every text, body and subject term of the filter, except under NOT.
+fn snippet_terms(f: &Value, negated: bool, out: &mut Vec<String>) {
+    if let Some(op) = f["operator"].as_str() {
+        for c in f["conditions"].as_array().into_iter().flatten() {
+            snippet_terms(c, negated ^ (op == "NOT"), out);
+        }
+    } else if !negated {
+        for k in ["text", "body", "subject"] {
+            if let Some(t) = f[k].as_str().filter(|t| !t.is_empty()) {
+                out.push(t.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+/// `text` HTML-escaped with every term wrapped in <mark>; None when nothing matches.
+/// Matching is ASCII case-insensitive, like the LIKE the search itself uses, so the highlight shows what the server matched.
+fn highlight(text: &str, terms: &[String]) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut spans: Vec<(usize, usize)> = terms.iter().flat_map(|t| lower.match_indices(t.as_str()).map(|(i, m)| (i, i + m.len()))).collect();
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = vec![];
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let (mut out, mut at) = (String::new(), 0);
+    for (a, b) in merged {
+        out += &esc(&text[at..a]);
+        out += &format!("<mark>{}</mark>", esc(&text[a..b]));
+        at = b;
+    }
+    Some(out + &esc(&text[at..]))
+}
+
+pub fn search_snippet_get(s: &Store, acct: u32, args: &Value) -> M {
+    let ids = args["emailIds"].as_array().ok_or_else(|| bad("emailIds"))?;
+    if ids.len() > MAX_OBJECTS {
+        return Err(MErr("requestTooLarge", "too many emailIds".into()));
+    }
+    let mut terms = vec![];
+    snippet_terms(&args["filter"], false, &mut terms);
+    terms.truncate(16);
+    let (mut list, mut not_found) = (vec![], vec![]);
+    for raw in ids.iter().filter_map(Value::as_str) {
+        match parse_id('e', raw).and_then(|n| mail::email(s, acct, n).transpose()).transpose()? {
+            None => not_found.push(raw.to_string()),
+            Some(m) => {
+                let preview: String = m.preview.chars().take(255).collect();
+                list.push(json!({"emailId": raw, "subject": highlight(&m.subject, &terms), "preview": highlight(&preview, &terms)}));
+            }
+        }
+    }
+    Ok(json!({"accountId": args["accountId"], "list": list, "notFound": not_found}))
+}
+
 /// Dispatch one method call for an authenticated account.
 pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
     match name {
@@ -615,6 +679,7 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "Mailbox/changes" => changes(s, acct, TY_MAILBOX, 'm', args),
         "Email/query" => email_query(s, acct, args),
         "Email/get" => email_get(s, acct, args),
+        "SearchSnippet/get" => search_snippet_get(s, acct, args),
         "Email/set" => email_set(s, acct, args),
         "Email/changes" => changes(s, acct, TY_EMAIL, 'e', args),
         "Thread/get" => thread_get(s, acct, args),

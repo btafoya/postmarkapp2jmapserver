@@ -599,6 +599,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_snippets_highlight_what_the_search_matched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let a = store.create_account("bob@example.com").unwrap();
+        let tok = store.create_token(a).unwrap();
+        let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        let put = |raw: &str| mail::deliver(&store, mail::Delivery { acct: a, raw: raw.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap().unwrap();
+        let hit = put("From: a@x.org\r\nTo: bob@example.com\r\nSubject: Quarterly <b>report</b> for Q3\r\n\r\nThe REPORT is attached. Nothing else & more.\r\n");
+        let miss = put("From: a@x.org\r\nTo: bob@example.com\r\nSubject: Lunch\r\n\r\nSee you at noon.\r\n");
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let acc = account_id(a);
+        let (hit, miss) = (format!("e{hit:x}"), format!("e{miss:x}"));
+        let snip = |filter: Value| rpc(&app, &tok, json!([["SearchSnippet/get", {"accountId": acc, "filter": filter, "emailIds": [hit, miss, "e999"]}, "s"]]));
+
+        // matches are marked in subject and preview, case-insensitively, with the rest HTML-escaped; no match is null
+        let r = snip(json!({"text": "report"})).await;
+        let list = &r[0][1]["list"];
+        assert_eq!(list[0]["subject"], "Quarterly &lt;b&gt;<mark>report</mark>&lt;/b&gt; for Q3");
+        assert_eq!(list[0]["preview"], "The <mark>REPORT</mark> is attached. Nothing else &amp; more.");
+        assert_eq!((list[1]["emailId"].clone(), list[1]["subject"].clone(), list[1]["preview"].clone()), (json!(miss), Value::Null, Value::Null));
+        assert_eq!(r[0][1]["notFound"], json!(["e999"]));
+
+        // overlapping terms merge into one mark; terms under NOT are not highlighted; subject-only and body-only filters
+        let r = snip(json!({"operator": "AND", "conditions": [{"text": "rep"}, {"text": "report"}, {"operator": "NOT", "conditions": [{"text": "attached"}]}]})).await;
+        assert_eq!(r[0][1]["list"][0]["preview"], "The <mark>REPORT</mark> is attached. Nothing else &amp; more.");
+        let r = snip(json!({"subject": "q3"})).await;
+        assert_eq!((r[0][1]["list"][0]["subject"].as_str().unwrap().contains("<mark>Q3</mark>"), r[0][1]["list"][0]["preview"].clone()), (true, Value::Null).into());
+        let r = snip(Value::Null).await; // no filter: nothing to highlight
+        assert_eq!(r[0][1]["list"][0]["subject"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn vacation_response_over_jmap() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
