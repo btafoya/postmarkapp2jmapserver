@@ -155,6 +155,8 @@ CREATE TABLE IF NOT EXISTS calendar_events (account_id INTEGER, id INTEGER, uid 
   utc_start INTEGER, utc_end INTEGER, recurring INTEGER NOT NULL DEFAULT 0, rec_until INTEGER, title_t TEXT NOT NULL, text_t TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS calendar_event_uid ON calendar_events (account_id, uid);
 CREATE INDEX IF NOT EXISTS calendar_event_start ON calendar_events (account_id, utc_start);
+-- Email alerts already mailed (keyed by when they fell due, so moving an event makes its alert fire again).
+CREATE TABLE IF NOT EXISTS calendar_reminders (account_id INTEGER, event_id INTEGER, alert_id TEXT, fire_at INTEGER, PRIMARY KEY (account_id, event_id, alert_id, fire_at)) WITHOUT ROWID;
 -- Replies, updates and cancellations from other participants that were applied to an event, for the user to acknowledge.
 CREATE TABLE IF NOT EXISTS calendar_notifications (account_id INTEGER, id INTEGER, created INTEGER NOT NULL, kind TEXT NOT NULL, event_id INTEGER, by_name TEXT, by_email TEXT NOT NULL,
   comment TEXT, event TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;

@@ -17,6 +17,7 @@ mod mail;
 mod oauth;
 mod pm_admin;
 mod push;
+mod reminders;
 mod outbound;
 mod secrets;
 mod store;
@@ -164,6 +165,7 @@ async fn run() -> store::Result<()> {
                 hook_auth: var("P2J_INBOUND_AUTH")?,
             };
             tokio::spawn(push::run(store.clone(), push::Pusher::new()));
+            tokio::spawn(reminders::run(store.clone()));
             let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify).with_vault(secrets::Vault::from_env()?);
             let mut j = j;
             if let Ok(mb) = env::var("P2J_MAX_UPLOAD_MB") {
