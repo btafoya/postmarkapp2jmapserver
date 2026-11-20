@@ -8,6 +8,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const FLAG_UP: u8 = 0x01;
+const FLAG_UV: u8 = 0x04;
 const FLAG_AT: u8 = 0x40;
 const MAX_DEPTH: usize = 6;
 const MAX_ITEMS: usize = 32;
@@ -175,10 +176,14 @@ pub fn verify_registration(rp_id: &str, origin: &str, challenge: &[u8], client_d
 
 /// Check a sign-in assertion; returns the authenticator's new signature counter.
 /// A counter that does not move forward (when either side uses one) means a cloned authenticator, and is refused.
-pub fn verify_assertion(rp_id: &str, origin: &str, challenge: &[u8], public_key: &[u8], stored_count: u32, client_data: &[u8], authenticator_data: &[u8], signature: &[u8]) -> R<u32> {
+/// `require_uv`: the authenticator must have checked the user (PIN or biometric); a passkey that signs in alone needs it, a second factor does not.
+pub fn verify_assertion(rp_id: &str, origin: &str, challenge: &[u8], public_key: &[u8], stored_count: u32, client_data: &[u8], authenticator_data: &[u8], signature: &[u8], require_uv: bool) -> R<u32> {
     check_client_data(client_data, "webauthn.get", challenge, origin)?;
     let ad = auth_data(authenticator_data)?;
     check_rp(&ad, rp_id)?;
+    if require_uv && ad.flags & FLAG_UV == 0 {
+        return Err("user verification missing");
+    }
     let key = VerifyingKey::from_sec1_bytes(public_key).map_err(|_| "stored key unusable")?;
     let sig = Signature::from_der(signature).map_err(|_| "bad signature encoding")?;
     let mut signed = authenticator_data.to_vec();
@@ -259,9 +264,18 @@ pub(crate) mod tests {
 
         /// (clientDataJSON, authenticatorData, signature); the counter goes up by one each time, as a real one does.
         pub fn assert(&mut self, rp: &str, origin: &str, challenge: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            self.assert_flags(FLAG_UP, rp, origin, challenge)
+        }
+
+        /// Like `assert`, but the user was verified too (PIN or biometric).
+        pub fn assert_uv(&mut self, rp: &str, origin: &str, challenge: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            self.assert_flags(FLAG_UP | FLAG_UV, rp, origin, challenge)
+        }
+
+        fn assert_flags(&mut self, flags: u8, rp: &str, origin: &str, challenge: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             self.count += 1;
             let cd = Self::client_data("webauthn.get", challenge, origin);
-            let ad = self.auth_data(rp, FLAG_UP, false);
+            let ad = self.auth_data(rp, flags, false);
             let mut signed = ad.clone();
             signed.extend_from_slice(&Sha256::digest(&cd));
             let sig: Signature = self.key.sign(&signed);
@@ -304,8 +318,9 @@ pub(crate) mod tests {
 
         let sign = b"fedcba9876543210fedcba9876543210";
         let (cd, ad, sig) = a.assert(RP, ORIGIN, sign);
-        assert_eq!(verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad, &sig).unwrap(), 1);
-        let check = |rp: &str, origin: &str, challenge: &[u8], count: u32, cd: &[u8], ad: &[u8], sig: &[u8]| verify_assertion(rp, origin, challenge, &cred.public_key, count, cd, ad, sig).unwrap_err();
+        assert_eq!(verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad, &sig, false).unwrap(), 1);
+        assert_eq!(verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad, &sig, true).unwrap_err(), "user verification missing"); // presence alone is not enough to sign in alone
+        let check = |rp: &str, origin: &str, challenge: &[u8], count: u32, cd: &[u8], ad: &[u8], sig: &[u8]| verify_assertion(rp, origin, challenge, &cred.public_key, count, cd, ad, sig, false).unwrap_err();
         assert_eq!(check("evil.test", ORIGIN, sign, 0, &cd, &ad, &sig), "wrong relying party");
         assert_eq!(check(RP, "https://evil.test", sign, 0, &cd, &ad, &sig), "wrong origin");
         assert_eq!(check(RP, ORIGIN, ch, 0, &cd, &ad, &sig), "wrong challenge");
@@ -338,6 +353,6 @@ pub(crate) mod tests {
         let mut signed = ad0.clone();
         signed.extend_from_slice(&Sha256::digest(&cd));
         let s: Signature = a4.key.sign(&signed);
-        assert_eq!(verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad0, s.to_der().as_bytes()).unwrap(), 0);
+        assert_eq!(verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad0, s.to_der().as_bytes(), false).unwrap(), 0);
     }
 }

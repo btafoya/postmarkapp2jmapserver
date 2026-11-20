@@ -1,6 +1,6 @@
 //! Management web UI: cookie sessions, CSRF, RBAC, and the domain / account / alias pages.
 use crate::{
-    auth::{Login, login, login_2fa},
+    auth::{Login, login, login_2fa, login_with_passkey},
     directory::{AccountRow, split_email},
     jmap::{Jmap, blocking},
     store::{Result as StoreResult, Store, hash, now, random_hex},
@@ -362,6 +362,8 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui", get(|| async { Redirect::to("/ui/domains") }))
         .route("/ui/login", get(login_page).post(login_submit))
         .route("/ui/login/passkey", post(login_passkey))
+        .route("/ui/login/passkey/options", post(login_passkey_options))
+        .route("/ui/login/passkey/finish", post(login_passkey_finish))
         .route("/ui/me/passkeys/begin", post(passkey_begin))
         .route("/ui/me/passkeys/finish", post(passkey_finish))
         .route("/ui/me/passkeys/delete", post(passkey_delete))
@@ -450,11 +452,7 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
     let code = f.get("code").cloned().unwrap_or_default();
     let res = blocking(move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
         Ok(match login_2fa(&jj.store, &jj.limiter, &email, &pw, &code)? {
-            Login::Ok(acct) => {
-                let (token, csrf) = (random_hex(32)?, random_hex(16)?);
-                jj.store.read(|c| Ok(c.execute("INSERT INTO ui_sessions (hash, account_id, csrf, expires_at) VALUES (?,?,?,?)", params![hash(&[&token]), acct, csrf, now() + SESSION_TTL])?))?;
-                Ok(token)
-            }
+            Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
             Login::Invalid => Err((StatusCode::UNAUTHORIZED, "Incorrect email, password or authentication code.")),
             Login::Locked(_) => Err((StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again later.")),
             Login::Busy => Err((StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Please try again.")),
@@ -473,6 +471,52 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
             r
         }
         _ => deny(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
+}
+
+/// A new signed-in session for the account; returns the cookie token.
+fn new_session(store: &Store, acct: u32) -> StoreResult<String> {
+    let (token, csrf) = (random_hex(32)?, random_hex(16)?);
+    store.read(|c| Ok(c.execute("INSERT INTO ui_sessions (hash, account_id, csrf, expires_at) VALUES (?,?,?,?)", params![hash(&[&token]), acct, csrf, now() + SESSION_TTL])?))?;
+    Ok(token)
+}
+
+/// Sign in with a passkey alone, step 1: a challenge, asking for no account (the browser offers its passkeys for this site).
+async fn login_passkey_options(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    if !same_origin(&j, &h) {
+        return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": "cross-origin request refused"}));
+    }
+    match blocking(move || j.store.passkey_login_options()).await {
+        Ok(o) => json_response(StatusCode::OK, o),
+        Err(_) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": "internal error"})),
+    }
+}
+
+/// Step 2: the signed challenge. The passkey names the account; no email, password or code is asked for.
+async fn login_passkey_finish(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    if !same_origin(&j, &h) {
+        return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": "cross-origin request refused"}));
+    }
+    let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+    let payload = serde_json::json!({"cid": get("cid"), "id": get("id"), "clientDataJSON": get("clientDataJSON"), "authenticatorData": get("authenticatorData"), "signature": get("signature")}).to_string();
+    let jj = j.clone();
+    let res = blocking(move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
+        Ok(match login_with_passkey(&jj.store, &jj.limiter, &payload)? {
+            Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
+            Login::Invalid => Err((StatusCode::UNAUTHORIZED, "That passkey was not accepted.")),
+            Login::Locked(_) => Err((StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again later.")),
+            Login::Busy => Err((StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Please try again.")),
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(token)) => {
+            let mut r = json_response(StatusCode::OK, serde_json::json!({"ok": true}));
+            r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, &token, SESSION_TTL));
+            r
+        }
+        Ok(Err((st, m))) => json_response(st, serde_json::json!({"error": m})),
+        Err(_) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": "internal error"})),
     }
 }
 
@@ -1727,6 +1771,79 @@ mod tests {
         assert!(e.store.has_passkey(acct).unwrap());
         e.store.two_factor_reset(acct).unwrap();
         assert!(!e.store.has_passkey(acct).unwrap() && !e.store.basic_refused(acct).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_user_verified_passkey_signs_in_alone_without_email_password_or_code() {
+        use crate::webauthn::tests::Authenticator;
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        let e = setup();
+        let uma = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
+        let (rp, origin) = e.store.passkey_site().unwrap();
+        let mut dev = Authenticator::new(3);
+        let opts = e.store.passkey_register_options(uma, "uma@d1.org").unwrap();
+        let pk = &opts["publicKey"];
+        assert_eq!((pk["authenticatorSelection"]["residentKey"].clone(), pk["authenticatorSelection"]["userVerification"].clone()), (serde_json::json!("required"), serde_json::json!("required"))); // the passkey must be discoverable
+        let (cd, att) = dev.register(&rp, &origin, &B64.decode(pk["challenge"].as_str().unwrap()).unwrap());
+        e.store.passkey_register_finish(uma, "laptop", &serde_json::json!({"cid": opts["cid"], "clientDataJSON": B64.encode(cd), "attestationObject": B64.encode(att)})).unwrap();
+
+        let post = |path: &str, origin: Option<&str>, fields: &[(&str, &str)]| {
+            let mut r = Request::post(path).header("content-type", "application/x-www-form-urlencoded");
+            if let Some(o) = origin {
+                r = r.header("origin", o);
+            }
+            send(&e.app, r.body(Body::from(form_body(fields))).unwrap())
+        };
+        let json = |r: &Resp| serde_json::from_str::<serde_json::Value>(&r.body).unwrap_or_else(|_| panic!("not json: {}", r.body));
+        let challenge = || async {
+            let r = post("/ui/login/passkey/options", Some(ORIGIN), &[]).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            let o = json(&r);
+            assert!(o["publicKey"]["allowCredentials"].as_array().unwrap().is_empty(), "no account is named up front");
+            assert_eq!(o["publicKey"]["userVerification"], "required");
+            (o["cid"].as_str().unwrap().to_string(), B64.decode(o["publicKey"]["challenge"].as_str().unwrap()).unwrap())
+        };
+        let finish = |cid: &str, id: &[u8], (cd, ad, sig): (Vec<u8>, Vec<u8>, Vec<u8>)| {
+            let fields = [("cid", cid.to_string()), ("id", B64.encode(id)), ("clientDataJSON", B64.encode(cd)), ("authenticatorData", B64.encode(ad)), ("signature", B64.encode(sig))];
+            let post = &post;
+            async move {
+                let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                post("/ui/login/passkey/finish", Some(ORIGIN), &fields).await
+            }
+        };
+        assert_eq!(post("/ui/login/passkey/options", Some("https://evil.test"), &[]).await.status, StatusCode::FORBIDDEN);
+
+        // the passkey alone: a session, and the cookie opens the account page
+        let (cid, ch) = challenge().await;
+        let r = finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let cookie = r.headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+        let me = send(&e.app, Request::get("/ui/me").header("cookie", &cookie).body(Body::empty()).unwrap()).await;
+        assert!(me.status == StatusCode::OK && me.body.contains("uma@d1.org"), "{}", me.body);
+        // the same answer works once
+        assert_eq!(finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        // without user verification (a stolen key, no PIN) it does not
+        let (cid, ch) = challenge().await;
+        assert_eq!(finish(&cid, &dev.cred_id.clone(), dev.assert(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        // another device's signature under uma's credential id does not
+        let (cid, ch) = challenge().await;
+        let mut other = Authenticator::new(4);
+        other.count = 5;
+        assert_eq!(finish(&cid, &dev.cred_id.clone(), other.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        // a credential nobody registered
+        let (cid, ch) = challenge().await;
+        assert_eq!(finish(&cid, &other.cred_id.clone(), other.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        // a challenge made for one account's password step is not a sign-in challenge
+        let r = e.store.passkey_auth_options(uma).unwrap().unwrap();
+        let ch = B64.decode(r["publicKey"]["challenge"].as_str().unwrap()).unwrap();
+        assert_eq!(finish(r["cid"].as_str().unwrap(), &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        // a disabled account cannot
+        e.store.set_enabled("uma@d1.org", false).unwrap();
+        let (cid, ch) = challenge().await;
+        assert_eq!(finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        e.store.set_enabled("uma@d1.org", true).unwrap();
+        let (cid, ch) = challenge().await;
+        assert_eq!(finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::OK); // and the genuine one still works
     }
 
     async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {

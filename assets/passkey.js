@@ -25,8 +25,23 @@
     });
   }
   if (!window.PublicKeyCredential) {
-    document.querySelectorAll('[data-passkey-signin],[data-passkey-add],[data-passkey-fill]').forEach(function (b) { b.disabled = true; b.title = 'This browser does not support passkeys.'; });
+    document.querySelectorAll('[data-passkey-login],[data-passkey-signin],[data-passkey-add],[data-passkey-fill]').forEach(function (b) { b.disabled = true; b.title = 'This browser does not support passkeys.'; });
   }
+  // Sign in with a passkey alone: no email, password or code. The browser offers the passkeys it holds for this site; the passkey names the account.
+  document.querySelectorAll('[data-passkey-login]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var msg = btn.closest('form').querySelector('[data-passkey-msg]');
+      say(msg, '');
+      post('/ui/login/passkey/options', {}).then(function (o) {
+        var pk = o.publicKey;
+        pk.challenge = b64.dec(pk.challenge);
+        return navigator.credentials.get({ publicKey: pk }).then(function (cred) {
+          var a = cred.response;
+          return post('/ui/login/passkey/finish', { cid: o.cid, id: b64.enc(cred.rawId), clientDataJSON: b64.enc(a.clientDataJSON), authenticatorData: b64.enc(a.authenticatorData), signature: b64.enc(a.signature) });
+        });
+      }).then(function () { location.href = '/ui/domains'; }).catch(function (e) { say(msg, e.message); });
+    });
+  });
   document.querySelectorAll('[data-passkey-signin]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var form = btn.closest('form'), msg = form.querySelector('[data-passkey-msg]');

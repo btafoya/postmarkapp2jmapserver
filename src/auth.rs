@@ -184,6 +184,21 @@ pub fn login_2fa(store: &Store, lim: &Limiter, email: &str, pw: &str, code: &str
     }
 }
 
+/// Sign in with a passkey alone (user-verified, discoverable): the credential names the account. Attempts are counted per account, like authenticator codes.
+pub fn login_with_passkey(store: &Store, lim: &Limiter, payload: &str) -> Result<Login> {
+    let Some(acct) = store.passkey_account(payload)? else { return Ok(Login::Invalid) };
+    let (key, t) = (format!("2fa:{acct}"), now());
+    if let Err(wait) = lim.begin(&key, t) {
+        return Ok(Login::Locked(wait));
+    }
+    if store.passkey_login(acct, payload)? {
+        lim.clear(&key);
+        Ok(Login::Ok(acct))
+    } else {
+        Ok(Login::Invalid)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum AuthFail {
     No,
