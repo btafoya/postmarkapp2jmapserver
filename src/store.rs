@@ -156,6 +156,11 @@ CREATE TABLE IF NOT EXISTS calendar_events (account_id INTEGER, id INTEGER, uid 
 CREATE UNIQUE INDEX IF NOT EXISTS calendar_event_uid ON calendar_events (account_id, uid);
 CREATE INDEX IF NOT EXISTS calendar_event_start ON calendar_events (account_id, utc_start);
 -- Messages deleted by the user, kept for the retention window so they can be restored (the blob stays on disk; the row is what makes it recoverable). Counted against the quota.
+-- Passkeys (WebAuthn credentials) of an account: P-256 public key, the authenticator's signature counter, and a name the user gave it.
+CREATE TABLE IF NOT EXISTS passkeys (account_id INTEGER NOT NULL, cred_id BLOB NOT NULL, public_key BLOB NOT NULL, sign_count INTEGER NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (account_id, cred_id));
+CREATE UNIQUE INDEX IF NOT EXISTS passkeys_cred ON passkeys (cred_id);
+-- One-time challenges for registering or using a passkey; each is deleted when used and they expire after a few minutes.
+CREATE TABLE IF NOT EXISTS webauthn_challenges (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, kind TEXT NOT NULL, challenge BLOB NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS deleted_emails (account_id INTEGER, id INTEGER, blob_id TEXT NOT NULL, received_at INTEGER NOT NULL, deleted_at INTEGER NOT NULL, size INTEGER NOT NULL,
   subject TEXT NOT NULL, sender TEXT NOT NULL, keywords TEXT NOT NULL, mailbox_ids TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 -- Mailboxes shared with other users: `rights` is a bit set (see sharing.rs); a mailbox's shares go when it does. Principal ids are the random names users know each other by.
@@ -213,6 +218,8 @@ pub struct Store {
     imip_auth: std::sync::atomic::AtomicBool,
     /// Days deleted messages stay restorable; 0 turns recovery off (deleted is deleted).
     recovery_days: AtomicU64,
+    /// The site's public origin (https://host[:port]): what a passkey is bound to. Set once at start-up.
+    public_origin: std::sync::OnceLock<String>,
     /// Account ids whose data just changed (sent after the commit); the EventSource streams listen to it.
     events: tokio::sync::broadcast::Sender<u32>,
 }
@@ -232,7 +239,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), imip_auth: std::sync::atomic::AtomicBool::new(true), recovery_days: AtomicU64::new(30), events: tokio::sync::broadcast::channel(256).0 })
+        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), imip_auth: std::sync::atomic::AtomicBool::new(true), recovery_days: AtomicU64::new(30), public_origin: std::sync::OnceLock::new(), events: tokio::sync::broadcast::channel(256).0 })
     }
 
     /// Wake the push worker (account 0 stands for "look for pending work", which no real account has).
@@ -247,6 +254,17 @@ impl Store {
 
     pub fn set_min_free(&self, bytes: u64) {
         self.min_free.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn set_public_origin(&self, origin: &str) {
+        let _ = self.public_origin.set(origin.trim_end_matches('/').to_string());
+    }
+
+    /// (relying party id, origin) for passkeys: the host name and the origin, from the public URL.
+    pub fn passkey_site(&self) -> Option<(String, String)> {
+        let origin = self.public_origin.get()?.clone();
+        let host = origin.split_once("://")?.1.split(['/', ':']).next()?.to_string();
+        Some((host, origin))
     }
 
     pub fn set_recovery_days(&self, days: u64) {

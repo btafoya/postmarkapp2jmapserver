@@ -50,6 +50,7 @@ pub struct Jmap {
 
 impl Jmap {
     pub fn new(store: Arc<Store>, base: &str, notify: Arc<tokio::sync::Notify>) -> Jmap {
+        store.set_public_origin(base);
         Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default(), integrations: Default::default(), sse_open: Default::default(), sse_cap: 1000, sse_cap_per_account: 8, max_upload: MAX_UPLOAD }
     }
 

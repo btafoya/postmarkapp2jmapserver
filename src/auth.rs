@@ -163,14 +163,20 @@ pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Logi
 pub fn login_2fa(store: &Store, lim: &Limiter, email: &str, pw: &str, code: &str) -> Result<Login> {
     let l = login(store, lim, email, pw)?;
     let Login::Ok(acct) = l else { return Ok(l) };
-    if !store.totp_state(acct)?.1 {
+    let has_passkey = store.has_passkey(acct)?;
+    if !store.totp_state(acct)?.1 && !has_passkey {
         return Ok(l);
     }
     let (key, t) = (format!("2fa:{acct}"), now());
     if let Err(wait) = lim.begin(&key, t) {
         return Ok(Login::Locked(wait));
     }
-    if store.totp_check(acct, code, t)? {
+    // A passkey answers in the same field as the authenticator code, as `passkey:<json>`.
+    let ok = match code.strip_prefix("passkey:") {
+        Some(answer) => has_passkey && store.passkey_check(acct, answer)?,
+        None => store.totp_check(acct, code, t)?,
+    };
+    if ok {
         lim.clear(&key);
         Ok(l)
     } else {

@@ -97,12 +97,12 @@ impl Store {
 
     /// Superadmins must enrol before the UI or an OAuth sign-in lets them do anything.
     pub fn must_enrol(&self, acct: u32) -> Result<bool> {
-        self.read(|c| Ok(c.query_row("SELECT role='superadmin' AND totp_on=0 FROM accounts WHERE id=?", [acct], |r| r.get(0)).optional()?.unwrap_or(false)))
+        self.read(|c| Ok(c.query_row("SELECT role='superadmin' AND totp_on=0 AND NOT EXISTS(SELECT 1 FROM passkeys p WHERE p.account_id=accounts.id) FROM accounts WHERE id=?", [acct], |r| r.get(0)).optional()?.unwrap_or(false)))
     }
 
     /// Basic (password only) cannot carry a second factor: refused for 2FA accounts and superadmins, who use OAuth.
     pub fn basic_refused(&self, acct: u32) -> Result<bool> {
-        self.read(|c| Ok(c.query_row("SELECT role='superadmin' OR totp_on=1 FROM accounts WHERE id=?", [acct], |r| r.get(0)).optional()?.unwrap_or(true)))
+        self.read(|c| Ok(c.query_row("SELECT role='superadmin' OR totp_on=1 OR EXISTS(SELECT 1 FROM passkeys p WHERE p.account_id=accounts.id) FROM accounts WHERE id=?", [acct], |r| r.get(0)).optional()?.unwrap_or(true)))
     }
 }
 

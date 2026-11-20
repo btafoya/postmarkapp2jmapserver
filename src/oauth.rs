@@ -116,7 +116,7 @@ fn page(status: StatusCode, title: &str, body: &str) -> Response {
     let mut r = (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response();
     let h = r.headers_mut();
     // The sign-in page must not be framed (clickjacking) or cached, and sends no referrer.
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     no_store(r)
@@ -158,7 +158,7 @@ fn form(p: &Params, error: Option<&str>) -> String {
         "{}<form method=\"post\" action=\"/oauth/authorize\">{}{}{}{}{}{}{}{}\
          <label>Email<input name=\"email\" type=\"email\" autocomplete=\"username\" required autofocus></label>\
          <label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>\
-         <label>Authentication code (if turned on)<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\"></label><button>Sign in</button></form>",
+         <label>Authentication code (if turned on)<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\"></label><button>Sign in</button><button type=\"button\" data-passkey-signin>Use a passkey instead of a code</button><p class=\"err\" data-passkey-msg role=\"alert\"></p><script src=\"/ui/assets/passkey.js\"></script></form>",
         error.map(|e| format!("<p class=\"err\">{}</p>", esc(e))).unwrap_or_default(),
         hidden("response_type", "code"), hidden("client_id", &p.client_id), hidden("redirect_uri", &p.redirect_uri), hidden("scope", &p.scope),
         hidden("state", &p.state), hidden("nonce", &p.nonce), hidden("code_challenge", &p.challenge), hidden("code_challenge_method", "S256"),
@@ -462,6 +462,10 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert!(html.contains("<form") && html.contains("&lt;script&gt;") && !html.contains("<script>"), "{html}");
         assert_eq!((h["x-frame-options"].to_str().unwrap(), h["cache-control"].to_str().unwrap()), ("DENY", "no-store"));
+        // it offers a passkey in place of the code, with scripts only from this site
+        assert!(html.contains("data-passkey-signin") && html.contains("src=\"/ui/assets/passkey.js\""));
+        let csp = h["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("script-src 'self'") && csp.contains("default-src 'none'") && !csp.contains("unsafe-eval") && !csp.contains("script-src 'unsafe-inline'"), "{csp}");
 
         // unregistered redirect, unknown client, missing or plain PKCE: error page, never a redirect
         for q in [authz_query("").replace(&pct(CB), &pct("https://evil.test/cb")), authz_query("").replace("client_id=webmail", "client_id=other"), authz_query("").replace("S256", "plain"), authz_query("").replace(&challenge(), "short")] {

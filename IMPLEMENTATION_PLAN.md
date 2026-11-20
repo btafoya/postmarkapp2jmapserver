@@ -58,7 +58,7 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 
 ## Stage 3.3: 2FA
 **Goal**: TOTP with recovery codes (required for superadmin), also at the OIDC authorize step; passkeys (WebAuthn) after.
-**Status**: TOTP complete; passkeys (WebAuthn) deferred
+**Status**: Complete (TOTP in 3.3, passkeys in 4.5)
 **Done**: TOTP (RFC 6238) enrol/disable on `/ui/me`, 8 hashed one-time recovery codes, replay guard, per-account attempt limit; code asked at UI sign-in and OIDC authorize; superadmins are confined to `/ui/me` until enrolled (refused at authorize); Basic is refused for superadmins and 2FA accounts (use OAuth); CLI `totp-reset <email>`.
 **ponytail**: secret stored unencrypted in `accounts` (the vault key is optional); no QR image (manual key/URI). Passkeys need a WebAuthn crate or hand-rolled CBOR/COSE: take them as 3.3b.
 
@@ -131,7 +131,12 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 
 ## Stage 4.5: Passkeys (3.3b)
 **Goal**: WebAuthn enrol/sign-in, also at OIDC authorize.
-**Status**: Not Started
+**Status**: Complete (`webauthn.rs`, `passkeys.rs`, `assets/passkey.js`). Hand-written (no WebAuthn crate): a small CBOR reader (definite lengths, no tags, depth and size limits) and ES256 (P-256) verification with the `p256` crate already in use.
+- **Model**: a passkey is a second factor after the password, accepted wherever the authenticator code is: the same `code` field carries `passkey:<json>`, so `login_2fa` stays the one path for the UI and OAuth authorize. An account with a passkey (or TOTP) needs one of them; Basic is refused for it; a superadmin with a passkey counts as enrolled. Operator `totp-reset <email>` now clears passkeys too.
+- **Ceremonies**: registration (`/ui/me/passkeys/begin` and `/finish`, password asked again, other sessions signed out) and sign-in (`/ui/login/passkey` checks the password, counted like any sign-in, then issues the challenge). Challenges are random, bound to account and purpose, single-use (deleted when tried, right or wrong), expire in 5 minutes, at most 8 open per account. Checked: ceremony type, challenge, origin (the public URL), relying party id (its host), user presence, signature over authData and the client data hash, and that the signature counter moves forward when either side uses one (a clone is refused; the update only succeeds from the value read, so two racing uses cannot both win). A credential belongs to one account; at most 10 per account; names are escaped where shown. The login page now has the authenticator-code field it was missing (TOTP users could not sign in through the browser form before).
+- **OAuth page**: the authorize page offers the same button; its CSP now allows scripts from this origin only.
+- **Not built / ceilings**: ES256 only (a key that offers only RS256 or EdDSA cannot register); no attestation, so nothing is learned about the authenticator model; user verification is requested as "preferred", not required (presence is enough as a second factor); no passwordless sign-in or discoverable-credential login; not run in a real browser or with a real authenticator (the tests use a software authenticator that builds the same bytes), so the JavaScript in `passkey.js` is untested; recovery codes belong to TOTP and a passkey-only account has none (the operator resets it).
+
 
 # Stage 5 — Sharing
 **Goal**: delegation and shared mailboxes with ACLs (mail-sharing draft), send-on-behalf with `Sender`, deleted-item recovery, import/export (A6).
@@ -152,6 +157,7 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 - 5d Deleted-item recovery, import/export: Complete (`recovery.rs`, `mbox.rs`, `templates/recover.html`).
   - **Recovery**: a message deleted with `Email/set destroy` or by destroying a folder together with its mail (`onDestroyRemoveEmails`) is recorded in `deleted_emails` in the same transaction (the blob is never deleted anywhere, so keeping the row keeps the message) for `P2J_RECOVERY_DAYS` days (default 30, 0 = off). JMAP clients see an ordinary deletion. The web page `/ui/me/recover` lists the user's deleted mail (newest first, 500 at most; subjects escaped) and restores one: back to the folder it came from, the Inbox if that folder is gone, with its keywords and received date; the row is claimed first so two clicks restore once, and a failed restore puts the row back. Kept messages do not count against the quota (a user at the limit must be able to free space by deleting; otherwise inbound mail would keep being deferred), but what is kept is capped at the quota, oldest evicted first; an hourly job forgets the old ones. Only the owner restores (a delegate's deletion lands in the owner's list). Quarantined spam keeps its own retention and is not kept here; messages removed by a spam purge are not recoverable.
   - **Export/import** (CLI): `export <email> <new-dir>` writes one mbox per mailbox (mboxrd quoting, bytes as stored; a message in two mailboxes is in both files; refuses a directory with files in it; file names are sanitised) and `import <email> <mailbox> <file.mbox>` adds messages to that mailbox (created if missing; the built-in folders by name), marked read, with their own `Date`; a message over 35 MB, over the quota or unparseable is skipped and counted; repeating an import adds nothing. `Email/import` over JMAP already existed.
+  - Restoring checks the quota first (a refused restore keeps the message listed); the check is made before the delivery transaction like every mail quota check here, so concurrent restores can overshoot by the messages in flight.
   - **Ceilings**: no web or JMAP export, import is CLI-only; a message without a final newline gains one in mbox; restore is a web page only (no JMAP type: there is no standard one and Bulwark has none); recovery after the retention window or after a spam purge is not possible; blob files are still never deleted (the pre-existing ceiling).
 
 # Stage 6 — Contacts, Calendar, Files

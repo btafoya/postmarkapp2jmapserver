@@ -17,6 +17,7 @@ mod mail;
 mod oauth;
 mod pm_admin;
 mod push;
+mod passkeys;
 mod recovery;
 mod mbox;
 mod sharing;
@@ -26,6 +27,7 @@ mod secrets;
 mod store;
 mod totp;
 mod ui;
+mod webauthn;
 mod webhook;
 mod wizard;
 
@@ -146,8 +148,8 @@ async fn run() -> store::Result<()> {
         }
         (Some("totp-reset"), Some(email)) => {
             // Lost authenticator and recovery codes: the operator turns 2FA off; a superadmin must enrol again at next sign-in.
-            store.totp_disable(store.account_by_email(email)?.ok_or("no such account")?)?;
-            println!("two-factor authentication is off for {email}");
+            store.two_factor_reset(store.account_by_email(email)?.ok_or("no such account")?)?;
+            println!("two-factor authentication (authenticator and passkeys) is off for {email}");
         }
         (Some("token"), Some(email)) => {
             let acct = store.account_by_email(email)?.ok_or("no such account")?;

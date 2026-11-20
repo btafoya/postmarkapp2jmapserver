@@ -9,8 +9,13 @@
         <input class="form-control" id="email" name="email" type="email" autocomplete="username" required autofocus></div>
       <div class="mb-3"><label class="form-label" for="password">Password</label>
         <input class="form-control" id="password" name="password" type="password" autocomplete="current-password" required></div>
+      <div class="mb-3"><label class="form-label" for="code">Authentication code <span class="text-body-secondary">(if turned on)</span></label>
+        <input class="form-control" id="code" name="code" inputmode="numeric" autocomplete="one-time-code"></div>
       <button class="btn btn-primary w-100">Sign in</button>
+      <button type="button" class="btn btn-outline-secondary w-100 mt-2" data-passkey-signin>Use a passkey instead of a code</button>
+      <p class="small text-danger mt-2 mb-0" data-passkey-msg role="alert"></p>
     </form>
   </div></div>
 </div></div>
 {% endblock %}
+{% block scripts %}<script src="/ui/assets/passkey.js"></script>{% endblock %}

@@ -7,7 +7,7 @@ use crate::{
 };
 use askama::Template;
 use axum::{
-    Form, Router,
+    Form, Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -155,6 +155,12 @@ struct SievePage {
     extensions: String,
 }
 
+struct PasskeyRow {
+    id: String,
+    name: String,
+    created: String,
+}
+
 #[derive(Template)]
 #[template(path = "me.html")]
 struct MePage {
@@ -162,6 +168,7 @@ struct MePage {
     sending: String,
     totp: bool,
     must: bool,
+    passkeys: Vec<PasskeyRow>,
     /// Pending enrolment: (base32 secret, otpauth URI).
     pending: Option<(String, String)>,
 }
@@ -212,7 +219,7 @@ fn load_actor(store: &Store, token: &str, take_flash: bool) -> StoreResult<Optio
     let th = hash(&[token]);
     let row: Option<(u32, String, Option<String>, String, String, bool)> = store.read(|c| {
         Ok(c.query_row(
-            "SELECT s.account_id, s.csrf, s.flash, a.email, a.role, a.totp_on FROM ui_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.hash=? AND s.expires_at>? AND a.enabled=1",
+            "SELECT s.account_id, s.csrf, s.flash, a.email, a.role, (a.totp_on=1 OR EXISTS(SELECT 1 FROM passkeys p WHERE p.account_id=a.id)) FROM ui_sessions s JOIN accounts a ON a.id=s.account_id WHERE s.hash=? AND s.expires_at>? AND a.enabled=1",
             params![th, now()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
@@ -256,6 +263,12 @@ enum Out {
     Go(String),
     Deny(StatusCode, &'static str),
     Logout,
+    /// A JSON answer to the page's own script (passkey ceremonies).
+    Json(StatusCode, serde_json::Value),
+}
+
+fn json_response(st: StatusCode, v: serde_json::Value) -> Response {
+    (st, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
 }
 
 fn deny(st: StatusCode, m: &'static str) -> Response {
@@ -316,6 +329,7 @@ async fn gate(j: Jmap, h: HeaderMap, form: Option<Form_>, open: bool, f: impl Fn
         Ok(Ok(Out::Page(html))) => Html(html).into_response(),
         Ok(Ok(Out::Go(to))) => Redirect::to(&to).into_response(),
         Ok(Ok(Out::Deny(st, m))) => deny(st, m),
+        Ok(Ok(Out::Json(st, v))) => json_response(st, v),
         Ok(Ok(Out::Logout)) => {
             let mut r = Redirect::to("/ui/login").into_response();
             r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, "", 0));
@@ -343,6 +357,10 @@ pub fn router(j: Jmap) -> Router {
     Router::new()
         .route("/ui", get(|| async { Redirect::to("/ui/domains") }))
         .route("/ui/login", get(login_page).post(login_submit))
+        .route("/ui/login/passkey", post(login_passkey))
+        .route("/ui/me/passkeys/begin", post(passkey_begin))
+        .route("/ui/me/passkeys/finish", post(passkey_finish))
+        .route("/ui/me/passkeys/delete", post(passkey_delete))
         .route("/ui/logout", post(logout))
         .route("/ui/domains", get(domains_page).post(domain_create))
         .route("/ui/domains/{id}", get(domain_page))
@@ -393,6 +411,7 @@ async fn asset(Path(name): Path<String>) -> Response {
         "bootstrap.min.css" => (include_bytes!("../assets/bootstrap.min.css"), "text/css; charset=utf-8"),
         "bootstrap.bundle.min.js" => (include_bytes!("../assets/bootstrap.bundle.min.js"), "text/javascript; charset=utf-8"),
         "htmx.min.js" => (include_bytes!("../assets/htmx.min.js"), "text/javascript; charset=utf-8"),
+        "passkey.js" => (include_bytes!("../assets/passkey.js"), "text/javascript; charset=utf-8"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     ([(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response()
@@ -450,6 +469,30 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
             r
         }
         _ => deny(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    }
+}
+
+/// First step of a passkey sign-in: the password is checked (and counted like any sign-in), then the challenge for the account's passkeys is handed out.
+async fn login_passkey(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    if !same_origin(&j, &h) {
+        return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": "cross-origin request refused"}));
+    }
+    let (email, pw) = (f.get("email").cloned().unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
+    let res = blocking(move || -> StoreResult<(StatusCode, serde_json::Value)> {
+        Ok(match login(&j.store, &j.limiter, &email, &pw)? {
+            Login::Ok(acct) => match j.store.passkey_auth_options(acct)? {
+                Some(o) => (StatusCode::OK, o),
+                None => (StatusCode::BAD_REQUEST, serde_json::json!({"error": "This account has no passkey."})),
+            },
+            Login::Invalid => (StatusCode::UNAUTHORIZED, serde_json::json!({"error": "Incorrect email or password."})),
+            Login::Locked(_) => (StatusCode::TOO_MANY_REQUESTS, serde_json::json!({"error": "Too many attempts. Try again later."})),
+            Login::Busy => (StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"error": "The server is busy. Please try again."})),
+        })
+    })
+    .await;
+    match res {
+        Ok((st, v)) => json_response(st, v),
+        Err(_) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": "internal error"})),
     }
 }
 
@@ -779,7 +822,8 @@ async fn me_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
     gated_open(j, h, None, |j, a, _| {
         let (secret, on) = j.store.totp_state(a.acct)?;
         let pending = secret.filter(|_| !on).map(|s| (crate::totp::base32(&s), crate::totp::uri(&a.email, &s)));
-        render(MePage { ctx: a.ctx(), sending: j.store.sendable(a.acct)?.join(", "), totp: on, must: a.is_super && !on, pending })
+        let passkeys: Vec<PasskeyRow> = j.store.passkeys(a.acct)?.into_iter().map(|p| PasskeyRow { id: p.id, name: p.name, created: crate::jmap_mail::rfc3339(p.created)[..10].to_string() }).collect();
+        render(MePage { ctx: a.ctx(), sending: j.store.sendable(a.acct)?.join(", "), totp: on, must: a.is_super && !on && passkeys.is_empty(), passkeys, pending })
     })
     .await
 }
@@ -812,6 +856,54 @@ async fn totp_confirm(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
                 Ok(Out::Go("/ui/me".into()))
             }
         }
+    })
+    .await
+}
+
+// Adding or removing a passkey asks for the password again, like turning on the authenticator: a stolen session must not add its own second factor.
+async fn passkey_begin(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated_open(j, h, Some(f), |j, a, f| {
+        if login(&j.store, &j.limiter, &a.email, f.get("password").map(String::as_str).unwrap_or(""))? != Login::Ok(a.acct) {
+            return Ok(Out::Json(StatusCode::FORBIDDEN, serde_json::json!({"error": "The password is not correct."})));
+        }
+        if j.store.passkeys(a.acct)?.len() as i64 >= crate::passkeys::MAX_PASSKEYS {
+            return Ok(Out::Json(StatusCode::BAD_REQUEST, serde_json::json!({"error": "There are too many passkeys on this account; remove one first."})));
+        }
+        Ok(Out::Json(StatusCode::OK, j.store.passkey_register_options(a.acct, &a.email)?))
+    })
+    .await
+}
+
+async fn passkey_finish(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated_open(j, h, Some(f), |j, a, f| {
+        let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+        let answer = serde_json::json!({"cid": get("cid"), "clientDataJSON": get("clientDataJSON"), "attestationObject": get("attestationObject")});
+        Ok(match j.store.passkey_register_finish(a.acct, &get("name"), &answer) {
+            Ok(()) => {
+                revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
+                j.limiter.forget_verified();
+                set_flash(&j.store, a, true, "Passkey added. Other sessions were signed out.");
+                Out::Json(StatusCode::OK, serde_json::json!({"ok": true}))
+            }
+            Err(m) => Out::Json(StatusCode::BAD_REQUEST, serde_json::json!({"error": m})),
+        })
+    })
+    .await
+}
+
+async fn passkey_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated_open(j, h, Some(f), |j, a, f| {
+        let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+        if login(&j.store, &j.limiter, &a.email, &get("password"))? != Login::Ok(a.acct) {
+            set_flash(&j.store, a, false, "The password is not correct.");
+        } else if j.store.passkey_delete(a.acct, &get("id"))? {
+            revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
+            j.limiter.forget_verified();
+            set_flash(&j.store, a, true, "Passkey removed. Other sessions were signed out.");
+        } else {
+            set_flash(&j.store, a, false, "That passkey no longer exists.");
+        }
+        Ok(Out::Go("/ui/me".into()))
     })
     .await
 }
@@ -871,7 +963,7 @@ async fn recover_restore(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form
             Some(Ok(true)) => set_flash(&j.store, a, true, "Message restored."),
             Some(Err(e)) => {
                 tracing::warn!("restore: {e}");
-                set_flash(&j.store, a, false, "That message could not be restored.")
+                set_flash(&j.store, a, false, "That message could not be restored. If your storage is full, free some space first.")
             }
             _ => set_flash(&j.store, a, false, "That message is no longer available to restore."),
         }
@@ -1453,6 +1545,120 @@ mod tests {
         assert_eq!(crate::mail::query_mailbox(&e.store, acct, inbox).unwrap().len(), 1);
         assert!(uma.get(&e, "/ui/me/recover").await.body.contains("Nothing to restore"));
         assert!(uma.get(&e, "/ui/me").await.body.contains("/ui/me/recover"));
+    }
+
+    #[tokio::test]
+    async fn passkeys_are_added_with_the_password_and_replace_the_code_at_sign_in() {
+        use crate::webauthn::tests::Authenticator;
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+        let e = setup();
+        let uma = sign_in(&e, "uma@d1.org", "uma-password").await;
+        let acct = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
+        let (rp, origin) = e.store.passkey_site().unwrap();
+        assert_eq!((rp.as_str(), origin.as_str()), ("mail.test", ORIGIN));
+        let json = |r: &Resp| serde_json::from_str::<serde_json::Value>(&r.body).unwrap_or_else(|_| panic!("not json: {}", r.body));
+        let mut dev = Authenticator::new(3);
+
+        // adding one asks for the password again, then hands out a challenge for this site only
+        assert_eq!(uma.post(&e, "/ui/me/passkeys/begin", &[("password", "wrong")]).await.status, StatusCode::FORBIDDEN);
+        let r = uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")]).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let opts = json(&r);
+        let pk = &opts["publicKey"];
+        assert_eq!((pk["rp"]["id"].clone(), pk["attestation"].clone(), pk["pubKeyCredParams"][0]["alg"].clone()), (serde_json::json!("mail.test"), serde_json::json!("none"), serde_json::json!(-7)));
+        let (cid, challenge) = (opts["cid"].as_str().unwrap().to_string(), B64.decode(pk["challenge"].as_str().unwrap()).unwrap());
+        let finish = |cid: &str, name: &str, reg: (Vec<u8>, Vec<u8>)| {
+            let (uma, e, cid, name) = (&uma, &e, cid.to_string(), name.to_string());
+            async move { uma.post(e, "/ui/me/passkeys/finish", &[("cid", &cid), ("name", &name), ("clientDataJSON", &B64.encode(&reg.0)), ("attestationObject", &B64.encode(&reg.1))]).await }
+        };
+        // a registration made for another site is refused, and the challenge is spent even by that try
+        let r = finish(&cid, "x", dev.register(&rp, "https://evil.test", &challenge)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(json(&r)["error"].as_str().unwrap().contains("origin"), "{}", r.body);
+        assert_eq!(finish(&cid, "x", dev.register(&rp, &origin, &challenge)).await.status, StatusCode::BAD_REQUEST);
+        assert!(!e.store.has_passkey(acct).unwrap());
+        // the same challenge cannot be used by another account either
+        let dan = sign_in(&e, "dan@d1.org", "dan-password").await;
+        let opts = json(&uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")]).await);
+        let (cid, challenge) = (opts["cid"].as_str().unwrap().to_string(), B64.decode(opts["publicKey"]["challenge"].as_str().unwrap()).unwrap());
+        let reg = dev.register(&rp, &origin, &challenge);
+        let r = dan.post(&e, "/ui/me/passkeys/finish", &[("cid", &cid), ("name", "stolen"), ("clientDataJSON", &B64.encode(&reg.0)), ("attestationObject", &B64.encode(&reg.1))]).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        // the owner's first try with a fresh challenge works; the name is escaped where it is shown
+        let opts = json(&uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")]).await);
+        let (cid, challenge) = (opts["cid"].as_str().unwrap().to_string(), B64.decode(opts["publicKey"]["challenge"].as_str().unwrap()).unwrap());
+        let r = finish(&cid, "Laptop <b>x</b>", dev.register(&rp, &origin, &challenge)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let page = uma.get(&e, "/ui/me").await.body;
+        assert!(page.contains("Laptop") && page.contains("&#60;b&#62;x") && !page.contains("<b>x</b>"), "the name is escaped");
+        assert!(e.store.has_passkey(acct).unwrap() && e.store.basic_refused(acct).unwrap()); // password-only Basic can no longer carry the account
+        // one authenticator credential belongs to one account
+        let dan_acct = e.store.account_by_email("dan@d1.org").unwrap().unwrap();
+        let opts = e.store.passkey_register_options(dan_acct, "dan@d1.org").unwrap();
+        let (cid, challenge) = (opts["cid"].as_str().unwrap().to_string(), B64.decode(opts["publicKey"]["challenge"].as_str().unwrap()).unwrap());
+        let (cd, att) = dev.register(&rp, &origin, &challenge);
+        let r = e.store.passkey_register_finish(dan_acct, "same key", &serde_json::json!({"cid": cid, "clientDataJSON": B64.encode(cd), "attestationObject": B64.encode(att)}));
+        assert_eq!(r.unwrap_err(), "That passkey is already registered.");
+
+        // signing in: password, then the passkey in place of the code
+        let start = |email: &str, pw: &str, origin: Option<&str>| {
+            let mut r = Request::post("/ui/login/passkey").header("content-type", "application/x-www-form-urlencoded");
+            if let Some(o) = origin {
+                r = r.header("origin", o);
+            }
+            send(&e.app, r.body(Body::from(form_body(&[("email", email), ("password", pw)]))).unwrap())
+        };
+        assert_eq!(start("uma@d1.org", "uma-password", Some("https://evil.test")).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(start("uma@d1.org", "wrong", Some(ORIGIN)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(start("dan@d1.org", "dan-password", Some(ORIGIN)).await.status, StatusCode::BAD_REQUEST); // no passkey on that account
+        let signin = |email: &str, pw: &str, code: &str| {
+            let r = Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw), ("code", code)]))).unwrap();
+            send(&e.app, r)
+        };
+        let answer = |dev: &mut Authenticator, o: &serde_json::Value| {
+            let ch = B64.decode(o["publicKey"]["challenge"].as_str().unwrap()).unwrap();
+            let (cd, ad, sig) = dev.assert(&rp, &origin, &ch);
+            format!("passkey:{}", serde_json::json!({"cid": o["cid"], "id": B64.encode(&dev.cred_id), "clientDataJSON": B64.encode(cd), "authenticatorData": B64.encode(ad), "signature": B64.encode(sig)}))
+        };
+        let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
+        assert_eq!(o["publicKey"]["allowCredentials"][0]["id"], serde_json::json!(B64.encode(&dev.cred_id)));
+        let code = answer(&mut dev, &o);
+        assert_eq!(signin("uma@d1.org", "uma-password", "").await.status, StatusCode::UNAUTHORIZED); // the password alone is no longer enough
+        assert_eq!(signin("uma@d1.org", "wrong", &code).await.status, StatusCode::UNAUTHORIZED);
+        let r = signin("uma@d1.org", "uma-password", &code).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert!(r.headers.get(header::SET_COOKIE).is_some());
+        assert_eq!(signin("uma@d1.org", "uma-password", &code).await.status, StatusCode::UNAUTHORIZED); // an answer works once
+        // somebody else's key, a stale counter (a cloned authenticator) and another account's challenge fail
+        let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
+        let mut other = Authenticator::new(4);
+        other.cred_id = dev.cred_id.clone();
+        assert_eq!(signin("uma@d1.org", "uma-password", &answer(&mut other, &o)).await.status, StatusCode::UNAUTHORIZED);
+        let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
+        let mut clone = Authenticator::new(3);
+        clone.count = 0; // the real one is at 1
+        assert_eq!(signin("uma@d1.org", "uma-password", &answer(&mut clone, &o)).await.status, StatusCode::UNAUTHORIZED);
+        let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
+        assert_eq!(signin("dan@d1.org", "dan-password", &answer(&mut dev, &o)).await.status, StatusCode::SEE_OTHER); // dan has no second factor: the code field is not looked at
+        let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
+        let good = answer(&mut dev, &o);
+        assert_eq!(signin("uma@d1.org", "uma-password", &good).await.status, StatusCode::SEE_OTHER); // and the genuine one still works
+
+        // removing it needs the password; with none left the password alone signs in again
+        let id = e.store.passkeys(acct).unwrap()[0].id.clone();
+        uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "wrong")]).await;
+        assert!(e.store.has_passkey(acct).unwrap());
+        uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "uma-password")]).await;
+        assert!(!e.store.has_passkey(acct).unwrap());
+        assert_eq!(signin("uma@d1.org", "uma-password", "").await.status, StatusCode::SEE_OTHER);
+        // the operator's reset clears every second factor
+        let opts = e.store.passkey_register_options(acct, "uma@d1.org").unwrap();
+        let ch = B64.decode(opts["publicKey"]["challenge"].as_str().unwrap()).unwrap();
+        let (cd, att) = dev.register(&rp, &origin, &ch);
+        e.store.passkey_register_finish(acct, "again", &serde_json::json!({"cid": opts["cid"], "clientDataJSON": B64.encode(cd), "attestationObject": B64.encode(att)})).unwrap();
+        assert!(e.store.has_passkey(acct).unwrap());
+        e.store.two_factor_reset(acct).unwrap();
+        assert!(!e.store.has_passkey(acct).unwrap() && !e.store.basic_refused(acct).unwrap());
     }
 
     async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {
