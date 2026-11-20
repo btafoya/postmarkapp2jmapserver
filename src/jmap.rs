@@ -36,14 +36,15 @@ pub struct Jmap {
     pub vault: crate::secrets::Vault,
     /// Where Cloudflare and Postmark live and the hook secret; real endpoints unless overridden (tests, staging).
     pub integrations: crate::wizard::Integrations,
-    /// Open EventSource streams, and how many are allowed at once.
-    pub sse_open: Arc<std::sync::atomic::AtomicUsize>,
+    /// Open EventSource streams, in total and per account, and how many of each are allowed.
+    pub sse_open: Arc<std::sync::Mutex<crate::jmap_events::Streams>>,
     pub sse_cap: usize,
+    pub sse_cap_per_account: usize,
 }
 
 impl Jmap {
     pub fn new(store: Arc<Store>, base: &str, notify: Arc<tokio::sync::Notify>) -> Jmap {
-        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default(), integrations: Default::default(), sse_open: Default::default(), sse_cap: 1000 }
+        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default(), integrations: Default::default(), sse_open: Default::default(), sse_cap: 1000, sse_cap_per_account: 8 }
     }
 
     pub fn with_integrations(mut self, i: crate::wizard::Integrations) -> Jmap {
@@ -760,17 +761,22 @@ mod tests {
         assert!(got.starts_with("event: ping\n") && got.contains("\"interval\":1"), "{got}");
         busy.await.unwrap();
 
-        // the cap counts open streams, and a closed one frees its place
+        // limits: 2 streams per account and 3 in all; one account cannot crowd out another, and a closed stream frees its place
         let mut small = Jmap::new(store.clone(), "https://mail.test", Default::default());
-        small.sse_cap = 2;
+        (small.sse_cap, small.sse_cap_per_account) = (3, 2);
         let capped = router(small);
-        let open_capped = || capped.clone().oneshot(Request::get("/jmap/eventsource/").header("authorization", format!("Bearer {tok}")).body(Body::empty()).unwrap());
-        let (x, y) = (open_capped().await.unwrap(), open_capped().await.unwrap());
+        let open_as = |t: &str| capped.clone().oneshot(Request::get("/jmap/eventsource/").header("authorization", format!("Bearer {t}")).body(Body::empty()).unwrap());
+        let (x, y) = (open_as(&tok).await.unwrap(), open_as(&tok).await.unwrap());
         assert_eq!((x.status(), y.status()), (StatusCode::OK, StatusCode::OK));
-        let refused = open_capped().await.unwrap();
+        let refused = open_as(&tok).await.unwrap();
         assert_eq!((refused.status(), refused.headers()[header::RETRY_AFTER].to_str().unwrap()), (StatusCode::SERVICE_UNAVAILABLE, "30"));
+        let other = open_as(&eve_tok).await.unwrap(); // bob is at his limit, eve is not
+        assert_eq!(other.status(), StatusCode::OK);
+        assert_eq!(open_as(&eve_tok).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE); // the server-wide cap (3) is the backstop
         drop(x);
-        assert_eq!(open_capped().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(open_as(&tok).await.unwrap().status(), StatusCode::OK); // bob's slot came back
+        drop((y, other));
+        assert_eq!((open_as(&eve_tok).await.unwrap().status(), open_as(&eve_tok).await.unwrap().status()), (StatusCode::OK, StatusCode::OK)); // dropping releases both counters
     }
 
     #[tokio::test]

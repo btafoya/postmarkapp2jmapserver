@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
-    sync::{Arc, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -25,12 +25,39 @@ const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const MIN_PING: u64 = 1;
 const MAX_PING: u64 = 3600;
 
-/// Counts an open stream for as long as it lives.
-struct Open(Arc<AtomicUsize>);
+/// Open streams in total and per account.
+#[derive(Default)]
+pub struct Streams {
+    total: usize,
+    per_account: HashMap<u32, usize>,
+}
+
+/// Holds one slot (total and the account's) for as long as the stream lives.
+struct Open(Arc<Mutex<Streams>>, u32);
+
+impl Open {
+    /// None when the account or the server is at its limit.
+    fn take(s: &Arc<Mutex<Streams>>, acct: u32, cap: usize, cap_account: usize) -> Option<Open> {
+        let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+        if g.total >= cap || g.per_account.get(&acct).is_some_and(|n| *n >= cap_account) {
+            return None;
+        }
+        g.total += 1;
+        *g.per_account.entry(acct).or_default() += 1;
+        Some(Open(s.clone(), acct))
+    }
+}
 
 impl Drop for Open {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.total -= 1;
+        if let Some(n) = g.per_account.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                g.per_account.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -58,12 +85,11 @@ pub async fn eventsource(State(j): State<Jmap>, Query(q): Query<HashMap<String, 
         Ok(a) => a,
         Err(r) => return r,
     };
-    // Every open stream is a task and a socket: refuse past the cap instead of piling up.
-    if j.sse_open.fetch_add(1, Ordering::Relaxed) >= j.sse_cap {
-        j.sse_open.fetch_sub(1, Ordering::Relaxed);
+    // Every open stream is a task and a socket. One account may hold only a few, so it cannot crowd out the others;
+    // the server-wide cap is the backstop.
+    let Some(open) = Open::take(&j.sse_open, acct, j.sse_cap, j.sse_cap_per_account) else {
         return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "30")], "too many open event streams").into_response();
-    }
-    let open = Open(j.sse_open.clone());
+    };
     let wanted = match q.get("types").map(String::as_str) {
         None | Some("*") | Some("") => None,
         Some(t) => Some(t.split(',').map(|s| s.trim().to_string()).collect::<HashSet<_>>()),
