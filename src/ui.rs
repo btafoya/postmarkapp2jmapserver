@@ -169,6 +169,8 @@ struct MePage {
     totp: bool,
     must: bool,
     passkeys: Vec<PasskeyRow>,
+    /// A second factor is on, so changing passkeys asks for it.
+    second_factor: bool,
     /// Pending enrolment: (base32 secret, otpauth URI).
     pending: Option<(String, String)>,
 }
@@ -823,7 +825,7 @@ async fn me_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
         let (secret, on) = j.store.totp_state(a.acct)?;
         let pending = secret.filter(|_| !on).map(|s| (crate::totp::base32(&s), crate::totp::uri(&a.email, &s)));
         let passkeys: Vec<PasskeyRow> = j.store.passkeys(a.acct)?.into_iter().map(|p| PasskeyRow { id: p.id, name: p.name, created: crate::jmap_mail::rfc3339(p.created)[..10].to_string() }).collect();
-        render(MePage { ctx: a.ctx(), sending: j.store.sendable(a.acct)?.join(", "), totp: on, must: a.is_super && !on && passkeys.is_empty(), passkeys, pending })
+        render(MePage { ctx: a.ctx(), sending: j.store.sendable(a.acct)?.join(", "), totp: on, must: a.is_super && !on && passkeys.is_empty(), second_factor: on || !passkeys.is_empty(), passkeys, pending })
     })
     .await
 }
@@ -863,8 +865,10 @@ async fn totp_confirm(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
 // Adding or removing a passkey asks for the password again, like turning on the authenticator: a stolen session must not add its own second factor.
 async fn passkey_begin(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated_open(j, h, Some(f), |j, a, f| {
-        if login(&j.store, &j.limiter, &a.email, f.get("password").map(String::as_str).unwrap_or(""))? != Login::Ok(a.acct) {
-            return Ok(Out::Json(StatusCode::FORBIDDEN, serde_json::json!({"error": "The password is not correct."})));
+        let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+        // With a second factor already on, adding another needs it too: a stolen session and password must not be able to enrol the thief's own.
+        if login_2fa(&j.store, &j.limiter, &a.email, &get("password"), &get("code"))? != Login::Ok(a.acct) {
+            return Ok(Out::Json(StatusCode::FORBIDDEN, serde_json::json!({"error": "The password or authentication code is not correct."})));
         }
         if j.store.passkeys(a.acct)?.len() as i64 >= crate::passkeys::MAX_PASSKEYS {
             return Ok(Out::Json(StatusCode::BAD_REQUEST, serde_json::json!({"error": "There are too many passkeys on this account; remove one first."})));
@@ -894,8 +898,9 @@ async fn passkey_finish(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_
 async fn passkey_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated_open(j, h, Some(f), |j, a, f| {
         let get = |k: &str| f.get(k).cloned().unwrap_or_default();
-        if login(&j.store, &j.limiter, &a.email, &get("password"))? != Login::Ok(a.acct) {
-            set_flash(&j.store, a, false, "The password is not correct.");
+        // Removing one can leave the account with weaker sign-in, so it takes the second factor as well (as turning the authenticator off does).
+        if login_2fa(&j.store, &j.limiter, &a.email, &get("password"), &get("code"))? != Login::Ok(a.acct) {
+            set_flash(&j.store, a, false, "The password or authentication code is not correct.");
         } else if j.store.passkey_delete(a.acct, &get("id"))? {
             revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
             j.limiter.forget_verified();
@@ -1644,11 +1649,24 @@ mod tests {
         let good = answer(&mut dev, &o);
         assert_eq!(signin("uma@d1.org", "uma-password", &good).await.status, StatusCode::SEE_OTHER); // and the genuine one still works
 
-        // removing it needs the password; with none left the password alone signs in again
+        // with a second factor on, changing passkeys needs it as well as the password: a stolen session and password are not enough
+        let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
+        let code_for_add = answer(&mut dev, &o);
+        assert_eq!(uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password"), ("code", "123456")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password"), ("code", &code_for_add)]).await.status, StatusCode::OK);
+        // removing it needs the password and the passkey; with none left the password alone signs in again
         let id = e.store.passkeys(acct).unwrap()[0].id.clone();
         uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "wrong")]).await;
-        assert!(e.store.has_passkey(acct).unwrap());
         uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "uma-password")]).await;
+        assert!(e.store.has_passkey(acct).unwrap(), "the password alone must not remove it");
+        let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
+        let code_for_delete = answer(&mut dev, &o);
+        uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "wrong"), ("code", &code_for_delete)]).await;
+        assert!(e.store.has_passkey(acct).unwrap());
+        let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
+        let code_for_delete = answer(&mut dev, &o);
+        uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "uma-password"), ("code", &code_for_delete)]).await;
         assert!(!e.store.has_passkey(acct).unwrap());
         assert_eq!(signin("uma@d1.org", "uma-password", "").await.status, StatusCode::SEE_OTHER);
         // the operator's reset clears every second factor

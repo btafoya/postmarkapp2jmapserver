@@ -37,7 +37,7 @@
   <form method="post" action="/ui/me/2fa/start"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-primary">Set up</button></form>
   {% endif %}
 </div></div>
-<div class="card mb-4" style="max-width: 32rem"><div class="card-body" data-csrf="{{ ctx.csrf }}">
+<div class="card mb-4" style="max-width: 32rem"><div class="card-body" data-csrf="{{ ctx.csrf }}" data-email="{{ ctx.email }}">
   <h2 class="h5">Passkeys</h2>
   <p>A passkey (a security key, or the lock of your phone or computer) can be used at sign-in instead of an authenticator code.</p>
   {% if !passkeys.is_empty() %}
@@ -45,9 +45,11 @@
     {% for p in passkeys %}
     <li class="list-group-item d-flex justify-content-between align-items-center">
       <span>{{ p.name }} <span class="small text-body-secondary">added {{ p.created }}</span></span>
-      <form method="post" action="/ui/me/passkeys/delete" class="d-flex gap-2">
+      <form method="post" action="/ui/me/passkeys/delete" class="d-flex gap-2" data-email="{{ ctx.email }}">
         <input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="id" value="{{ p.id }}">
         <input class="form-control form-control-sm" name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+        {% if second_factor %}<input class="form-control form-control-sm" name="code" placeholder="Code" autocomplete="one-time-code" required>
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-passkey-fill>Passkey</button>{% endif %}
         <button class="btn btn-sm btn-outline-danger">Remove</button>
       </form>
     </li>
@@ -56,6 +58,7 @@
   {% endif %}
   <div class="mb-2"><label class="form-label" for="pkname">Name</label><input class="form-control" id="pkname" name="name" maxlength="60" placeholder="e.g. Laptop"></div>
   <div class="mb-3"><label class="form-label" for="pkpw">Password</label><input class="form-control" id="pkpw" name="password" type="password" autocomplete="current-password"></div>
+  {% if second_factor %}<div class="mb-3"><label class="form-label" for="pkcode">Authentication code</label><div class="input-group"><input class="form-control" id="pkcode" name="code" autocomplete="one-time-code"><button type="button" class="btn btn-outline-secondary" data-passkey-fill>Use a passkey</button></div></div>{% endif %}
   <button type="button" class="btn btn-primary" data-passkey-add>Add a passkey</button>
   <p class="small text-danger mt-2 mb-0" data-passkey-msg role="alert"></p>
 </div></div>
