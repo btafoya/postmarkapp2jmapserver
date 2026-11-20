@@ -6,8 +6,11 @@ Wants=network-online.target
 
 [Service]
 Type=notify
-DynamicUser=yes
+# A fixed account (created by `postmark2jmap install`) so admin commands run as it and the database files always have the same owner.
+User=postmark2jmap
+Group=postmark2jmap
 StateDirectory=postmark2jmap
+StateDirectoryMode=0700
 Environment=P2J_DATA=/var/lib/postmark2jmap P2J_LISTEN=127.0.0.1:8080
 # P2J_PUBLIC_URL, P2J_POSTMARK_TOKEN, P2J_INBOUND_AUTH ... (see postmark2jmap.env.example); mode 600, root-owned.
 EnvironmentFile=/etc/postmark2jmap.env

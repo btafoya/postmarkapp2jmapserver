@@ -7,6 +7,7 @@ mod filenode;
 mod filter;
 mod itip;
 mod icsparse;
+mod install;
 mod jmap;
 mod jmap_events;
 mod jmap_account;
@@ -40,6 +41,10 @@ fn var(k: &str) -> store::Result<String> {
 
 async fn run() -> store::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    // Installing touches the host, not the mail data: it must not open (and so create) a database.
+    if args.first().map(String::as_str) == Some("install") {
+        std::process::exit(install::cli(&args[1..])?);
+    }
     let store = Arc::new(store::Store::open(Path::new(&env::var("P2J_DATA").unwrap_or_else(|_| "data".into())))?);
     // Calendar replies, updates and cancellations that arrive by mail change events only if the sender's own domain signed the message (DKIM).
     // "off" accepts them from any sender, which lets anyone forge an attendee's answer or an organizer's change: use it only if your senders cannot sign.
@@ -223,7 +228,7 @@ async fn run() -> store::Result<()> {
             notify_ready();
             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--postmark-token-file FILE] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }
