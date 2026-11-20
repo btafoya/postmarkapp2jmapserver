@@ -220,7 +220,14 @@ pub fn build_payload(raw: &[u8], identity: &str, envelope: Option<Vec<String>>) 
         .parts()
         .filter(|p| !p.is_multipart() && !p.in_text_body() && !p.in_html_body())
         .map(|p| {
-            let ty = p.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream"))).unwrap_or_else(|| "application/octet-stream".into());
+            let ty = p.content_type().map(|c| {
+                let base = format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream"));
+                // A calendar part is only recognised as an invitation by mail clients with its method, so that one parameter is kept.
+                match (base.as_str(), c.attribute("method")) {
+                    ("text/calendar", Some(m)) if m.bytes().all(|b| b.is_ascii_alphabetic()) => format!("{base}; method={}; charset=UTF-8", m.to_uppercase()),
+                    _ => base,
+                }
+            }).unwrap_or_else(|| "application/octet-stream".into());
             let mut a = json!({"Name": p.attachment_name().unwrap_or("attachment"), "Content": B64.encode(p.decoded()), "ContentType": ty});
             if let Some(cid) = p.content_id() {
                 a["ContentID"] = json!(format!("cid:{cid}"));
@@ -435,7 +442,12 @@ fn enqueue(s: &Store, acct: u32, eid: u64, thread_id: u64, from: &str, prepared:
 /// Queue a server-generated message (Sieve vacation or redirect) from the account's own address to one recipient.
 /// It passes the same checks as a user send and is kept in Sent like one.
 pub fn queue_auto(s: &Store, acct: u32, raw: &[u8], from: &str, to: &str) -> StoreResult<()> {
-    let prepared = build_payload(raw, from, Some(vec![to.to_string()])).map_err(|(_, m)| m)?;
+    queue_many(s, acct, raw, from, &[to.to_string()])
+}
+
+/// The same for one message addressed to several people (an invitation to all its attendees).
+pub fn queue_many(s: &Store, acct: u32, raw: &[u8], from: &str, to: &[String]) -> StoreResult<()> {
+    let prepared = build_payload(raw, from, Some(to.to_vec())).map_err(|(_, m)| m)?;
     let sent = s.mailbox_by_role(acct, "sent")?.ok_or("no Sent mailbox")?;
     let eid = mail::deliver(s, mail::Delivery { acct, raw, mailbox_ids: vec![sent.id], received_at: now(), spam_score: None, keywords: vec!["$seen".into()], new_mail: false, dedupe: None })?.ok_or("not stored")?;
     let m = mail::email(s, acct, eid)?.ok_or("stored message vanished")?;

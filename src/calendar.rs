@@ -36,13 +36,13 @@ fn nul(m: Map<String, Value>) -> Value {
 
 // ---- time ----
 
-fn zone(name: &str) -> Result<TimeZone, String> {
+pub(crate) fn zone(name: &str) -> Result<TimeZone, String> {
     TimeZone::get(name).map_err(|_| format!("invalid timeZone {name}"))
 }
 
 /// A JSCalendar LocalDateTime ("2026-03-01T10:00:00", no offset) as seconds since the epoch in `tz` (UTC when None).
 /// A time that does not exist (the spring-forward gap) moves to the next valid one; an ambiguous one takes the earlier.
-fn local_to_utc(local: &str, tz: Option<&str>) -> Result<i64, String> {
+pub(crate) fn local_to_utc(local: &str, tz: Option<&str>) -> Result<i64, String> {
     // A LocalDateTime always has the T and a time; the parser alone would take a bare date or a space as well.
     let dt: DateTime = local.parse().ok().filter(|_| local.contains('T')).ok_or_else(|| format!("{local} is not a local date-time"))?;
     let z = zone(tz.unwrap_or("UTC"))?;
@@ -50,7 +50,7 @@ fn local_to_utc(local: &str, tz: Option<&str>) -> Result<i64, String> {
 }
 
 /// An ISO 8601 duration made of weeks, days, hours, minutes and seconds ("P1DT2H30M") in seconds.
-fn duration_secs(s: &str) -> Option<i64> {
+pub(crate) fn duration_secs(s: &str) -> Option<i64> {
     let rest = s.strip_prefix('P')?;
     let (date, time) = match rest.split_once('T') {
         Some((d, t)) => (d, Some(t)),
@@ -488,7 +488,7 @@ fn uuid() -> String {
 }
 
 /// Apply one key of a JMAP patch to the event with its server-owned properties.
-fn patch_doc(doc: &mut Map<String, Value>, key: &str, val: Value) -> Result<(), ()> {
+pub(crate) fn patch_doc(doc: &mut Map<String, Value>, key: &str, val: Value) -> Result<(), ()> {
     let parts: Vec<String> = key.split('/').map(|p| p.replace("~1", "/").replace("~0", "~")).collect();
     let (last, parents) = parts.split_last().ok_or(())?;
     let target = match parents.split_first() {
@@ -521,7 +521,11 @@ pub fn event_set(s: &Store, acct: u32, args: &Value) -> M {
     if args["ifInState"].as_str().is_some_and(|i| i != old.to_string()) {
         return Err(MErr("stateMismatch", "state mismatch".into()));
     }
-    // ponytail: sendSchedulingMessages is accepted but no invitations are mailed yet (iMIP is stage 6d).
+    // With sendSchedulingMessages the server writes the invitations, updates, cancellations and replies itself (iMIP through the send queue).
+    // What to send is decided inside the transaction from the old and new event; the mail is queued after it commits, because queueing takes the store's lock.
+    let send = args["sendSchedulingMessages"].as_bool() == Some(true);
+    let me: Vec<String> = s.sendable(acct)?.into_iter().map(|a| a.to_lowercase()).collect();
+    let mut planned: Vec<(Option<u64>, Vec<crate::itip::Outgoing>)> = vec![];
     let (mut created, mut not_created, mut updated, mut not_updated) = (Map::new(), Map::new(), Map::new(), Map::new());
     let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
     s.txn(|t| {
@@ -539,6 +543,7 @@ pub fn event_set(s: &Store, acct: u32, args: &Value) -> M {
                     ev.remove(*k);
                 }
                 ev.entry("@type").or_insert(json!("Event"));
+                ev.entry("sequence").or_insert(json!(0)); // JSCalendar's default, written out: it is what scheduling messages count from
                 validate(&ev).map_err(|p| json!({"type": "invalidProperties", "properties": p}))?;
                 if ev.get("@type") == Some(&json!("Event")) && !ev.contains_key("start") {
                     return Err(invalid(&["start"], "an event needs a start"));
@@ -568,6 +573,9 @@ pub fn event_set(s: &Store, acct: u32, args: &Value) -> M {
                         Ok(()) => {
                             t.change(acct, TY_CALEVENT, n, Kind::Created);
                             let row = load_event(&t.tx, acct, n)?.map(|r| r.json()).unwrap_or(Value::Null);
+                            if send {
+                                planned.push((Some(n), crate::itip::plan(&me, None, row.as_object())));
+                            }
                             let mut out = json!({"id": id('v', n), "uid": uid, "created": rfc3339(ts), "updated": rfc3339(ts), "baseEventId": id('v', n)});
                             for k in ["utcStart", "utcEnd", "alerts"] {
                                 if let Some(v) = row.get(k) {
@@ -623,6 +631,11 @@ pub fn event_set(s: &Store, acct: u32, args: &Value) -> M {
                 if p.contains_key("useDefaultAlerts") && !p.contains_key("alerts") {
                     fill_default_alerts(&t.tx, acct, &mut doc, &cals).map_err(|_| json!({"type": "serverFail"}))?;
                 }
+                // The organizer of an event with other participants versions it: a change others must notice raises SEQUENCE (the client does not set it).
+                let old_ev = before.clone();
+                if crate::itip::organized_by(&me, &old_ev) && crate::itip::needs_new_sequence(&old_ev, &doc) {
+                    doc.insert("sequence".into(), json!(old_ev.get("sequence").and_then(Value::as_u64).unwrap_or(0) + 1));
+                }
                 Ok((doc, cals))
             })();
             match res {
@@ -638,6 +651,9 @@ pub fn event_set(s: &Store, acct: u32, args: &Value) -> M {
                         Ok(()) => {
                             t.change(acct, TY_CALEVENT, cur.id, Kind::Updated);
                             let row = load_event(&t.tx, acct, cur.id)?.map(|r| r.json()).unwrap_or(Value::Null);
+                            if send {
+                                planned.push((Some(cur.id), crate::itip::plan(&me, cur.json().as_object(), row.as_object())));
+                            }
                             let mut out = json!({"updated": rfc3339(ts)});
                             for k in ["utcStart", "utcEnd"] {
                                 if let Some(v) = row.get(k) {
@@ -652,6 +668,11 @@ pub fn event_set(s: &Store, acct: u32, args: &Value) -> M {
         }
         for raw in args["destroy"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let n = parse_id('v', raw);
+            if send {
+                if let Some(old) = n.map(|n| load_event(&t.tx, acct, n)).transpose()?.flatten() {
+                    planned.push((None, crate::itip::plan(&me, old.json().as_object(), None)));
+                }
+            }
             let gone = match n {
                 Some(n) => {
                     t.tx.execute("DELETE FROM calendar_event_cals WHERE account_id=? AND event_id=?", params![acct, n as i64])?;
@@ -668,8 +689,42 @@ pub fn event_set(s: &Store, acct: u32, args: &Value) -> M {
         }
         Ok(())
     })?;
+    for (event_id, messages) in planned {
+        for m in messages {
+            let status = crate::itip::send(s, acct, &m);
+            // The organizer's copy records, per participant, whether the message went out (RFC 6638 schedule-status), so clients can show it.
+            if let (Some(id), "REQUEST" | "CANCEL") = (event_id, m.method) {
+                if let Err(e) = record_schedule(s, acct, id, &status, m.event.get("sequence").and_then(Value::as_u64).unwrap_or(0)) {
+                    tracing::warn!("recording schedule status: {e}");
+                }
+            }
+        }
+    }
     Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_CALEVENT)?.to_string(), "created": nul(created), "updated": nul(updated),
         "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) }, "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}))
+}
+
+/// Put the outcome of a scheduling message on the participants it went to.
+fn record_schedule(s: &Store, acct: u32, event: u64, status: &[(String, &'static str)], seq: u64) -> StoreResult<()> {
+    s.txn(|t| {
+        let Some(row) = load_event(&t.tx, acct, event)? else { return Ok(()) };
+        let mut ev = row.event;
+        let (ts, mut changed) = (now(), false);
+        for p in ev.get_mut("participants").and_then(Value::as_object_mut).into_iter().flat_map(|m| m.values_mut()) {
+            let Some((_, code)) = crate::itip::address_of(p).and_then(|a| status.iter().find(|(x, _)| *x == a)) else { continue };
+            if let Some(o) = p.as_object_mut() {
+                o.insert("scheduleStatus".into(), json!(code));
+                o.insert("scheduleSequence".into(), json!(seq));
+                o.insert("scheduleUpdated".into(), json!(rfc3339(ts)));
+                changed = true;
+            }
+        }
+        if changed {
+            t.tx.execute("UPDATE calendar_events SET event=?, updated=? WHERE account_id=? AND id=?", params![serde_json::to_string(&ev)?, ts, acct, event as i64])?;
+            t.change(acct, TY_CALEVENT, event, Kind::Updated);
+        }
+        Ok(())
+    })
 }
 
 /// The `timeZone` argument of get and query: it must be a real zone. It does not change what is stored.

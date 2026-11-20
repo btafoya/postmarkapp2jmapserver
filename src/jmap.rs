@@ -711,6 +711,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sending_scheduling_messages_really_queues_invitations_updates_cancellations_and_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let a = store.create_account("bob@example.com").unwrap();
+        store.set_alias("team@example.com", &["bob@example.com".into()]).unwrap();
+        let tok = store.create_token(a).unwrap();
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let acc = account_id(a);
+        let one = |calls: Value| { let (app, tok) = (app.clone(), tok.clone()); async move { rpc(&app, &tok, calls).await } };
+        let home = one(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": ["id"]}, "g"]])).await[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+        // (recipients, From) of every submission so far, oldest first
+        let subs = || -> Vec<(Vec<String>, String)> {
+            store.read(|c| {
+                let mut s = c.prepare("SELECT rcpts, from_email FROM submissions WHERE account_id=? ORDER BY id")?;
+                Ok(s.query_map([a], |r| Ok((serde_json::from_str::<Vec<String>>(&r.get::<_, String>(0)?).unwrap(), r.get(1)?)))?.collect::<Result<_, _>>()?)
+            }).unwrap()
+        };
+        // the raw text of the newest message in Sent, and the calendar part inside it: (content type, method, ics text)
+        let newest = || -> (String, Vec<u8>) {
+            let sent = store.mailbox_by_role(a, "sent").unwrap().unwrap();
+            let m = mail::email(&store, a, mail::query_mailbox(&store, a, sent.id).unwrap()[0]).unwrap().unwrap();
+            (m.subject.clone(), store.blob(&m.blob_id).unwrap().unwrap())
+        };
+        let ics_of = |raw: &[u8]| -> (String, String) {
+            let msg = mail_parser::MessageParser::default().parse(raw).unwrap();
+            let part = msg.attachments().next().expect("a calendar attachment");
+            let ct = part.content_type().unwrap();
+            assert_eq!((ct.ctype(), ct.subtype()), ("text", Some("calendar")));
+            (ct.attribute("method").unwrap_or("").to_string(), String::from_utf8(part.decoded().to_vec()).unwrap().replace("\r\n ", ""))
+        };
+        let get = |ev: String| { let (acc, one) = (acc.clone(), &one); async move { one(json!([["CalendarEvent/get", {"accountId": acc, "ids": [ev]}, "g"]])).await[0][1]["list"][0].clone() } };
+        let set = |args: Value| { let (acc, one) = (acc.clone(), &one); async move { let mut a = args; a["accountId"] = json!(acc); one(json!([["CalendarEvent/set", a, "s"]])).await[0][1].clone() } };
+
+        // creating an event with attendees and the flag mails one invitation to those the server looks after
+        let base = json!({"calendarIds": {home.clone(): true}, "title": "Team sync", "start": "2026-03-02T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H", "locations": {"l": {"name": "Room 4"}},
+            "participants": {"o": {"name": "Bob", "email": "bob@example.com", "roles": {"owner": true}, "participationStatus": "accepted"}, "a": {"name": "Ann", "email": "ann@example.org"},
+                "c": {"email": "cy@example.org", "scheduleAgent": "client"}, "d": {"name": "No usable address", "email": "not an address"}}});
+        let r = set(json!({"sendSchedulingMessages": true, "create": {"e": base.clone()}})).await;
+        let ev = r["created"]["e"]["id"].as_str().unwrap().to_string();
+        assert_eq!(subs(), [(vec!["ann@example.org".to_string()], "bob@example.com".to_string())]);
+        let (subject, raw) = newest();
+        assert_eq!(subject, "Invitation: Team sync");
+        let (method, ics) = ics_of(&raw);
+        assert_eq!(method, "REQUEST");
+        for want in ["METHOD:REQUEST", "SEQUENCE:0", "DTSTART:20260302T090000Z", "DTEND:20260302T100000Z", "SUMMARY:Team sync", "LOCATION:Room 4", "ORGANIZER;CN=Bob:mailto:bob@example.com", "RSVP=TRUE;CN=Ann:mailto:ann@example.org", "mailto:cy@example.org"] {
+            assert!(ics.contains(want), "missing {want}\n{ics}");
+        }
+        assert!(!ics.contains("not an address"));
+        let uid = get(ev.clone()).await["uid"].as_str().unwrap().to_string();
+        assert!(ics.contains(&format!("UID:{uid}")));
+        // what Postmark would be sent: the calendar part keeps its method, which is what makes mail clients show an invitation
+        let payload = crate::outbound::build_payload(&raw, "bob@example.com", Some(vec!["ann@example.org".into()])).ok().unwrap().payload;
+        assert_eq!(payload["From"], "bob@example.com");
+        assert!(payload["To"].as_str().unwrap().contains("ann@example.org"), "{}", payload["To"]);
+        assert_eq!(payload["Subject"], "Invitation: Team sync");
+        let att = &payload["Attachments"][0];
+        assert_eq!((att["Name"].clone(), att["ContentType"].clone()), (json!("invite.ics"), json!("text/calendar; method=REQUEST; charset=UTF-8")));
+        let content = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, att["Content"].as_str().unwrap()).unwrap();
+        assert!(String::from_utf8(content).unwrap().contains("METHOD:REQUEST"));
+        assert!(payload["TextBody"].as_str().unwrap().contains("When: 2026-03-02") && payload["TextBody"].as_str().unwrap().contains("Where: Room 4"));
+        // the organizer's copy records who it went to; the client-managed and unusable attendees have no status
+        let e = get(ev.clone()).await;
+        assert_eq!((e["participants"]["a"]["scheduleStatus"].clone(), e["participants"]["a"]["scheduleSequence"].clone(), e["participants"]["a"]["scheduleUpdated"].is_string()), (json!("1.1"), json!(0), true));
+        assert!(e["participants"]["c"].get("scheduleStatus").is_none() && e["participants"]["d"].get("scheduleStatus").is_none() && e["sequence"] == 0);
+
+        // without the flag nothing is mailed, and neither is a change that others do not need to see
+        set(json!({"create": {"quiet": json!({"calendarIds": {home.clone(): true}, "title": "No mail", "start": "2026-03-03T10:00:00", "participants": base["participants"]})}})).await;
+        set(json!({"update": {ev.clone(): {"title": "Team sync (renamed)"}}})).await;
+        set(json!({"sendSchedulingMessages": true, "update": {ev.clone(): {"alerts": {"a1": {"trigger": {"offset": "-PT5M", "relativeTo": "start"}, "action": "display"}}, "keywords": {"work": true}}}})).await;
+        assert_eq!(subs().len(), 1);
+
+        // a changed time is an update with a higher SEQUENCE to everyone still invited; the stored event carries the same number
+        set(json!({"sendSchedulingMessages": true, "update": {ev.clone(): {"start": "2026-03-02T14:00:00"}}})).await;
+        let subs2 = subs();
+        assert_eq!((subs2.len(), subs2[1].0.clone()), (2, vec!["ann@example.org".to_string()]));
+        let (subject, raw) = newest();
+        let (_, ics) = ics_of(&raw);
+        assert!(subject.starts_with("Updated invitation: ") && ics.contains("SEQUENCE:1") && ics.contains("DTSTART:20260302T130000Z"), "{subject}\n{ics}");
+        let e = get(ev.clone()).await;
+        assert_eq!((e["sequence"].clone(), e["participants"]["a"]["scheduleSequence"].clone(), e["utcStart"].clone()), (json!(1), json!(1), json!("2026-03-02T13:00:00Z")));
+        // an added attendee gets the invitation, with everyone else included
+        set(json!({"sendSchedulingMessages": true, "update": {ev.clone(): {"participants/g": {"name": "Gus", "email": "gus@example.org"}}}})).await;
+        let subs3 = subs();
+        assert_eq!((subs3.len(), subs3[2].0.clone()), (3, vec!["ann@example.org".to_string(), "gus@example.org".to_string()]));
+        // a removed attendee is told it is cancelled for them, the others get the update
+        set(json!({"sendSchedulingMessages": true, "update": {ev.clone(): {"participants/a": null}}})).await;
+        let subs4 = subs();
+        assert_eq!(subs4.len(), 5);
+        assert_eq!((subs4[3].0.clone(), subs4[4].0.clone()), (vec!["ann@example.org".to_string()], vec!["gus@example.org".to_string()]));
+        let sent = store.mailbox_by_role(a, "sent").unwrap().unwrap();
+        let all = mail::query_mailbox(&store, a, sent.id).unwrap();
+        let cancel_raw = store.blob(&mail::email(&store, a, all[1]).unwrap().unwrap().blob_id).unwrap().unwrap();
+        let (m, ics) = ics_of(&cancel_raw);
+        assert_eq!(m, "CANCEL");
+        assert!(ics.contains("STATUS:CANCELLED") && ics.contains("mailto:ann@example.org") && !ics.contains("gus@example.org"), "{ics}");
+        // cancelling the whole event tells whoever is still on it; so does deleting one (but not one that was never sent)
+        set(json!({"sendSchedulingMessages": true, "update": {ev.clone(): {"status": "cancelled"}}})).await;
+        let subs5 = subs();
+        assert_eq!((subs5.len(), subs5[5].0.clone()), (6, vec!["gus@example.org".to_string()]));
+        let r = set(json!({"sendSchedulingMessages": true, "create": {"x": json!({"calendarIds": {home.clone(): true}, "title": "Short lived", "start": "2026-04-01T10:00:00", "participants": base["participants"]})}})).await;
+        let doomed = r["created"]["x"]["id"].as_str().unwrap().to_string();
+        assert_eq!(subs().len(), 7);
+        set(json!({"sendSchedulingMessages": true, "destroy": [doomed]})).await;
+        assert_eq!((subs().len(), subs()[7].0.clone()), (8, vec!["ann@example.org".to_string()]));
+        assert_eq!(ics_of(&newest().1).0, "CANCEL");
+        let r = set(json!({"destroy": [ev.clone()]})).await; // without the flag: gone quietly
+        assert_eq!((r["destroyed"].clone(), subs().len()), (json!([ev]), 8));
+
+        // an attendee answering an invitation: a REPLY to the organizer from the attendee's own address; without the flag, nothing
+        let invite = json!({"calendarIds": {home.clone(): true}, "uid": "from-ann-1", "title": "Ann's workshop", "start": "2026-05-04T09:00:00", "timeZone": "Europe/Berlin", "duration": "PT2H", "sequence": 3,
+            "participants": {"o": {"name": "Ann Lee", "email": "ann@example.org", "roles": {"owner": true}, "participationStatus": "accepted"}, "b": {"name": "Bob", "email": "bob@example.com", "participationStatus": "needs-action"}}});
+        let ev2 = set(json!({"create": {"i": invite}})).await["created"]["i"]["id"].as_str().unwrap().to_string();
+        assert_eq!(subs().len(), 8); // an invitation received, not sent
+        set(json!({"update": {ev2.clone(): {"participants/b/participationStatus": "declined"}}})).await;
+        assert_eq!(subs().len(), 8);
+        set(json!({"sendSchedulingMessages": true, "update": {ev2.clone(): {"participants/b/participationStatus": "accepted", "participants/b/participationComment": "Looking forward, see you; bring slides"}}})).await;
+        let subs6 = subs();
+        assert_eq!((subs6.len(), subs6[8].clone()), (9, (vec!["ann@example.org".to_string()], "bob@example.com".to_string())));
+        let (subject, raw) = newest();
+        let (method, ics) = ics_of(&raw);
+        assert_eq!((subject.as_str(), method.as_str()), ("Accepted: Ann's workshop", "REPLY"));
+        for want in ["UID:from-ann-1", "SEQUENCE:3", "ORGANIZER;CN=Ann Lee:mailto:ann@example.org", "PARTSTAT=ACCEPTED;CN=Bob:mailto:bob@example.com", "COMMENT:Looking forward\\, see you\\; bring slides"] {
+            assert!(ics.contains(want), "missing {want}\n{ics}");
+        }
+        assert_eq!(ics.matches("ATTENDEE").count(), 1); // only the one replying
+        assert_eq!(get(ev2.clone()).await["sequence"], 3); // an attendee's answer never raises the sequence
+        // another person's reply, or changing the event as an attendee, sends nothing
+        set(json!({"sendSchedulingMessages": true, "update": {ev2.clone(): {"title": "Ann's workshop!", "start": "2026-05-04T10:00:00"}}})).await;
+        assert_eq!(subs().len(), 9);
+        assert_eq!(get(ev2).await["sequence"], 3);
+
+        // never as somebody else: an organizer address the account does not own sends nothing, however the event is written
+        let mut forged = base.clone();
+        forged["participants"]["o"]["email"] = json!("ceo@other.example");
+        let r = set(json!({"sendSchedulingMessages": true, "create": {"f": forged}})).await;
+        assert!(r["created"]["f"]["id"].is_string());
+        assert_eq!(subs().len(), 9);
+        // but any address of the account is fine: the alias
+        let mut by_alias = base.clone();
+        by_alias["participants"]["o"]["email"] = json!("team@example.com");
+        by_alias["title"] = json!("From the team");
+        set(json!({"sendSchedulingMessages": true, "create": {"t": by_alias}})).await;
+        assert_eq!(subs()[9], (vec!["ann@example.org".to_string()], "team@example.com".to_string()));
+
+        // text from the event cannot inject headers into the message or lines into the calendar
+        let mut hostile = base.clone();
+        hostile["title"] = json!("Hi\r\nBcc: evil@example.net\r\nX-Injected: yes");
+        hostile["description"] = json!("a\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nATTENDEE:mailto:evil@example.net");
+        set(json!({"sendSchedulingMessages": true, "create": {"h": hostile}})).await;
+        let (subject, raw) = newest();
+        let msg = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert!(msg.bcc().is_none() && !msg.headers().contains("X-Injected") && !subject.contains('\n'), "{subject}");
+        let (_, ics) = ics_of(&raw);
+        // lines, not substrings: the hostile text is still there, but escaped onto the one DESCRIPTION line, where it is only text
+        let structure: Vec<&str> = ics.split("\r\n").filter(|l| !l.is_empty()).collect();
+        assert_eq!((structure.iter().filter(|l| **l == "BEGIN:VEVENT").count(), structure.iter().filter(|l| l.starts_with("ATTENDEE") && l.contains("evil")).count()), (1, 0), "{ics}");
+        assert!(structure.iter().any(|l| l.starts_with("DESCRIPTION:a\\nEND:VEVENT\\nBEGIN:VEVENT")), "{ics}");
+        assert_eq!(subs()[10].0, vec!["ann@example.org".to_string()]);
+
+        // an account cannot send unlimited invitations: the hourly limit marks the rest as not sent
+        let used = store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM auto_sent WHERE account_id=? AND kind='itip'", [a], |r| r.get::<_, i64>(0))?)).unwrap();
+        let probe = crate::itip::Outgoing { method: "REQUEST", label: "Invitation".into(), event: base.as_object().unwrap().clone().into_iter().chain([("uid".to_string(), json!("cap"))]).collect(), from: "bob@example.com".into(), to: vec!["ann@example.org".into()], only: None };
+        let results: Vec<&str> = (0..(50 - used + 2)).map(|_| crate::itip::send(&store, a, &probe)[0].1).collect();
+        assert_eq!((results[..results.len() - 2].iter().all(|s| *s == "1.1"), results[results.len() - 2], results[results.len() - 1]), (true, "5.1", "5.1"), "{results:?}");
+        // bad addresses are reported, not mailed
+        let bad = crate::itip::Outgoing { to: vec!["no at sign".into(), "a@b@c".into(), "ok@example.org".into()], ..probe.clone() };
+        store.read(|c| Ok(c.execute("DELETE FROM auto_sent", [])?)).unwrap();
+        let st = crate::itip::send(&store, a, &bad);
+        assert_eq!(st.iter().filter(|(_, c)| *c == "3.7").count(), 2);
+        assert!(st.contains(&("ok@example.org".to_string(), "1.1")));
+    }
+
+    #[tokio::test]
     async fn calendars_over_jmap() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());

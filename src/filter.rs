@@ -302,7 +302,7 @@ impl Store {
     }
 
     /// Count one automatic send of `kind` unless the account is already at its hourly cap.
-    fn take_auto_slot(&self, acct: u32, kind: &str) -> Result<bool> {
+    pub(crate) fn take_auto_slot(&self, acct: u32, kind: &str) -> Result<bool> {
         let n = now();
         self.txn(|t| {
             let used: i64 = t.tx.query_row("SELECT COUNT(*) FROM auto_sent WHERE account_id=? AND kind=? AND at>?", params![acct, kind, n - 3600], |r| r.get(0))?;

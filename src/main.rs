@@ -5,6 +5,7 @@ mod contacts;
 mod directory;
 mod filenode;
 mod filter;
+mod itip;
 mod jmap;
 mod jmap_events;
 mod jmap_account;
