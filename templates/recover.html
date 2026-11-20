@@ -5,7 +5,7 @@
 {% if days == 0 %}
 <p class="text-body-secondary">Deleted messages are not kept on this server.</p>
 {% else %}
-<p class="text-body-secondary">Messages you delete stay here for {{ days }} day(s), then are forgotten. Restoring puts a message back in the folder it came from (the inbox if that folder is gone). They count against your storage while they are kept.</p>
+<p class="text-body-secondary">Messages you delete stay here for {{ days }} day(s), then are forgotten. Restoring puts a message back in the folder it came from (the inbox if that folder is gone).</p>
 {% if items.is_empty() %}
 <p>Nothing to restore.</p>
 {% else %}

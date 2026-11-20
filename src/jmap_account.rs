@@ -66,7 +66,7 @@ impl Store {
 // ponytail: a sum over the account's messages and files; keep a running counter if quota-limited accounts grow past ~100k of them.
 pub fn used_bytes_in(c: &rusqlite::Connection, acct: u32) -> Result<u64> {
     Ok(c.query_row(
-        "SELECT (SELECT COALESCE(SUM(size), 0) FROM emails WHERE account_id=?1) + (SELECT COALESCE(SUM(size), 0) FROM file_nodes WHERE account_id=?1) + (SELECT COALESCE(SUM(size), 0) FROM deleted_emails WHERE account_id=?1)",
+        "SELECT (SELECT COALESCE(SUM(size), 0) FROM emails WHERE account_id=?1) + (SELECT COALESCE(SUM(size), 0) FROM file_nodes WHERE account_id=?1)",
         [acct],
         |r| r.get::<_, i64>(0),
     )? as u64)

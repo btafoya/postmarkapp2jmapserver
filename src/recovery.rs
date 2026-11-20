@@ -30,6 +30,16 @@ pub fn archive(c: &Connection, acct: u32, m: &EmailMeta, days: u64, now: i64) ->
         "INSERT OR REPLACE INTO deleted_emails VALUES (?,?,?,?,?,?,?,?,?,?)",
         params![acct, m.id as i64, m.blob_id, m.received_at, now, m.size as i64, m.subject, sender, serde_json::to_string(&m.keywords)?, serde_json::to_string(&m.mailbox_ids)?],
     )?;
+    // Kept mail does not count against the quota (a user at their limit must be able to free space by deleting), so it is capped at the quota instead:
+    // the oldest deleted messages go first, which bounds what an account can hold on disk by deleting and re-adding.
+    let limit: Option<i64> = c.query_row("SELECT bytes FROM quotas WHERE account_id=?", [acct], |r| r.get(0)).optional()?;
+    if let Some(q) = limit {
+        while c.query_row("SELECT COALESCE(SUM(size), 0) FROM deleted_emails WHERE account_id=?", [acct], |r| r.get::<_, i64>(0))? > q {
+            if c.execute("DELETE FROM deleted_emails WHERE account_id=?1 AND id=(SELECT id FROM deleted_emails WHERE account_id=?1 ORDER BY deleted_at, id LIMIT 1)", [acct])? == 0 {
+                break;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -149,11 +159,11 @@ mod tests {
         let e1 = put(&s, a, "Old", inbox, &[]);
         let used = s.used_bytes(a).unwrap();
         destroy(&s, a, e1);
-        assert_eq!(s.used_bytes(a).unwrap(), used); // kept messages still count against the quota
+        assert_eq!(s.used_bytes(a).unwrap(), 0); // deleting frees quota at once: kept mail does not count
+        assert!(used > 0);
         let deleted_at = s.deleted_list(a).unwrap()[0].deleted_at;
         assert_eq!(s.purge_deleted(deleted_at + 29 * 86_400).unwrap(), 0);
         assert_eq!(s.purge_deleted(deleted_at + 30 * 86_400).unwrap(), 1);
-        assert_eq!(s.used_bytes(a).unwrap(), 0);
         assert!(s.deleted_list(a).unwrap().is_empty());
         // off: deleted is deleted
         s.set_recovery_days(0);
@@ -165,6 +175,23 @@ mod tests {
         destroy(&s, a, e3);
         let at = s.deleted_list(a).unwrap()[0].deleted_at;
         assert_eq!((s.purge_deleted(at + 6 * 86_400).unwrap(), s.purge_deleted(at + 7 * 86_400).unwrap()), (0, 1));
+    }
+
+    #[test]
+    fn kept_mail_is_capped_at_the_quota_oldest_first_and_never_blocks_a_user_at_their_limit() {
+        let (_d, s, a) = setup();
+        let inbox = s.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        let ids: Vec<u64> = (0..4).map(|i| put(&s, a, &format!("m{i}"), inbox, &[])).collect();
+        let one = mail::email(&s, a, ids[0]).unwrap().unwrap().size as u64;
+        s.set_quota("bob@example.com", Some(one * 2 + one / 2)).unwrap(); // room for two
+        for (i, e) in ids.iter().enumerate() {
+            s.read(|c| Ok(c.execute("UPDATE emails SET received_at=received_at WHERE id=?", [*e as i64])?)).unwrap();
+            destroy(&s, a, *e);
+            s.read(|c| Ok(c.execute("UPDATE deleted_emails SET deleted_at=? WHERE account_id=? AND id=?", params![1000 + i as i64, a, *e as i64])?)).unwrap();
+        }
+        let kept: Vec<String> = s.deleted_list(a).unwrap().into_iter().map(|d| d.subject).collect();
+        assert!(kept.len() <= 2 && kept.contains(&"m3".to_string()), "{kept:?}"); // the newest survive
+        assert!(!s.over_quota(a).unwrap()); // and what is kept does not count as use
     }
 
     #[test]
