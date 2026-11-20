@@ -8,7 +8,10 @@ use serde_json::{Map, Value};
 /// Alerts further than this before the event are ignored, and so are events further away: it bounds the scan.
 const HORIZON: i64 = 30 * 86_400;
 /// Events scanned per pass.
+#[cfg(not(test))]
 const BATCH: i64 = 500;
+#[cfg(test)]
+const BATCH: i64 = 2;
 
 /// When an alert fires (epoch seconds), or None if it is not an email alert or cannot be understood.
 fn fire_time(alert: &Value, start: i64, end: i64) -> Option<i64> {
@@ -50,15 +53,21 @@ impl Store {
     /// An alert is recorded as handled only after it is queued, so a failure is retried on the next pass until the event is over.
     pub fn send_due_reminders(&self, at: i64) -> Result<usize> {
         use mail_builder::MessageBuilder;
+        let mut sent = 0;
+        let mut capped: Vec<u32> = vec![];
+        // Walked in pages by a cursor, so events already dealt with cannot fill a page and hide the ones behind them (one account cannot starve another).
+        let mut cursor = (i64::MIN, 0i64, 0i64);
+        loop {
         let rows: Vec<(u32, i64, String, i64, i64)> = self.read(|c| {
             let mut st = c.prepare(
                 "SELECT account_id, id, event, utc_start, COALESCE(utc_end, utc_start) FROM calendar_events
-                 WHERE recurring=0 AND utc_start IS NOT NULL AND utc_start<=? AND COALESCE(utc_end, utc_start)>? AND instr(event, '\"email\"')>0 ORDER BY utc_start LIMIT ?",
+                 WHERE recurring=0 AND utc_start IS NOT NULL AND utc_start<=? AND COALESCE(utc_end, utc_start)>? AND instr(event, '\"email\"')>0
+                   AND (utc_start, account_id, id) > (?,?,?) ORDER BY utc_start, account_id, id LIMIT ?",
             )?;
-            Ok(st.query_map(params![at + HORIZON, at, BATCH], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<std::result::Result<_, _>>()?)
+            Ok(st.query_map(params![at + HORIZON, at, cursor.0, cursor.1, cursor.2, BATCH], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<std::result::Result<_, _>>()?)
         })?;
-        let mut sent = 0;
-        let mut capped: Vec<u32> = vec![];
+        let Some(&(la, li, _, ls, _)) = rows.last() else { break };
+        cursor = (ls, la as i64, li);
         for (acct, id, json, start, end) in rows {
             let Ok(Value::Object(ev)) = serde_json::from_str::<Value>(&json) else { continue };
             if ev.get("status").and_then(Value::as_str) == Some("cancelled") || capped.contains(&acct) {
@@ -66,7 +75,8 @@ impl Store {
             }
             for (alert_id, alert) in ev.get("alerts").and_then(Value::as_object).into_iter().flatten() {
                 let Some(fire) = fire_time(alert, start, end) else { continue };
-                if fire > at {
+                // Not yet due, or so long overdue that its record would already be pruned (which would send it again).
+                if fire > at || fire < at - HORIZON {
                     continue;
                 }
                 let done = self.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM calendar_reminders WHERE account_id=? AND event_id=? AND alert_id=? AND fire_at=?", params![acct, id, alert_id, fire], |r| r.get::<_, i64>(0))? > 0))?;
@@ -101,6 +111,7 @@ impl Store {
                     Err(e) => tracing::warn!("reminder for event {id} not queued: {e}"),
                 }
             }
+        }
         }
         Ok(sent)
     }
@@ -165,6 +176,27 @@ mod tests {
         // what was queued: from and to the owner only
         let (from, rcpts): (String, String) = s.read(|c| Ok(c.query_row("SELECT from_email, rcpts FROM submissions", [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
         assert_eq!((from.as_str(), rcpts.as_str()), ("bob@example.com", r#"["bob@example.com"]"#));
+    }
+
+    #[test]
+    fn handled_events_cannot_hide_others_and_a_stale_absolute_alert_is_not_resent() {
+        let (_d, s, a, cal) = setup();
+        let t0 = crate::jmap_mail::parse_rfc3339("2030-06-01T10:00:00Z").unwrap();
+        let email = json!({"a1": {"trigger": {"offset": "-PT30M"}, "action": "email"}});
+        // more due events than a page holds, then one that is only due later in the same pass
+        for _ in 0..3 {
+            create(&s, a, &cal, "2030-06-01T10:00:00", json!({"alerts": email, "duration": "P2D"}));
+        }
+        create(&s, a, &cal, "2030-06-01T10:05:00", json!({"alerts": email, "duration": "P2D"}));
+        assert_eq!(s.send_due_reminders(t0 - 10 * 60).unwrap(), 4); // all four, though a page holds two
+        assert_eq!(s.send_due_reminders(t0 - 9 * 60).unwrap(), 0);
+        // an absolute alert from years ago on a long event: ignored, and never sent again on later passes
+        let (_d2, s2, a2, cal2) = setup();
+        create(&s2, a2, &cal2, "2030-06-01T10:00:00", json!({"duration": "P900D", "alerts": {"w": {"trigger": {"when": "2030-01-01T00:00:00Z"}, "action": "email"}}}));
+        let late = crate::jmap_mail::parse_rfc3339("2030-06-01T10:00:00Z").unwrap() + 200 * 86_400;
+        for i in 0..3 {
+            assert_eq!(s2.send_due_reminders(late + i * 60).unwrap(), 0);
+        }
     }
 
     #[test]
