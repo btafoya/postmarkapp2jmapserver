@@ -1358,6 +1358,7 @@ struct SmtpCredView {
     per_hour: i64,
     sent_hour: i64,
     last_used: String,
+    usable: bool,
 }
 
 struct SmtpLogView {
@@ -1404,6 +1405,7 @@ fn smtp_view(j: &Jmap, a: &Actor, secret: Option<NewLogin>) -> StoreResult<Out> 
             per_hour: c.per_hour,
             sent_hour: c.sent_hour,
             last_used: c.last_used.map(utc).unwrap_or_else(|| "never".into()),
+            usable: c.usable,
         })
         .collect();
     let recent = j
@@ -4009,6 +4011,32 @@ mod tests {
         assert!(
             again.contains("seafile") && again.contains("dan@d1.org") && !again.contains(&pw),
             "never shown again"
+        );
+        assert!(
+            !again.contains("no longer allowed"),
+            "a healthy login carries no warning"
+        );
+        // a login pinned to an alias is flagged once the alias is gone
+        e.store
+            .set_alias("alerts@d1.org", &["dan@d1.org".to_string()])
+            .unwrap();
+        let alias_login = [
+            ("name", "alerts"),
+            ("account", "dan@d1.org"),
+            ("from", "alerts@d1.org"),
+            ("per_hour", "5"),
+        ];
+        assert_eq!(
+            root.post(&e, "/ui/smtp/create", &alias_login).await.status,
+            StatusCode::OK
+        );
+        e.store.delete_alias("alerts@d1.org").unwrap();
+        assert!(
+            root.get(&e, "/ui/smtp")
+                .await
+                .body
+                .contains("address no longer allowed"),
+            "a login whose alias is gone is flagged"
         );
         let c = e
             .store

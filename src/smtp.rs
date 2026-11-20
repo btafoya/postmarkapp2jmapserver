@@ -52,6 +52,8 @@ pub struct CredRow {
     pub per_hour: i64,
     pub sent_hour: i64,
     pub last_used: Option<i64>,
+    /// The account can still send as the login's address (an alias may have been deleted or pointed elsewhere since).
+    pub usable: bool,
 }
 
 pub struct LogRow {
@@ -104,12 +106,7 @@ impl Store {
             "" => account_email.clone(),
             f => f.to_lowercase(),
         };
-        if !self
-            .sendable(acct)
-            .map_err(es)?
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&from))
-        {
+        if !self.can_send_as(acct, &from) {
             return Err("That account cannot send as that address: use its own address or an alias that delivers to it.".into());
         }
         let pw = random_hex(24).map_err(es)?;
@@ -129,17 +126,28 @@ impl Store {
     }
 
     pub fn smtp_credentials(&self) -> Result<Vec<CredRow>> {
-        self.read(|c| {
+        let mut rows = self.read(|c| {
             let mut st = c.prepare(
                 "SELECT c.id, c.name, a.email, c.from_email, c.per_hour,
-                        (SELECT COUNT(*) FROM smtp_log l WHERE l.credential_id=c.id AND l.outcome='queued' AND l.at>?1), c.last_used
+                        (SELECT COUNT(*) FROM smtp_log l WHERE l.credential_id=c.id AND l.outcome='queued' AND l.at>?1), c.last_used, c.account_id
                  FROM smtp_credentials c JOIN accounts a ON a.id=c.account_id ORDER BY c.name",
             )?;
             let rows = st.query_map([now() - 3600], |r| {
-                Ok(CredRow { id: r.get(0)?, name: r.get(1)?, account: r.get(2)?, from: r.get(3)?, per_hour: r.get(4)?, sent_hour: r.get(5)?, last_used: r.get(6)? })
+                Ok((CredRow { id: r.get(0)?, name: r.get(1)?, account: r.get(2)?, from: r.get(3)?, per_hour: r.get(4)?, sent_hour: r.get(5)?, last_used: r.get(6)?, usable: true }, r.get::<_, u32>(7)?))
             })?;
-            Ok(rows.collect::<std::result::Result<_, _>>()?)
-        })
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?;
+        // (the store lock is not held here: `sendable` takes it itself)
+        for (row, acct) in rows.iter_mut() {
+            row.usable = self.can_send_as(*acct, &row.from);
+        }
+        Ok(rows.into_iter().map(|(r, _)| r).collect())
+    }
+
+    /// Can this account still send as this address (its own, or an alias that delivers to it)?
+    pub fn can_send_as(&self, acct: u32, from: &str) -> bool {
+        self.sendable(acct)
+            .is_ok_and(|a| a.iter().any(|x| x.eq_ignore_ascii_case(from)))
     }
 
     pub fn smtp_credential_delete(&self, id: i64) -> Result<bool> {
@@ -613,6 +621,15 @@ async fn mail<W: AsyncWrite + Unpin>(srv: &Server, wr: &mut W, st: &mut Sess, ar
         )
         .await;
     }
+    // The pinned address may be an alias: if it was deleted or now delivers elsewhere, say so here rather than queue mail the send worker would refuse.
+    let (s2, acct, pinned) = (srv.clone(), cred.acct, cred.from.clone());
+    if !blocking(move || s2.store.can_send_as(acct, &pinned)).await {
+        return say(
+            wr,
+            "553 5.7.1 this login's address is no longer allowed for its account",
+        )
+        .await;
+    }
     let (s2, from) = (srv.clone(), addr.clone());
     if !blocking(move || domain_ready(&s2, &from)).await {
         return say(wr, "451 4.3.0 this domain is not set up for sending yet").await;
@@ -1016,6 +1033,59 @@ mod tests {
         assert!(c.cmd("DATA").await.starts_with("554"));
         assert!(c.cmd("RCPT TO:<a b@y.org>").await.starts_with("553"));
         assert!(c.cmd("RCPT TO:a@y.org").await.starts_with("501"));
+    }
+
+    #[tokio::test]
+    async fn a_login_pinned_to_an_alias_sends_as_it_and_stops_when_the_alias_goes() {
+        let e = setup();
+        let s = &e.srv.store;
+        // an alias that delivers to someone else's mailbox cannot be given to uma's login
+        s.create_account("bob@d1.org").unwrap();
+        s.set_alias("alerts@d1.org", &["bob@d1.org".to_string()])
+            .unwrap();
+        assert!(
+            s.smtp_credential_create("alerts", "uma@d1.org", "alerts@d1.org", 100)
+                .is_err()
+        );
+        s.set_alias("alerts@d1.org", &["uma@d1.org".to_string()])
+            .unwrap();
+        let pw = s
+            .smtp_credential_create("alerts", "uma@d1.org", "Alerts@d1.org", 100)
+            .unwrap();
+        let mut c = connect(&e.srv);
+        assert!(c.login("alerts", &pw).await.starts_with("235"));
+        assert!(
+            c.cmd("MAIL FROM:<uma@d1.org>")
+                .await
+                .starts_with("553 5.7.1"),
+            "the login is pinned to the alias, not to the mailbox address"
+        );
+        assert!(c.cmd("MAIL FROM:<alerts@d1.org>").await.starts_with("250"));
+        c.cmd("RCPT TO:<bob@example.com>").await;
+        c.cmd("DATA").await;
+        c.raw(&msg("alerts@d1.org", "bob@example.com", "disk is full"))
+            .await;
+        let r = c.reply().await;
+        assert!(r.starts_with("250 2.0.0 queued as s"), "{r}");
+        let sent = s.mailbox_by_role(e.acct, "sent").unwrap().unwrap().id;
+        assert_eq!(
+            crate::mail::query_mailbox(s, e.acct, sent).unwrap().len(),
+            1,
+            "the copy is kept in the mailbox the alias delivers to"
+        );
+        // the alias is deleted: the next MAIL FROM says so, nothing more is queued, and the page shows the login as broken
+        let mut c = connect(&e.srv);
+        assert!(c.login("alerts", &pw).await.starts_with("235"));
+        assert!(s.smtp_credentials().unwrap()[0].usable);
+        s.delete_alias("alerts@d1.org").unwrap();
+        let r = c.cmd("MAIL FROM:<alerts@d1.org>").await;
+        assert!(r.starts_with("553 5.7.1") && r.contains("no longer"), "{r}");
+        assert_eq!(submissions(&e), 1);
+        assert!(!s.smtp_credentials().unwrap()[0].usable);
+        // the same alias pointed back at uma works again without a new login
+        s.set_alias("alerts@d1.org", &["uma@d1.org".to_string()])
+            .unwrap();
+        assert!(c.cmd("MAIL FROM:<alerts@d1.org>").await.starts_with("250"));
     }
 
     #[tokio::test]

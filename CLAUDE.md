@@ -40,7 +40,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 
 ## SMTP submission (`smtp.rs`, `DESIGN-smtp-submission.md`)
 - Optional listener for apps on the same host, off unless `P2J_SMTP_LISTEN` (loopback/private addresses only; a bad value stops the start). Logins live in `smtp_credentials` (superadmin makes them on `/ui/smtp`): each is pinned to a mailbox account and ONE From address, so mail is stored in that account's Sent and queued under it via `outbound::queue_many_id`
-- Guards, each with a named test in `smtp::tests`: auth before MAIL, MAIL FROM = the login's address, From header checked by `build_payload`, domain must be ready (`domain_ready`), 50 recipients, size cap, hourly cap from `smtp_log`. Never buffer past a cap: `read_line` bounds every line. The session is generic over the stream, so tests use `tokio::io::duplex`
+- Guards, each with a named test in `smtp::tests`: auth before MAIL, MAIL FROM = the login's address (an alias of the mailbox is fine; re-checked with `can_send_as` at every MAIL FROM), From header checked by `build_payload`, domain must be ready (`domain_ready`), 50 recipients, size cap, hourly cap from `smtp_log`. Never buffer past a cap: `read_line` bounds every line. The session is generic over the stream, so tests use `tokio::io::duplex`
 - Plain SMTP by design (no TLS in the app); do not add a public bind address
 
 ## Web UI
