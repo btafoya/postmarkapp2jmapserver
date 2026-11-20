@@ -38,6 +38,11 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - Test mocks for both APIs live in `cloudflare::tests` and `pm_admin::tests` (`pub(crate)`). Never lock the same std Mutex twice in one expression: it deadlocks and hangs the run
 - The `postmark` crate is not used: it cannot set or read the inbound settings
 
+## SMTP submission (`smtp.rs`, `DESIGN-smtp-submission.md`)
+- Optional listener for apps on the same host, off unless `P2J_SMTP_LISTEN` (loopback/private addresses only; a bad value stops the start). Logins live in `smtp_credentials` (superadmin makes them on `/ui/smtp`): each is pinned to a mailbox account and ONE From address, so mail is stored in that account's Sent and queued under it via `outbound::queue_many_id`
+- Guards, each with a named test in `smtp::tests`: auth before MAIL, MAIL FROM = the login's address, From header checked by `build_payload`, domain must be ready (`domain_ready`), 50 recipients, size cap, hourly cap from `smtp_log`. Never buffer past a cap: `read_line` bounds every line. The session is generic over the stream, so tests use `tokio::io::duplex`
+- Plain SMTP by design (no TLS in the app); do not add a public bind address
+
 ## Web UI
 - 2FA (`totp.rs`): superadmins are confined to `/ui/me` until enrolled (`gated` vs `gated_open`); Basic auth is refused for superadmins and 2FA accounts; `login_2fa` is the one sign-in path for UI and OAuth. Tests enrol superadmins via `enrol()` and compute codes with `totp::code_at`
 - `/ui/*` (Bootstrap 5.3 + htmx, askama templates in `templates/`, assets vendored in `assets/` with `SHA256SUMS`); every page goes through `ui::gated` (origin, session, CSRF, then handler). Flash messages live in the session row, never in URLs

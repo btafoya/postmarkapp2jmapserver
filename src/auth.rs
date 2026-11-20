@@ -231,6 +231,38 @@ pub fn login_2fa(store: &Store, lim: &Limiter, email: &str, pw: &str, code: &str
     }
 }
 
+pub enum SmtpLogin {
+    Ok(crate::smtp::Cred),
+    Invalid,
+    Locked,
+}
+
+/// An app's SMTP login. Attempts count per login name; an unknown name pays for the same Argon2 check as a wrong password.
+pub fn login_smtp(store: &Store, lim: &Limiter, name: &str, pw: &str) -> Result<SmtpLogin> {
+    let name = name.trim().to_lowercase();
+    if name.len() > 64 || pw.len() > 256 {
+        return Ok(SmtpLogin::Invalid);
+    }
+    let (key, t) = (format!("smtp:{name}"), now());
+    if lim.begin(&key, t).is_err() {
+        return Ok(SmtpLogin::Locked);
+    }
+    let cred = store.smtp_credential_for_login(&name)?;
+    let stored: &str = match &cred {
+        Some(c) => &c.hash,
+        None => dummy_hash(),
+    };
+    let ok = verify_password(pw, stored);
+    match cred {
+        Some(c) if ok => {
+            lim.clear(&key);
+            store.smtp_touch(c.id)?;
+            Ok(SmtpLogin::Ok(c))
+        }
+        _ => Ok(SmtpLogin::Invalid),
+    }
+}
+
 /// Sign in with a passkey alone (user-verified, discoverable): the credential names the account. Attempts are counted per account, like authenticator codes.
 pub fn login_with_passkey(store: &Store, lim: &Limiter, payload: &str) -> Result<Login> {
     let Some(acct) = store.passkey_account(payload)? else {

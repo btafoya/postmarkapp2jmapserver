@@ -44,6 +44,8 @@ pub struct Options {
     pub public_url: Option<String>,
     /// Written to the env file as `P2J_LISTEN`, which overrides the unit's default.
     pub listen: Option<String>,
+    /// Written as `P2J_SMTP_LISTEN` (local addresses only): turns the SMTP submission listener for local apps on.
+    pub smtp_listen: Option<String>,
 }
 
 #[derive(Debug)]
@@ -124,6 +126,9 @@ fn validate(o: &Options) -> Result<()> {
             return Err("--listen must be an address and port like 127.0.0.1:8080".into());
         }
     }
+    if let Some(l) = &o.smtp_listen {
+        crate::smtp::parse_listen(l).map_err(|e| format!("--smtp-listen: {e}"))?;
+    }
     Ok(())
 }
 
@@ -176,6 +181,9 @@ fn env_text(o: &Options) -> Result<String> {
     }
     if let Some(l) = &o.listen {
         t = format!("{}\nP2J_LISTEN={l}\n", t.trim_end());
+    }
+    if let Some(l) = &o.smtp_listen {
+        t = format!("{}\nP2J_SMTP_LISTEN={l}\n", t.trim_end());
     }
     Ok(t)
 }
@@ -427,7 +435,7 @@ fn next_steps(h: &Host, o: &Options) -> Vec<String> {
 
 /// `postmark2jmap install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT]`; returns the exit code.
 pub fn cli(args: &[String]) -> Result<i32> {
-    const USAGE: &str = "usage: install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url https://HOST] [--listen ADDR:PORT]";
+    const USAGE: &str = "usage: install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url https://HOST] [--listen ADDR:PORT] [--smtp-listen ADDR:PORT[,ADDR:PORT...]]";
     let (mut o, mut root) = (Options::default(), PathBuf::from("/"));
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -443,6 +451,7 @@ pub fn cli(args: &[String]) -> Result<i32> {
             "--root" => root = PathBuf::from(value()?),
             "--public-url" => o.public_url = Some(value()?),
             "--listen" => o.listen = Some(value()?),
+            "--smtp-listen" => o.smtp_listen = Some(value()?),
             _ => return Err(USAGE.into()),
         }
     }
@@ -837,6 +846,66 @@ pub(crate) mod tests {
         ] {
             assert!(bad(l).contains("--listen"), "{l:?}");
         }
+    }
+
+    #[test]
+    fn smtp_listen_goes_into_the_env_file_and_only_local_addresses_are_accepted() {
+        let f = fixture();
+        run(
+            &f.host,
+            &Options {
+                yes: true,
+                smtp_listen: Some("127.0.0.1:2525,172.17.0.1:2525".into()),
+                ..Default::default()
+            },
+            &yes,
+        )
+        .unwrap();
+        let env = fs::read_to_string(f.host.root.join("etc/postmark2jmap.env")).unwrap();
+        assert!(
+            env.lines()
+                .any(|l| l == "P2J_SMTP_LISTEN=127.0.0.1:2525,172.17.0.1:2525"),
+            "{env}"
+        );
+        let g = fixture();
+        for l in [
+            "0.0.0.0:2525",
+            "8.8.8.8:2525",
+            "2525",
+            "127.0.0.1:2525\nP2J_INBOUND_AUTH=x:y",
+            "",
+        ] {
+            let e = run(
+                &g.host,
+                &Options {
+                    yes: true,
+                    smtp_listen: Some(l.into()),
+                    ..Default::default()
+                },
+                &yes,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("--smtp-listen"), "{l:?}: {e}");
+        }
+        // without the option the env file says nothing about SMTP
+        let h = fixture();
+        run(
+            &h.host,
+            &Options {
+                yes: true,
+                ..Default::default()
+            },
+            &yes,
+        )
+        .unwrap();
+        assert!(
+            !fs::read_to_string(h.host.root.join("etc/postmark2jmap.env"))
+                .unwrap()
+                .lines()
+                .any(|l| l.starts_with("P2J_SMTP_LISTEN=")),
+            "only the commented example is there"
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@ mod recovery;
 mod reminders;
 mod secrets;
 mod sharing;
+mod smtp;
 mod store;
 mod totp;
 mod ui;
@@ -231,6 +232,11 @@ async fn run() -> store::Result<()> {
                 j.max_upload = (mb.parse::<usize>().map_err(|_| "P2J_MAX_UPLOAD_MB must be a whole number")?).clamp(1, 100) << 20; // uploads are held in memory while they arrive, so there is a ceiling
             }
             let j = j.with_integrations(integrations);
+            // SMTP submission for local apps: off unless P2J_SMTP_LISTEN names local addresses; a bad value stops the start rather than listening somewhere unintended.
+            if let Ok(list) = env::var("P2J_SMTP_LISTEN") {
+                let addrs = smtp::parse_listen(&list).map_err(|e| format!("P2J_SMTP_LISTEN: {e}"))?;
+                tokio::spawn(smtp::run(smtp::Server { store: store.clone(), vault: vault.clone(), limiter: j.limiter.clone(), notify: j.notify.clone(), max_message: outbound::MAX_MESSAGE }, addrs));
+            }
             // Setup runs that were waiting on DNS are retried every five minutes.
             tokio::spawn({
                 let j = j.clone();
@@ -255,7 +261,7 @@ async fn run() -> store::Result<()> {
             notify_ready();
             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | uninstall [--dry-run] [--yes] [--purge [--backup|--no-backup]] | upgrade [--dry-run] [--yes] [--no-backup] [--from FILE] | init [--username NAME] | doctor [--offline] [--root DIR] | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | uninstall [--dry-run] [--yes] [--purge [--backup|--no-backup]] | upgrade [--dry-run] [--yes] [--no-backup] [--force] [--from FILE] | init [--username NAME] | doctor [--offline] [--root DIR] | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT] [--smtp-listen ADDR:PORT[,ADDR:PORT...]] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }

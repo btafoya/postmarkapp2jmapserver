@@ -472,6 +472,9 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/domains/{id}/drift", get(drift_page))
         .route("/ui/integrations", get(integrations_page))
         .route("/ui/integrations/secret", post(secret_save))
+        .route("/ui/smtp", get(smtp_page))
+        .route("/ui/smtp/create", post(smtp_create))
+        .route("/ui/smtp/delete", post(smtp_delete))
         .route("/ui/me", get(me_page))
         .route("/ui/me/password", post(me_password))
         .route("/ui/me/2fa/start", post(totp_start))
@@ -1341,6 +1344,159 @@ async fn secret_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) 
             }
         }
         Ok(Out::Go("/ui/integrations".into()))
+    })
+    .await
+}
+
+// ---- app mail: SMTP logins for local applications (superadmin) ----
+
+struct SmtpCredView {
+    id: i64,
+    name: String,
+    account: String,
+    from: String,
+    per_hour: i64,
+    sent_hour: i64,
+    last_used: String,
+}
+
+struct SmtpLogView {
+    when: String,
+    credential: String,
+    from: String,
+    rcpts: String,
+    size: i64,
+    state: String,
+}
+
+struct NewLogin {
+    name: String,
+    password: String,
+}
+
+#[derive(Template)]
+#[template(path = "smtp.html")]
+struct SmtpPage {
+    ctx: Ctx,
+    listen: String,
+    creds: Vec<SmtpCredView>,
+    recent: Vec<SmtpLogView>,
+    secret: Option<NewLogin>,
+}
+
+fn utc(t: i64) -> String {
+    crate::jmap_mail::rfc3339(t)
+        .replace('T', " ")
+        .trim_end_matches('Z')
+        .to_string()
+}
+
+fn smtp_view(j: &Jmap, a: &Actor, secret: Option<NewLogin>) -> StoreResult<Out> {
+    let creds = j
+        .store
+        .smtp_credentials()?
+        .into_iter()
+        .map(|c| SmtpCredView {
+            id: c.id,
+            name: c.name,
+            account: c.account,
+            from: c.from,
+            per_hour: c.per_hour,
+            sent_hour: c.sent_hour,
+            last_used: c.last_used.map(utc).unwrap_or_else(|| "never".into()),
+        })
+        .collect();
+    let recent = j
+        .store
+        .smtp_recent(50)?
+        .into_iter()
+        .map(|r| {
+            let state = match (r.outcome.as_str(), r.status, r.error) {
+                ("queued", Some(s), Some(e)) if !e.is_empty() => format!("{s}: {e}"),
+                ("queued", Some(s), _) => s,
+                (o, _, _) => o.to_string(),
+            };
+            SmtpLogView {
+                when: utc(r.at),
+                credential: r.credential,
+                from: r.from,
+                rcpts: r.rcpts,
+                size: r.size,
+                state,
+            }
+        })
+        .collect();
+    render(SmtpPage {
+        ctx: a.ctx(),
+        listen: std::env::var("P2J_SMTP_LISTEN").unwrap_or_default(),
+        creds,
+        recent,
+        secret,
+    })
+}
+
+const ONLY_SUPER: &str = "only a superadmin can manage app mail";
+
+async fn smtp_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |j, a, _| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, ONLY_SUPER));
+        }
+        smtp_view(j, a, None)
+    })
+    .await
+}
+
+async fn smtp_create(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, ONLY_SUPER));
+        }
+        let get = |k: &str| f.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+        let per_hour = match get("per_hour").as_str() {
+            "" => crate::smtp::DEFAULT_PER_HOUR,
+            n => n.parse().unwrap_or(0),
+        };
+        match j
+            .store
+            .smtp_credential_create(&get("name"), &get("account"), &get("from"), per_hour)
+        {
+            Ok(password) => {
+                let name = get("name").to_lowercase();
+                j.store
+                    .audit(&a.email, &format!("made the SMTP login {name}")); // the password itself is never logged
+                smtp_view(j, a, Some(NewLogin { name, password }))
+            }
+            Err(m) => {
+                set_flash(&j.store, a, false, &m);
+                Ok(Out::Go("/ui/smtp".into()))
+            }
+        }
+    })
+    .await
+}
+
+async fn smtp_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, ONLY_SUPER));
+        }
+        let id: i64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let name = j
+            .store
+            .smtp_credentials()?
+            .into_iter()
+            .find(|c| c.id == id)
+            .map(|c| c.name);
+        match (name, j.store.smtp_credential_delete(id)?) {
+            (Some(name), true) => {
+                j.store
+                    .audit(&a.email, &format!("deleted the SMTP login {name}"));
+                set_flash(&j.store, a, true, &format!("The login {name} was deleted."));
+            }
+            _ => set_flash(&j.store, a, false, "That login no longer exists."),
+        }
+        Ok(Out::Go("/ui/smtp".into()))
     })
     .await
 }
@@ -3797,6 +3953,95 @@ mod tests {
                 .status,
             StatusCode::OK
         ); // and the genuine one still works
+    }
+
+    #[tokio::test]
+    async fn only_a_superadmin_makes_app_mail_logins_and_the_password_is_shown_once() {
+        let e = setup();
+        let (root, dan) = (
+            sign_in(&e, "root@d1.org", "root-password").await,
+            sign_in(&e, "dan@d1.org", "dan-password").await,
+        );
+        let make = [
+            ("name", "Seafile"),
+            ("account", "dan@d1.org"),
+            ("from", ""),
+            ("per_hour", ""),
+        ];
+        assert_eq!(dan.get(&e, "/ui/smtp").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            dan.post(&e, "/ui/smtp/create", &make).await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert!(e.store.smtp_credentials().unwrap().is_empty());
+        assert!(
+            root.get(&e, "/ui/smtp")
+                .await
+                .body
+                .contains("The SMTP listener is off")
+        );
+        // a bad request makes nothing; a good one shows the password on that response only
+        let r = root
+            .post(
+                &e,
+                "/ui/smtp/create",
+                &[
+                    ("name", "x"),
+                    ("account", "dan@d1.org"),
+                    ("from", ""),
+                    ("per_hour", ""),
+                ],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        assert!(e.store.smtp_credentials().unwrap().is_empty());
+        let r = root.post(&e, "/ui/smtp/create", &make).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let pw = r
+            .body
+            .split("user-select-all\">")
+            .nth(1)
+            .and_then(|s| s.split('<').next())
+            .unwrap()
+            .to_string();
+        assert!(r.body.contains("seafile") && pw.len() == 48);
+        let again = root.get(&e, "/ui/smtp").await.body;
+        assert!(
+            again.contains("seafile") && again.contains("dan@d1.org") && !again.contains(&pw),
+            "never shown again"
+        );
+        let c = e
+            .store
+            .smtp_credential_for_login("seafile")
+            .unwrap()
+            .unwrap();
+        assert!(crate::auth::verify_password(&pw, &c.hash) && c.per_hour == 100);
+        assert!(
+            root.get(&e, "/ui/integrations")
+                .await
+                .body
+                .contains("made the SMTP login seafile")
+                && !root.get(&e, "/ui/integrations").await.body.contains(&pw)
+        );
+        // only a superadmin deletes one
+        let id = c.id.to_string();
+        assert_eq!(
+            dan.post(&e, "/ui/smtp/delete", &[("id", &id)]).await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            e.store
+                .smtp_credential_for_login("seafile")
+                .unwrap()
+                .is_some()
+        );
+        root.post(&e, "/ui/smtp/delete", &[("id", &id)]).await;
+        assert!(
+            e.store
+                .smtp_credential_for_login("seafile")
+                .unwrap()
+                .is_none()
+        );
     }
 
     async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {

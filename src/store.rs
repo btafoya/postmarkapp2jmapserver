@@ -113,6 +113,14 @@ CREATE TABLE IF NOT EXISTS submissions (
   PRIMARY KEY (account_id, id));
 CREATE INDEX IF NOT EXISTS submissions_due ON submissions (status, next_try);
 CREATE INDEX IF NOT EXISTS submissions_pm ON submissions (pm_message_id);
+-- SMTP submission for local applications (smtp.rs): one login per app, pinned to a mailbox account and one From address; the log has one row per message that reached DATA.
+CREATE TABLE IF NOT EXISTS smtp_credentials (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, account_id INTEGER NOT NULL, from_email TEXT NOT NULL,
+  password_hash TEXT NOT NULL, per_hour INTEGER NOT NULL, created INTEGER NOT NULL, last_used INTEGER);
+CREATE TABLE IF NOT EXISTS smtp_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, credential_id INTEGER NOT NULL, account_id INTEGER NOT NULL, from_email TEXT NOT NULL,
+  rcpts TEXT NOT NULL, size INTEGER NOT NULL, outcome TEXT NOT NULL, submission_id INTEGER);
+CREATE INDEX IF NOT EXISTS smtp_log_cred ON smtp_log (credential_id, at);
 -- Per-domain spam tiers on X-Spam-Score: >= discard goes to Quarantine (kept quarantine_days), >= junk to Junk; NULL = tier off.
 CREATE TABLE IF NOT EXISTS spam_settings (domain_id INTEGER PRIMARY KEY, junk REAL, discard REAL, quarantine_days INTEGER NOT NULL DEFAULT 30);
 -- Sieve scripts; at most one per account is active (the unique index enforces it).

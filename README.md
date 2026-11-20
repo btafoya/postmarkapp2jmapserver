@@ -6,7 +6,7 @@ A single-binary mail server for people who already use [Postmark](https://postma
 
 ## What it is
 
-- **No MTA, no IMAP, no CalDAV, no external database.** Postmark is the only transport. One process, one SQLite file (WAL, `synchronous=FULL`), content-addressed blob files on disk.
+- **No MTA, no IMAP, no CalDAV, no external database.** Postmark is the only transport (apps on the same host can submit by SMTP, optionally). One process, one SQLite file (WAL, `synchronous=FULL`), content-addressed blob files on disk.
 - **Multi-user, multi-domain.** Local accounts, aliases and distribution lists, per-domain catch-all, plus-addressing, per-domain spam thresholds.
 - **Domain-centric web UI** (`/ui`, server-rendered HTML + htmx, Bootstrap embedded in the binary) for superadmins, domain admins and users.
 - **Hands-off Postmark and DNS setup**: the setup wizard creates the Postmark server, domain, inbound settings and webhooks, and writes the DNS records through the Cloudflare API.
@@ -78,6 +78,7 @@ Environment only (the unit reads `/etc/postmark2jmap.env`, mode 600). See [`depl
 | `P2J_PUBLIC_URL` | Public `https://` address of this server. **Required** |
 | `P2J_DATA` | Data directory (default `data`; the unit sets `/var/lib/postmark2jmap`) |
 | `P2J_LISTEN` | Listen address (default `127.0.0.1:8080`) |
+| `P2J_SMTP_LISTEN` | Optional. `ADDR:PORT[,ADDR:PORT...]` (conventionally port 2525) for SMTP submission by apps on this host (Docker stacks, local processes); loopback, private and link-local addresses only. Logins are made on `/ui/smtp`; see `DESIGN-smtp-submission.md` |
 | `P2J_KEY_FILE` | Key for encrypting stored integration tokens (the unit passes it as a systemd credential; create with `keygen <path>`) |
 | `P2J_MIN_FREE_MB` | Refuse inbound mail (so Postmark retries) below this free disk (default 100) |
 | `P2J_MAX_UPLOAD_MB` | Upload size cap |
@@ -113,7 +114,7 @@ Run any command with wrong arguments for its usage line.
 - **Not verified in the field:** real Bulwark and MailCraft sessions, a real Postmark inbound payload (the iMIP trust check relies on `X-Spam-Tests`/`DKIM_VALID_AU`), the `Sender` header on delegated sends, Gmail/Outlook rendering of invitations, a real browser and authenticator for passkeys (`assets/passkey.js` has never run), and every deploy command on a real host.
 - Recurring calendar series get no email reminders and recurrence is expanded by the client, not the server.
 - Calendar and contacts sharing, `ShareNotification`, and push for shared accounts are not built.
-- Postmark is the only transport: no SMTP, IMAP or CalDAV, by design.
+- Postmark is the only transport: no inbound SMTP, no relay, no IMAP or CalDAV, by design. The one SMTP listener is submission-only for apps on the same host (`P2J_SMTP_LISTEN`); it queues into the Postmark send path, with no TLS because it never leaves the host.
 
 Every slice records its own ceilings in [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
 

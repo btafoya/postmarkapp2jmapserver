@@ -374,6 +374,31 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
         }
     }
 
+    // ---- SMTP submission for local apps (only when switched on) ----
+    if let Some(list) = var("P2J_SMTP_LISTEN") {
+        match crate::smtp::parse_listen(&list) {
+            Err(e) => r.problem(format!("P2J_SMTP_LISTEN: {e}")),
+            Ok(_) if active == Some(false) => {
+                r.skipped("the SMTP listener check is skipped while the service is not running")
+            }
+            Ok(addrs) => {
+                for a in addrs {
+                    let banner = async {
+                        use tokio::io::AsyncReadExt;
+                        let mut s = tokio::net::TcpStream::connect(a).await.ok()?;
+                        let mut b = [0u8; 3];
+                        s.read_exact(&mut b).await.ok()?;
+                        Some(b == *b"220")
+                    };
+                    match tokio::time::timeout(std::time::Duration::from_secs(3), banner).await {
+                        Ok(Some(true)) => r.ok(format!("SMTP submission answers on {a}")),
+                        _ => r.warn(format!("nothing answers SMTP on {a}: is the address up (a docker bridge may come up after the service), and is the service running?")),
+                    }
+                }
+            }
+        }
+    }
+
     // ---- what the rest of the world sees ----
     if d.offline {
         r.skipped("the public URL is not checked (--offline)");
@@ -911,6 +936,47 @@ pub(crate) mod tests {
         );
         only_this_is_wrong(&fx.check().await, Level::Warn, "no domain exists yet");
         drop(s);
+    }
+
+    #[tokio::test]
+    async fn the_smtp_listener_is_checked_only_when_it_is_switched_on() {
+        use tokio::io::AsyncWriteExt;
+        // off: nothing about SMTP is said
+        let fx = fixture().await;
+        let f = fx.check().await;
+        assert!(
+            !f.iter().any(|x| x.text.contains("SMTP")),
+            "silent when it is not configured"
+        );
+        // on, with something that greets like SMTP on the address
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = l.accept().await {
+                    let _ = s.write_all(b"220 hi\r\n").await;
+                }
+            }
+        });
+        let fx = fixture().await;
+        fx.append_env(&format!("P2J_SMTP_LISTEN={addr}"));
+        assert!(has(&fx.check().await, Level::Ok, "SMTP submission answers"));
+        // on, but nothing there: a warning (a docker bridge can come up after the service)
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = free.local_addr().unwrap();
+        drop(free);
+        let fx = fixture().await;
+        fx.append_env(&format!("P2J_SMTP_LISTEN={gone}"));
+        assert!(has(&fx.check().await, Level::Warn, "nothing answers SMTP"));
+        // a public or wildcard address is a problem: the server would refuse to start
+        for bad in ["0.0.0.0:2525", "8.8.8.8:2525", "nonsense"] {
+            let fx = fixture().await;
+            fx.append_env(&format!("P2J_SMTP_LISTEN={bad}"));
+            assert!(
+                has(&fx.check().await, Level::Problem, "P2J_SMTP_LISTEN"),
+                "{bad}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -792,6 +792,17 @@ pub fn queue_auto(s: &Store, acct: u32, raw: &[u8], from: &str, to: &str) -> Sto
 
 /// The same for one message addressed to several people (an invitation to all its attendees).
 pub fn queue_many(s: &Store, acct: u32, raw: &[u8], from: &str, to: &[String]) -> StoreResult<()> {
+    queue_many_id(s, acct, raw, from, to).map(|_| ())
+}
+
+/// `queue_many` that also returns the submission id (the SMTP listener reports it and logs it).
+pub fn queue_many_id(
+    s: &Store,
+    acct: u32,
+    raw: &[u8],
+    from: &str,
+    to: &[String],
+) -> StoreResult<u64> {
     let prepared = build_payload(raw, from, Some(to.to_vec())).map_err(|(_, m)| m)?;
     let sent = s.mailbox_by_role(acct, "sent")?.ok_or("no Sent mailbox")?;
     let eid = mail::deliver(
@@ -809,8 +820,7 @@ pub fn queue_many(s: &Store, acct: u32, raw: &[u8], from: &str, to: &[String]) -
     )?
     .ok_or("not stored")?;
     let m = mail::email(s, acct, eid)?.ok_or("stored message vanished")?;
-    enqueue(s, acct, eid, m.thread_id, from, &prepared, None)?;
-    Ok(())
+    enqueue(s, acct, eid, m.thread_id, from, &prepared, None)
 }
 
 pub fn submission_set(s: &Store, acct: u32, args: &Value) -> M {

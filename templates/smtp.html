@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}App mail{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">App mail <small class="text-body-secondary">SMTP for applications on this server</small></h1>
+{% if listen.is_empty() %}
+<div class="alert alert-warning" role="alert">The SMTP listener is off. Set <code>P2J_SMTP_LISTEN</code> in the env file (for example <code>127.0.0.1:2525,172.17.0.1:2525</code>; local and private addresses only) and restart the service.</div>
+{% else %}
+<p class="text-body-secondary">Applications connect to <code>{{ listen }}</code> with plain SMTP and a login below (AUTH PLAIN or LOGIN, no TLS: the traffic stays on this host). Each login sends as one address; the message is kept in that mailbox's Sent folder and goes out through Postmark.</p>
+{% endif %}
+{% if let Some(s) = secret %}
+<div class="alert alert-success" role="alert">Login <strong>{{ s.name }}</strong> created. Password (shown once, copy it now): <code class="user-select-all">{{ s.password }}</code></div>
+{% endif %}
+<div class="card mb-4"><div class="table-responsive"><table class="table align-middle mb-0">
+  <thead><tr><th>Login</th><th>Sends as</th><th>Mailbox</th><th>Last hour</th><th>Last used</th><th></th></tr></thead><tbody>
+  {% for c in creds %}
+  <tr><td>{{ c.name }}</td><td>{{ c.from }}</td><td>{{ c.account }}</td><td>{{ c.sent_hour }} of {{ c.per_hour }}</td><td>{{ c.last_used }}</td>
+    <td class="text-end"><form method="post" action="/ui/smtp/delete"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="id" value="{{ c.id }}">
+      <button class="btn btn-sm btn-outline-danger" hx-confirm="Delete the login {{ c.name }}? The application stops being able to send.">Delete</button></form></td></tr>
+  {% endfor %}
+  {% if creds.is_empty() %}<tr><td colspan="6" class="text-body-secondary">No logins yet.</td></tr>{% endif %}
+  </tbody></table></div></div>
+<h2 class="h5">New login</h2>
+<form class="row g-2 mb-4" method="post" action="/ui/smtp/create">
+  <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+  <div class="col-sm-3"><input class="form-control" name="name" placeholder="login, e.g. seafile" aria-label="Login name" autocapitalize="none" required></div>
+  <div class="col-sm-3"><input class="form-control" name="account" type="email" placeholder="mailbox, e.g. alerts@example.org" aria-label="Mailbox account" required></div>
+  <div class="col-sm-3"><input class="form-control" name="from" type="email" placeholder="sends as (blank = the mailbox)" aria-label="Sends as"></div>
+  <div class="col-sm-2"><input class="form-control" name="per_hour" type="number" min="1" max="10000" placeholder="per hour (100)" aria-label="Sends per hour"></div>
+  <div class="col-auto"><button class="btn btn-primary">Create</button></div>
+</form>
+<h2 class="h5">Recent app mail</h2>
+<div class="card"><div class="table-responsive"><table class="table table-sm mb-0">
+  <thead><tr><th>When (UTC)</th><th>Login</th><th>From</th><th>To</th><th>Size</th><th>State</th></tr></thead><tbody>
+  {% for r in recent %}<tr><td class="text-nowrap">{{ r.when }}</td><td>{{ r.credential }}</td><td>{{ r.from }}</td><td class="text-break">{{ r.rcpts }}</td><td>{{ r.size }}</td><td>{{ r.state }}</td></tr>{% endfor %}
+  {% if recent.is_empty() %}<tr><td colspan="6" class="text-body-secondary">Nothing sent yet.</td></tr>{% endif %}
+  </tbody></table></div></div>
+{% endblock %}

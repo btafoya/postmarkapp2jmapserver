@@ -11,7 +11,7 @@ Single Rust binary, run as a systemd service, with embedded SQLite storage. Send
 | Client scope | Full Bulwark: Mail, Sieve, Contacts, Calendar, Files |
 | Tenancy | Multi-user, multi-domain, local accounts in SQLite |
 | Deployment | One binary, systemd unit, no external DB or MTA |
-| Transport | Postmark only (no SMTP listener/relay, no IMAP, no CalDAV) |
+| Transport | Postmark only (no inbound SMTP, no relay, no IMAP, no CalDAV). One exception: an optional submission-only SMTP listener on local addresses for apps on the same host, feeding the Postmark queue (`DESIGN-smtp-submission.md`) |
 | Postmark control | App manages Postmark via Account API + Server API (§3.2a) |
 | Postmark topology | One Postmark server per domain (inbound domain/hook is per server, 1 Inbound stream per server) |
 | DNS | Cloudflare DNS API; one `Zone:DNS:Edit` token; operator pre-creates zones; app never creates zones. Public hostname/DNS for Caddy is handled by the separate Servanago project |
