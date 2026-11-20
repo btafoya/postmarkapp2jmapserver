@@ -51,7 +51,7 @@ cargo build --release
 sudo ./target/release/postmark2jmap install --dry-run        # see every step first
 sudo ./target/release/postmark2jmap install \
      --public-url https://mail.example.com \
-     --postmark-token-file ./postmark-token
+     --postmark-token-file ./postmark-token      # add --listen 127.0.0.1:PORT if 8080 is taken
 
 # 2. check it, then start it
 sudo postmark2jmap doctor --offline

@@ -44,6 +44,8 @@ pub struct Options {
     /// Binary goes to `<prefix>/bin/postmark2jmap`; default `/usr/local`.
     pub prefix: Option<String>,
     pub public_url: Option<String>,
+    /// Written to the env file as `P2J_LISTEN`, which overrides the unit's default.
+    pub listen: Option<String>,
     pub token_file: Option<PathBuf>,
 }
 
@@ -96,6 +98,11 @@ fn validate(o: &Options) -> Result<()> {
             return Err("--public-url must look like https://mail.example.com (https, no path, no spaces)".into());
         }
     }
+    if let Some(l) = &o.listen {
+        if l.parse::<std::net::SocketAddr>().is_err() {
+            return Err("--listen must be an address and port like 127.0.0.1:8080".into());
+        }
+    }
     Ok(())
 }
 
@@ -139,6 +146,9 @@ fn env_text(o: &Options) -> Result<String> {
     t = t.replace(PLACEHOLDER_AUTH, &format!("P2J_INBOUND_AUTH=postmark:{}", crate::store::random_hex(24)?));
     if let Some(u) = &o.public_url {
         t = t.replace(PLACEHOLDER_URL, &format!("P2J_PUBLIC_URL={u}"));
+    }
+    if let Some(l) = &o.listen {
+        t = format!("{}\nP2J_LISTEN={l}\n", t.trim_end());
     }
     if let Some(f) = &o.token_file {
         let token = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -320,9 +330,9 @@ fn next_steps(h: &Host, o: &Options) -> Vec<String> {
     s
 }
 
-/// `postmark2jmap install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--postmark-token-file FILE]`; returns the exit code.
+/// `postmark2jmap install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT] [--postmark-token-file FILE]`; returns the exit code.
 pub fn cli(args: &[String]) -> Result<i32> {
-    const USAGE: &str = "usage: install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url https://HOST] [--postmark-token-file FILE]";
+    const USAGE: &str = "usage: install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url https://HOST] [--listen ADDR:PORT] [--postmark-token-file FILE]";
     let (mut o, mut root) = (Options::default(), PathBuf::from("/"));
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -333,6 +343,7 @@ pub fn cli(args: &[String]) -> Result<i32> {
             "--prefix" => o.prefix = Some(value()?),
             "--root" => root = PathBuf::from(value()?),
             "--public-url" => o.public_url = Some(value()?),
+            "--listen" => o.listen = Some(value()?),
             "--postmark-token-file" => o.token_file = Some(PathBuf::from(value()?)),
             _ => return Err(USAGE.into()),
         }
@@ -533,6 +544,20 @@ pub(crate) mod tests {
         let e = run(&f.host, &Options { yes: true, ..Default::default() }, &yes).unwrap_err().to_string();
         assert!(e.contains("group exists"), "{e}");
         assert!(!f.host.root.join("etc/postmark2jmap.env").exists(), "nothing after the failed step was written");
+    }
+
+    #[test]
+    fn listen_goes_into_the_env_file_and_only_a_socket_address_is_accepted() {
+        let f = fixture();
+        let o = Options { yes: true, listen: Some("127.0.0.1:18097".into()), ..Default::default() };
+        run(&f.host, &o, &yes).unwrap();
+        let env = fs::read_to_string(f.host.root.join("etc/postmark2jmap.env")).unwrap();
+        assert!(env.lines().any(|l| l == "P2J_LISTEN=127.0.0.1:18097"), "{env}");
+        let g = fixture();
+        let bad = |l: &str| run(&g.host, &Options { yes: true, listen: Some(l.into()), ..Default::default() }, &yes).unwrap_err().to_string();
+        for l in ["18097", "localhost:80", "127.0.0.1:18097\nP2J_INBOUND_AUTH=x:y", "127.0.0.1:99999", ""] {
+            assert!(bad(l).contains("--listen"), "{l:?}");
+        }
     }
 
     #[test]
