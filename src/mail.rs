@@ -117,6 +117,11 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
 }
 
 impl Store {
+    /// Was a message with this dedupe key already stored?
+    pub fn delivered(&self, key: &[u8]) -> Result<bool> {
+        self.read(|c| Ok(c.query_row("SELECT 1 FROM dedupe WHERE key=?", [key], |_| Ok(())).optional()?.is_some()))
+    }
+
     /// Per-domain thresholds on X-Spam-Score; None turns a tier off. Quarantined mail is purged after `days`.
     pub fn set_spam(&self, domain: &str, junk: Option<f64>, discard: Option<f64>, days: i64) -> Result<()> {
         let id = self.domain_id(domain)?.ok_or("no such domain")?;

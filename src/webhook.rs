@@ -103,12 +103,19 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
             return Ok(StatusCode::FORBIDDEN); // permanent: Postmark stops retrying
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+        let mut deferred = false;
         for acct in targets {
-            // Transient on purpose: the owner can free space and Postmark's retries (about 10 hours) then succeed;
-            // a permanent 403 would end them at once. Targets already delivered are skipped on the retry by their dedupe key.
+            let key = crate::store::hash(&[&p.message_id, &rcpt, &acct.to_string()]);
+            // Stored by an earlier try: nothing to do, and it must not be judged against a quota it may itself have filled.
+            if store.delivered(&key)? {
+                continue;
+            }
+            // One full mailbox must not hold back the other recipients of an alias. Transient on purpose: the owner can
+            // free space and Postmark's retries (about 10 hours) then succeed; a permanent 403 would end them at once.
             if store.over_quota(acct)? {
-                tracing::warn!("account {acct} is over quota: refusing inbound mail");
-                return Ok(StatusCode::SERVICE_UNAVAILABLE);
+                tracing::warn!("account {acct} is over quota: deferring inbound mail");
+                deferred = true;
+                continue;
             }
             let (role, name) = store.spam_target(acct, spam)?;
             let default = store.mailbox_id_or_create(acct, role, name)?;
@@ -123,10 +130,10 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
                 received_at: now,
                 spam_score: spam,
                 keywords,
-                dedupe: Some(crate::store::hash(&[&p.message_id, &rcpt, &acct.to_string()])),
+                dedupe: Some(key),
             })?;
         }
-        Ok(StatusCode::OK)
+        Ok(if deferred { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK })
     })
     .await;
     match res {
@@ -245,6 +252,27 @@ mod tests {
         assert_eq!((count(acct), count(cat)), (2, 1));
         assert_eq!(post(&app, Some("pm:secret"), team.to_string()).await, StatusCode::OK);
         assert_eq!((count(acct), count(cat)), (2, 1));
+
+        // the first recipient being full does not hold back the second: cat gets it now, bob on the retry
+        let mut t4 = serde_json::from_str::<serde_json::Value>(&payload("team@example.com")).unwrap();
+        t4["MessageID"] = "pm-4".into();
+        store.set_quota("bob@example.com", Some(0)).unwrap();
+        assert_eq!(post(&app, Some("pm:secret"), t4.to_string()).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!((count(acct), count(cat)), (2, 2));
+        store.set_quota("bob@example.com", None).unwrap();
+        assert_eq!(post(&app, Some("pm:secret"), t4.to_string()).await, StatusCode::OK);
+        assert_eq!((count(acct), count(cat)), (3, 2));
+
+        // delivering can itself fill a mailbox; the retry must not then count that against the recipient who already has it
+        let mut t5 = serde_json::from_str::<serde_json::Value>(&payload("team@example.com")).unwrap();
+        t5["MessageID"] = "pm-5".into();
+        store.set_quota("bob@example.com", Some(0)).unwrap();
+        store.set_quota("cat@example.com", Some(store.used_bytes(cat).unwrap() + 1)).unwrap();
+        assert_eq!(post(&app, Some("pm:secret"), t5.to_string()).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(store.over_quota(cat).unwrap() && count(cat) == 3);
+        store.set_quota("bob@example.com", None).unwrap();
+        assert_eq!(post(&app, Some("pm:secret"), t5.to_string()).await, StatusCode::OK);
+        assert_eq!((count(acct), count(cat)), (4, 3));
     }
 
     #[tokio::test]
