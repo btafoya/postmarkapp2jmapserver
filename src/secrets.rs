@@ -26,17 +26,30 @@ impl Vault {
 
     /// `P2J_KEY_FILE`, else the systemd credential `p2j-key`; no key means integrations stay disabled.
     pub fn from_env() -> Result<Vault> {
-        let path = std::env::var("P2J_KEY_FILE").ok().or_else(|| std::env::var("CREDENTIALS_DIRECTORY").ok().map(|d| format!("{d}/p2j-key")).filter(|p| Path::new(p).exists()));
-        match path {
-            Some(p) => Vault::from_file(Path::new(&p)),
-            None => Ok(Vault::none()),
+        if let Ok(p) = std::env::var("P2J_KEY_FILE") {
+            return Vault::from_file(Path::new(&p));
         }
+        match std::env::var("CREDENTIALS_DIRECTORY") {
+            Ok(d) => Ok(Vault::from_credentials_dir(Path::new(&d))?.unwrap_or_else(Vault::none)),
+            Err(_) => Ok(Vault::none()),
+        }
+    }
+
+    /// The systemd credential `p2j-key`, if present. systemd hands a `User=` service its credential as mode 0440
+    /// root:root with an ACL for the user, inside a directory others cannot enter, so the 0600 check does not apply.
+    fn from_credentials_dir(dir: &Path) -> Result<Option<Vault>> {
+        let p = dir.join("p2j-key");
+        p.exists().then(|| Vault::load(&p)).transpose()
     }
 
     pub fn from_file(path: &Path) -> Result<Vault> {
         if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
             return Err(format!("{} must not be readable by group or others (chmod 600)", path.display()).into());
         }
+        Vault::load(path)
+    }
+
+    fn load(path: &Path) -> Result<Vault> {
         let raw = fs::read(path)?;
         let text = String::from_utf8_lossy(&raw);
         let text = text.trim();
@@ -150,6 +163,21 @@ mod tests {
         assert!(!is_set(&s, "cloudflare_token").unwrap());
         // without a key nothing can be stored or read
         assert!(Vault::none().put(&s, "cloudflare_token", "x").is_err());
+    }
+
+    #[test]
+    fn a_systemd_credential_loads_at_mode_0440_but_a_key_file_does_not() {
+        // systemd gives a User= service its credential as 0440 root:root plus an ACL for the user
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("creds");
+        fs::create_dir(&cred).unwrap();
+        let k = key_file(dir.path(), 0o600);
+        fs::copy(&k, cred.join("p2j-key")).unwrap();
+        fs::set_permissions(cred.join("p2j-key"), fs::Permissions::from_mode(0o440)).unwrap();
+        assert!(Vault::from_credentials_dir(&cred).unwrap().unwrap().available());
+        assert!(Vault::from_credentials_dir(dir.path()).unwrap().is_none(), "no credential means no key");
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o440)).unwrap();
+        assert!(Vault::from_file(&k).is_err(), "the strict check still applies to a key file");
     }
 
     #[test]
