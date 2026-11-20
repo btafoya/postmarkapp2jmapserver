@@ -527,6 +527,7 @@ pub fn email_set_guarded(s: &Store, acct: u32, args: &Value, guard: Option<Guard
             }
         }
     }
+    let recovery_days = s.recovery_days();
     s.txn(|t| {
         for (raw, patch) in args["update"].as_object().into_iter().flatten() {
             let Some(n) = parse_id('e', raw) else {
@@ -594,6 +595,7 @@ pub fn email_set_guarded(s: &Store, acct: u32, args: &Value, guard: Option<Guard
                 not_destroyed.insert(raw.to_string(), e);
                 continue;
             }
+            crate::recovery::archive(&t.tx, acct, &cur, recovery_days, crate::store::now())?;
             for tbl in ["email_keywords", "email_mailboxes"] {
                 t.tx.execute(&format!("DELETE FROM {tbl} WHERE account_id=? AND email_id=?"), params![acct, cur.id as i64])?;
             }

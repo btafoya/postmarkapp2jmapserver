@@ -33,6 +33,7 @@ pub fn mailbox_set(s: &Store, acct: u32, args: &Value) -> M {
         return Err(MErr("stateMismatch", "state mismatch".into()));
     }
     let remove_emails = args["onDestroyRemoveEmails"].as_bool() == Some(true);
+    let recovery_days = s.recovery_days();
     let (mut created, mut not_created) = (Map::new(), Map::new());
     let (mut updated, mut not_updated) = (Map::new(), Map::new());
     let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
@@ -150,6 +151,9 @@ pub fn mailbox_set(s: &Store, acct: u32, args: &Value) -> M {
                     t.tx.execute("DELETE FROM email_mailboxes WHERE account_id=? AND mailbox_id=? AND email_id=?", params![acct, n as i64, e])?;
                     let left: i64 = t.tx.query_row("SELECT COUNT(*) FROM email_mailboxes WHERE account_id=? AND email_id=?", params![acct, e], |r| r.get(0))?;
                     if left == 0 {
+                        if let Some(m) = mail::email_tx(&t.tx, acct, e as u64)? {
+                            crate::recovery::archive(&t.tx, acct, &m, recovery_days, crate::store::now())?;
+                        }
                         t.tx.execute("DELETE FROM email_keywords WHERE account_id=? AND email_id=?", params![acct, e])?;
                         t.tx.execute("DELETE FROM emails WHERE account_id=? AND id=?", params![acct, e])?;
                         t.change(acct, TY_EMAIL, e as u64, Kind::Destroyed);

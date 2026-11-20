@@ -155,6 +155,9 @@ CREATE TABLE IF NOT EXISTS calendar_events (account_id INTEGER, id INTEGER, uid 
   utc_start INTEGER, utc_end INTEGER, recurring INTEGER NOT NULL DEFAULT 0, rec_until INTEGER, title_t TEXT NOT NULL, text_t TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS calendar_event_uid ON calendar_events (account_id, uid);
 CREATE INDEX IF NOT EXISTS calendar_event_start ON calendar_events (account_id, utc_start);
+-- Messages deleted by the user, kept for the retention window so they can be restored (the blob stays on disk; the row is what makes it recoverable). Counted against the quota.
+CREATE TABLE IF NOT EXISTS deleted_emails (account_id INTEGER, id INTEGER, blob_id TEXT NOT NULL, received_at INTEGER NOT NULL, deleted_at INTEGER NOT NULL, size INTEGER NOT NULL,
+  subject TEXT NOT NULL, sender TEXT NOT NULL, keywords TEXT NOT NULL, mailbox_ids TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 -- Mailboxes shared with other users: `rights` is a bit set (see sharing.rs); a mailbox's shares go when it does. Principal ids are the random names users know each other by.
 CREATE TABLE IF NOT EXISTS mailbox_shares (account_id INTEGER, mailbox_id INTEGER, grantee INTEGER, rights INTEGER NOT NULL, subscribed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_id, mailbox_id, grantee)) WITHOUT ROWID;
@@ -208,6 +211,8 @@ pub struct Store {
     min_free: AtomicU64,
     /// Whether scheduling mail (replies, updates, cancellations) must come with a valid DKIM signature from the sender's own domain before it changes an event.
     imip_auth: std::sync::atomic::AtomicBool,
+    /// Days deleted messages stay restorable; 0 turns recovery off (deleted is deleted).
+    recovery_days: AtomicU64,
     /// Account ids whose data just changed (sent after the commit); the EventSource streams listen to it.
     events: tokio::sync::broadcast::Sender<u32>,
 }
@@ -227,7 +232,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), imip_auth: std::sync::atomic::AtomicBool::new(true), events: tokio::sync::broadcast::channel(256).0 })
+        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), imip_auth: std::sync::atomic::AtomicBool::new(true), recovery_days: AtomicU64::new(30), events: tokio::sync::broadcast::channel(256).0 })
     }
 
     /// Wake the push worker (account 0 stands for "look for pending work", which no real account has).
@@ -242,6 +247,14 @@ impl Store {
 
     pub fn set_min_free(&self, bytes: u64) {
         self.min_free.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn set_recovery_days(&self, days: u64) {
+        self.recovery_days.store(days, Ordering::Relaxed);
+    }
+
+    pub fn recovery_days(&self) -> u64 {
+        self.recovery_days.load(Ordering::Relaxed)
     }
 
     pub fn set_imip_auth(&self, required: bool) {

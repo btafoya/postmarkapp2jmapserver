@@ -316,7 +316,7 @@ impl Store {
     }
 
     /// Mailbox with this name (case-insensitive), optionally created without a role.
-    fn mailbox_named(&self, acct: u32, name: &str, create: bool) -> Result<Option<u64>> {
+    pub(crate) fn mailbox_named(&self, acct: u32, name: &str, create: bool) -> Result<Option<u64>> {
         self.txn(|t| {
             let found = t.tx.query_row("SELECT id FROM mailboxes WHERE account_id=? AND name=? COLLATE NOCASE", params![acct, name], |r| r.get::<_, i64>(0)).optional()?;
             if let Some(id) = found {

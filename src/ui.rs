@@ -125,6 +125,23 @@ struct SieveItem {
     current: bool,
 }
 
+struct RecoverItem {
+    id: u64,
+    subject: String,
+    sender: String,
+    received: String,
+    deleted: String,
+    size: String,
+}
+
+#[derive(Template)]
+#[template(path = "recover.html")]
+struct RecoverPage {
+    ctx: Ctx,
+    items: Vec<RecoverItem>,
+    days: u64,
+}
+
 #[derive(Template)]
 #[template(path = "sieve.html")]
 struct SievePage {
@@ -345,6 +362,8 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/me/2fa/start", post(totp_start))
         .route("/ui/me/2fa/confirm", post(totp_confirm))
         .route("/ui/me/2fa/disable", post(totp_disable))
+        .route("/ui/me/recover", get(recover_page))
+        .route("/ui/me/recover/restore", post(recover_restore))
         .route("/ui/me/sieve", get(sieve_page))
         .route("/ui/me/sieve/save", post(sieve_save))
         .route("/ui/me/sieve/active", post(sieve_active))
@@ -832,6 +851,33 @@ fn sieve_render(j: &Jmap, a: &Actor, id: Option<u64>, typed: Option<(String, Str
     }
     let scripts = list.into_iter().map(|s| SieveItem { current: Some(s.id) == current, id: s.id, name: s.name, active: s.active }).collect();
     render(SievePage { ctx, scripts, current, name, content, is_active, extensions: crate::jmap_sieve::EXTENSIONS.join(", ") })
+}
+
+fn recover_render(j: &Jmap, a: &Actor) -> StoreResult<Out> {
+    let size = |n: i64| if n >= 1 << 20 { format!("{:.1} MB", n as f64 / (1 << 20) as f64) } else { format!("{} KB", (n + 1023) / 1024) };
+    let day = |t: i64| crate::jmap_mail::rfc3339(t).replace('T', " ").trim_end_matches('Z').to_string();
+    let items = j.store.deleted_list(a.acct)?.into_iter().map(|d| RecoverItem { id: d.id, subject: d.subject, sender: d.sender, received: day(d.received_at), deleted: day(d.deleted_at), size: size(d.size) }).collect();
+    render(RecoverPage { ctx: a.ctx(), items, days: j.store.recovery_days() })
+}
+
+async fn recover_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |j, a, _| recover_render(j, a)).await
+}
+
+async fn recover_restore(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        let id: Option<u64> = f.get("id").and_then(|i| i.parse().ok());
+        match id.map(|i| j.store.restore_deleted(a.acct, i)) {
+            Some(Ok(true)) => set_flash(&j.store, a, true, "Message restored."),
+            Some(Err(e)) => {
+                tracing::warn!("restore: {e}");
+                set_flash(&j.store, a, false, "That message could not be restored.")
+            }
+            _ => set_flash(&j.store, a, false, "That message is no longer available to restore."),
+        }
+        Ok(Out::Go("/ui/me/recover".into()))
+    })
+    .await
 }
 
 async fn sieve_page(State(j): State<Jmap>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
@@ -1376,6 +1422,37 @@ mod tests {
         e.store.read(|c| Ok(c.execute("UPDATE accounts SET totp_last=0", [])?)).unwrap();
         let code = crate::totp::code_at(&key, (now() / 30) as u64);
         assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/disable", &[("password", "nope"), ("code", &code)]).await).await.body.contains("Password or code is not correct"));
+    }
+
+    #[tokio::test]
+    async fn deleted_mail_page_lists_restores_and_stays_private() {
+        let e = setup();
+        let uma = sign_in(&e, "uma@d1.org", "uma-password").await;
+        let dan = sign_in(&e, "dan@d1.org", "dan-password").await;
+        let acct = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
+        let inbox = e.store.mailbox_by_role(acct, "inbox").unwrap().unwrap().id;
+        let raw = b"From: <b>Bob</b> <bob@x.org>\r\nTo: uma@d1.org\r\nSubject: <script>alert(1)</script> Invoice\r\nMessage-ID: <inv@x>\r\n\r\nbody\r\n";
+        let eid = crate::mail::deliver(&e.store, crate::mail::Delivery { acct, raw, mailbox_ids: vec![inbox], received_at: 1_700_000_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap().unwrap();
+        assert!(uma.get(&e, "/ui/me/recover").await.body.contains("Nothing to restore"));
+        let r = crate::jmap_mail::email_set(&e.store, acct, &serde_json::json!({"accountId": "x", "destroy": [crate::jmap_mail::id('e', eid)]})).ok().unwrap();
+        assert_eq!(r["destroyed"].as_array().unwrap().len(), 1);
+        let page = uma.get(&e, "/ui/me/recover").await.body;
+        assert!(page.contains("Invoice") && page.contains("Restore"), "{page}");
+        assert!(!page.contains("<script>alert"), "the subject is escaped");
+        assert!(!dan.get(&e, "/ui/me/recover").await.body.contains("Invoice")); // not shown to anyone else
+        let id = eid.to_string();
+        // no token or a foreign origin: refused, nothing restored; another user cannot restore it
+        assert_eq!(uma.post_raw(&e, "/ui/me/recover/restore", &form_body(&[("id", &id)]), Some(ORIGIN)).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(uma.post_raw(&e, "/ui/me/recover/restore", &form_body(&[("id", &id), ("_csrf", &uma.csrf)]), Some("https://evil.test")).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(dan.post(&e, "/ui/me/recover/restore", &[("id", &id)]).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(e.store.deleted_list(acct).unwrap().len(), 1);
+        let dan_acct = e.store.account_by_email("dan@d1.org").unwrap().unwrap();
+        assert_eq!(crate::mail::query_mailbox(&e.store, dan_acct, e.store.mailbox_by_role(dan_acct, "inbox").unwrap().unwrap().id).unwrap().len(), 0);
+        // the owner restores it
+        assert_eq!(uma.post(&e, "/ui/me/recover/restore", &[("id", &id)]).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(crate::mail::query_mailbox(&e.store, acct, inbox).unwrap().len(), 1);
+        assert!(uma.get(&e, "/ui/me/recover").await.body.contains("Nothing to restore"));
+        assert!(uma.get(&e, "/ui/me").await.body.contains("/ui/me/recover"));
     }
 
     async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {

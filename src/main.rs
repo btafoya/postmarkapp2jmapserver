@@ -17,6 +17,8 @@ mod mail;
 mod oauth;
 mod pm_admin;
 mod push;
+mod recovery;
+mod mbox;
 mod sharing;
 mod reminders;
 mod outbound;
@@ -42,6 +44,10 @@ async fn run() -> store::Result<()> {
     if env::var("P2J_IMIP_AUTH").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
         tracing::warn!("P2J_IMIP_AUTH=off: scheduling mail is accepted without checking who sent it");
         store.set_imip_auth(false);
+    }
+    // How long a message the user deleted can still be restored (days; 0 = deleted is deleted).
+    if let Ok(d) = env::var("P2J_RECOVERY_DAYS") {
+        store.set_recovery_days(d.parse::<u64>().map_err(|_| "P2J_RECOVERY_DAYS must be a whole number of days")?);
     }
     if let Ok(mb) = env::var("P2J_MIN_FREE_MB") {
         store.set_min_free(mb.parse::<u64>().map_err(|_| "P2J_MIN_FREE_MB must be a whole number")? << 20);
@@ -89,6 +95,19 @@ async fn run() -> store::Result<()> {
                 None => return Err("usage: quota <email> <megabytes|->".into()),
             }
             println!("quota updated for {email}");
+        }
+        (Some("export"), Some(email)) => {
+            // export <email> <new-dir>: one mbox file per mailbox (refuses a directory that already has files).
+            let dest = args.get(2).ok_or("usage: export <email> <new-directory>")?;
+            let acct = store.account_by_email(email)?.ok_or("no such account")?;
+            println!("exported {} message(s) to {dest}", mbox::export(&store, acct, Path::new(dest))?);
+        }
+        (Some("import"), Some(email)) => {
+            // import <email> <mailbox> <file.mbox>: adds the messages to that mailbox (created if missing), marked read; repeating it adds nothing.
+            let (mailbox, file) = (args.get(2).ok_or("usage: import <email> <mailbox> <file.mbox>")?, args.get(3).ok_or("usage: import <email> <mailbox> <file.mbox>")?);
+            let acct = store.account_by_email(email)?.ok_or("no such account")?;
+            let r = mbox::import(&store, acct, mailbox, Path::new(file))?;
+            println!("imported {} message(s), {} already there, {} skipped (too large, over quota or unreadable)", r.added, r.duplicates, r.skipped);
         }
         (Some("reindex"), _) => println!("indexed {} messages for search", store.reindex_search()?),
         (Some("backup"), Some(dest)) => {
@@ -156,6 +175,11 @@ async fn run() -> store::Result<()> {
                             Err(e) => tracing::warn!("quarantine purge: {e}"),
                             _ => {}
                         }
+                        match store.purge_deleted(store::now()) {
+                            Ok(n) if n > 0 => tracing::info!("forgot {n} deleted message(s) past the recovery window"),
+                            Err(e) => tracing::warn!("recovery purge: {e}"),
+                            _ => {}
+                        }
                         tokio::time::sleep(Duration::from_secs(3600)).await;
                     }
                 }
@@ -197,7 +221,7 @@ async fn run() -> store::Result<()> {
             notify_ready();
             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }

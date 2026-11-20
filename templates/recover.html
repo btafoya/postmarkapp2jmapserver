@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Deleted mail{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">Deleted mail</h1>
+{% if days == 0 %}
+<p class="text-body-secondary">Deleted messages are not kept on this server.</p>
+{% else %}
+<p class="text-body-secondary">Messages you delete stay here for {{ days }} day(s), then are forgotten. Restoring puts a message back in the folder it came from (the inbox if that folder is gone). They count against your storage while they are kept.</p>
+{% if items.is_empty() %}
+<p>Nothing to restore.</p>
+{% else %}
+<table class="table table-sm align-middle">
+  <thead><tr><th>Subject</th><th>From</th><th>Received</th><th>Deleted</th><th class="text-end">Size</th><th></th></tr></thead>
+  <tbody>
+  {% for m in items %}
+  <tr>
+    <td>{{ m.subject }}</td><td>{{ m.sender }}</td><td>{{ m.received }}</td><td>{{ m.deleted }}</td><td class="text-end">{{ m.size }}</td>
+    <td class="text-end"><form method="post" action="/ui/me/recover/restore"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="id" value="{{ m.id }}"><button class="btn btn-sm btn-outline-primary">Restore</button></form></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endif %}
+{% endblock %}
