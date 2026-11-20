@@ -18,8 +18,12 @@ pub type Props = (String, String, String);
 impl Store {
     pub fn identity_props(&self, acct: u32) -> Result<HashMap<String, Props>> {
         self.read(|c| {
-            let mut s = c.prepare("SELECT email, name, text_sig, html_sig FROM identity_props WHERE account_id=?")?;
-            let r = s.query_map([acct], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
+            let mut s = c.prepare(
+                "SELECT email, name, text_sig, html_sig FROM identity_props WHERE account_id=?",
+            )?;
+            let r = s.query_map([acct], |r| {
+                Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+            })?;
             Ok(r.collect::<std::result::Result<_, _>>()?)
         })
     }
@@ -29,13 +33,30 @@ impl Store {
         let mut parts: Vec<String> = self.identities(acct)?.into_iter().map(|(_, e)| e).collect();
         let mut props: Vec<_> = self.identity_props(acct)?.into_iter().collect();
         props.sort();
-        parts.extend(props.into_iter().map(|(e, (n, t, h))| format!("{e}\u{0}{n}\u{0}{t}\u{0}{h}")));
-        Ok(hash(&parts.iter().map(String::as_str).collect::<Vec<_>>())[..4].iter().map(|b| format!("{b:02x}")).collect())
+        parts.extend(
+            props
+                .into_iter()
+                .map(|(e, (n, t, h))| format!("{e}\u{0}{n}\u{0}{t}\u{0}{h}")),
+        );
+        Ok(
+            hash(&parts.iter().map(String::as_str).collect::<Vec<_>>())[..4]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        )
     }
 
     /// Storage limit in bytes, None = unlimited.
     pub fn quota(&self, acct: u32) -> Result<Option<u64>> {
-        self.read(|c| Ok(c.query_row("SELECT bytes FROM quotas WHERE account_id=?", [acct], |r| r.get::<_, i64>(0)).optional()?.map(|b| b as u64)))
+        self.read(|c| {
+            Ok(
+                c.query_row("SELECT bytes FROM quotas WHERE account_id=?", [acct], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+                .map(|b| b as u64),
+            )
+        })
     }
 
     pub fn set_quota(&self, email: &str, bytes: Option<u64>) -> Result<()> {
@@ -78,8 +99,19 @@ pub fn identity_set(s: &Store, acct: u32, args: &Value) -> M {
         return Err(MErr("stateMismatch", "state mismatch".into()));
     }
     let forbidden = || json!({"type": "forbidden", "description": "sending addresses follow the account's addresses and aliases"});
-    let not_created: Map<String, Value> = args["create"].as_object().into_iter().flatten().map(|(k, _)| (k.clone(), forbidden())).collect();
-    let not_destroyed: Map<String, Value> = args["destroy"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|k| (k.to_string(), forbidden())).collect();
+    let not_created: Map<String, Value> = args["create"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| (k.clone(), forbidden()))
+        .collect();
+    let not_destroyed: Map<String, Value> = args["destroy"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|k| (k.to_string(), forbidden()))
+        .collect();
     let idents = s.identities(acct)?;
     let mut have = s.identity_props(acct)?;
     let (mut updated, mut not_updated) = (Map::new(), Map::new());
@@ -118,12 +150,23 @@ pub fn identity_set(s: &Store, acct: u32, args: &Value) -> M {
             have.insert(email.clone(), next);
             updated.insert(raw.clone(), Value::Null);
         } else {
-            not_updated.insert(raw.clone(), json!({"type": "invalidProperties", "properties": bad_props}));
+            not_updated.insert(
+                raw.clone(),
+                json!({"type": "invalidProperties", "properties": bad_props}),
+            );
         }
     }
-    let nul = |m: Map<String, Value>| if m.is_empty() { Value::Null } else { Value::Object(m) };
-    Ok(json!({"accountId": args["accountId"], "oldState": old, "newState": s.identity_state(acct)?, "created": null, "updated": nul(updated),
-        "destroyed": null, "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}))
+    let nul = |m: Map<String, Value>| {
+        if m.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(m)
+        }
+    };
+    Ok(
+        json!({"accountId": args["accountId"], "oldState": old, "newState": s.identity_state(acct)?, "created": null, "updated": nul(updated),
+        "destroyed": null, "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}),
+    )
 }
 
 const QUOTA_ID: &str = "storage";
@@ -139,10 +182,16 @@ pub fn quota_get(s: &Store, acct: u32, args: &Value) -> M {
     if let Some(ids) = args["ids"].as_array() {
         let want: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
         list.retain(|q| want.contains(&q["id"].as_str().unwrap_or("")));
-        not_found = want.into_iter().filter(|w| *w != QUOTA_ID || limit.is_none()).map(String::from).collect();
+        not_found = want
+            .into_iter()
+            .filter(|w| *w != QUOTA_ID || limit.is_none())
+            .map(String::from)
+            .collect();
     } else if !args["ids"].is_null() {
         return Err(bad("ids"));
     }
     // The state moves with the limit; `used` is read fresh on every get.
-    Ok(json!({"accountId": args["accountId"], "state": format!("{:x}", limit.unwrap_or(0)), "list": list, "notFound": not_found}))
+    Ok(
+        json!({"accountId": args["accountId"], "state": format!("{:x}", limit.unwrap_or(0)), "list": list, "notFound": not_found}),
+    )
 }

@@ -34,14 +34,28 @@ pub struct Cfg {
 
 pub fn read_config(root: &Path) -> Cfg {
     let unit = std::fs::read_to_string(root.join("etc/systemd/system/postmark2jmap.service")).ok();
-    let (mut vars, _) = unit.as_deref().map(crate::doctor::parse_unit).unwrap_or_default();
+    let (mut vars, _) = unit
+        .as_deref()
+        .map(crate::doctor::parse_unit)
+        .unwrap_or_default();
     if let Ok(text) = std::fs::read_to_string(root.join("etc/postmark2jmap.env")) {
         vars.extend(crate::doctor::parse_env(&text));
     }
-    let data = PathBuf::from(vars.get("P2J_DATA").cloned().unwrap_or_else(|| "data".into()));
+    let data = PathBuf::from(
+        vars.get("P2J_DATA")
+            .cloned()
+            .unwrap_or_else(|| "data".into()),
+    );
     Cfg {
-        data: if data.is_absolute() { root.join(data.strip_prefix("/").unwrap_or(&data)) } else { data },
-        public_url: vars.get("P2J_PUBLIC_URL").cloned().filter(|v| !v.is_empty()),
+        data: if data.is_absolute() {
+            root.join(data.strip_prefix("/").unwrap_or(&data))
+        } else {
+            data
+        },
+        public_url: vars
+            .get("P2J_PUBLIC_URL")
+            .cloned()
+            .filter(|v| !v.is_empty()),
     }
 }
 
@@ -118,13 +132,23 @@ fn prompt_username() -> Result<String> {
 }
 
 /// The database work. `password` is only asked for when the account has to be created, and before anything is written, so a bad password leaves nothing behind.
-pub fn setup(store: &Store, o: &Opts, password: &dyn Fn() -> Result<String>) -> Result<Vec<String>> {
+pub fn setup(
+    store: &Store,
+    o: &Opts,
+    password: &dyn Fn() -> Result<String>,
+) -> Result<Vec<String>> {
     let name = o.username.trim().to_lowercase();
     if !valid_username(&name) {
-        return Err(format!("{:?} is not a valid username: 3 to 32 of a-z, 0-9, dot, underscore and hyphen, no @", o.username).into());
+        return Err(format!(
+            "{:?} is not a valid username: 3 to 32 of a-z, 0-9, dot, underscore and hyphen, no @",
+            o.username
+        )
+        .into());
     }
     if store.account_by_email(&name)?.is_some() {
-        return Ok(vec![format!("admin {name}: already there; left as it is (the password was not changed)")]);
+        return Ok(vec![format!(
+            "admin {name}: already there; left as it is (the password was not changed)"
+        )]);
     }
     let p = password()?;
     if p.chars().count() < MIN_PASSWORD {
@@ -132,12 +156,18 @@ pub fn setup(store: &Store, o: &Opts, password: &dyn Fn() -> Result<String>) -> 
     }
     store.create_console_admin(&name)?;
     store.set_password(&name, &p)?;
-    Ok(vec![format!("admin {name}: created as a superadmin, password set")])
+    Ok(vec![format!(
+        "admin {name}: created as a superadmin, password set"
+    )])
 }
 
 /// What to do next: everything else is set up from the web UI.
 pub fn guidance(cfg: &Cfg, o: &Opts) -> Vec<String> {
-    let ui = cfg.public_url.as_deref().map(|u| format!("{}/ui", u.trim_end_matches('/'))).unwrap_or_else(|| "https://your.host/ui".into());
+    let ui = cfg
+        .public_url
+        .as_deref()
+        .map(|u| format!("{}/ui", u.trim_end_matches('/')))
+        .unwrap_or_else(|| "https://your.host/ui".into());
     vec![
         String::new(),
         "Next:".into(),
@@ -165,7 +195,11 @@ fn parse(args: &[String]) -> Result<Opts> {
     let mut o = Opts::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let mut value = || it.next().cloned().ok_or_else(|| format!("{a} needs a value; {USAGE}"));
+        let mut value = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{a} needs a value; {USAGE}"))
+        };
         match a.as_str() {
             "--username" => o.username = value()?,
             "--as-service-user" => o.as_service_user = true,
@@ -206,7 +240,10 @@ pub fn cli(args: &[String]) -> Result<i32> {
             }
             if !o.as_service_user {
                 // a development run: the settings are in this shell's environment
-                let cfg = Cfg { data: data.into(), public_url: std::env::var("P2J_PUBLIC_URL").ok() };
+                let cfg = Cfg {
+                    data: data.into(),
+                    public_url: std::env::var("P2J_PUBLIC_URL").ok(),
+                };
                 for l in guidance(&cfg, &o) {
                     println!("{l}");
                 }
@@ -223,7 +260,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn opts() -> Opts {
-        Opts { username: "Admin.One".into(), ..Default::default() }
+        Opts {
+            username: "Admin.One".into(),
+            ..Default::default()
+        }
     }
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -233,22 +273,35 @@ mod tests {
     }
 
     fn signs_in(s: &Store, pw: &str) -> bool {
-        matches!(login(s, &Limiter::default(), "admin.one", pw).unwrap(), Login::Ok(_))
+        matches!(
+            login(s, &Limiter::default(), "admin.one", pw).unwrap(),
+            Login::Ok(_)
+        )
     }
 
     #[test]
     fn a_first_run_creates_a_domainless_superadmin_who_can_sign_in_and_has_no_mailbox() {
         let (_d, s) = store();
         let out = setup(&s, &opts(), &|| Ok("correct horse battery".into())).unwrap();
-        assert_eq!(out, vec!["admin admin.one: created as a superadmin, password set".to_string()]);
+        assert_eq!(
+            out,
+            vec!["admin admin.one: created as a superadmin, password set".to_string()]
+        );
         let acct = s.account_by_email("admin.one").unwrap().unwrap();
         let row = s.account_row(acct).unwrap().unwrap();
         assert_eq!(row.role, "superadmin");
         assert!(signs_in(&s, "correct horse battery") && !signs_in(&s, "something else"));
-        assert!(!out.join("\n").contains("correct horse"), "the password is not printed");
+        assert!(
+            !out.join("\n").contains("correct horse"),
+            "the password is not printed"
+        );
         // no domain, no Postmark or Cloudflare work, no mailbox, nothing to send as
         assert!(s.domains().unwrap().is_empty());
-        assert!(s.is_console(acct).unwrap() && s.mailbox_by_role(acct, "inbox").unwrap().is_none() && s.sendable(acct).unwrap().is_empty());
+        assert!(
+            s.is_console(acct).unwrap()
+                && s.mailbox_by_role(acct, "inbox").unwrap().is_none()
+                && s.sendable(acct).unwrap().is_empty()
+        );
         // a superadmin is held to two-factor enrolment before anything else
         assert!(s.must_enrol(acct).unwrap());
     }
@@ -257,32 +310,72 @@ mod tests {
     fn a_second_run_changes_nothing_and_never_asks_for_a_password() {
         let (_d, s) = store();
         setup(&s, &opts(), &|| Ok("correct horse battery".into())).unwrap();
-        let out = setup(&s, &opts(), &|| panic!("an existing account needs no password")).unwrap();
-        assert!(out[0].contains("already there") && out[0].contains("password was not changed"), "{out:?}");
+        let out = setup(&s, &opts(), &|| {
+            panic!("an existing account needs no password")
+        })
+        .unwrap();
+        assert!(
+            out[0].contains("already there") && out[0].contains("password was not changed"),
+            "{out:?}"
+        );
         assert!(signs_in(&s, "correct horse battery"));
     }
 
     #[test]
     fn bad_input_is_refused_before_anything_is_written() {
         let (_d, s) = store();
-        let nothing_written = |s: &Store| s.account_by_email("ab").unwrap().is_none() && s.account_by_email("admin.one").unwrap().is_none();
-        for name in ["", "ab", "admin@example.org", "has space", "x".repeat(33).as_str(), "ünï-code", "a/b", "a\nb"] {
-            let o = Opts { username: name.into(), ..Default::default() };
-            assert!(setup(&s, &o, &|| Ok("correct horse battery".into())).is_err(), "{name:?}");
+        let nothing_written = |s: &Store| {
+            s.account_by_email("ab").unwrap().is_none()
+                && s.account_by_email("admin.one").unwrap().is_none()
+        };
+        for name in [
+            "",
+            "ab",
+            "admin@example.org",
+            "has space",
+            "x".repeat(33).as_str(),
+            "ünï-code",
+            "a/b",
+            "a\nb",
+        ] {
+            let o = Opts {
+                username: name.into(),
+                ..Default::default()
+            };
+            assert!(
+                setup(&s, &o, &|| Ok("correct horse battery".into())).is_err(),
+                "{name:?}"
+            );
         }
-        assert!(setup(&s, &opts(), &|| Ok("short".into())).unwrap_err().to_string().contains("at least 8"));
+        assert!(
+            setup(&s, &opts(), &|| Ok("short".into()))
+                .unwrap_err()
+                .to_string()
+                .contains("at least 8")
+        );
         assert!(setup(&s, &opts(), &|| Err("no terminal".into())).is_err());
-        assert!(nothing_written(&s), "a refused run leaves no account behind");
+        assert!(
+            nothing_written(&s),
+            "a refused run leaves no account behind"
+        );
     }
 
     #[test]
     fn the_password_comes_from_the_environment_or_the_reader_and_never_from_arguments() {
-        assert_eq!(password_from(Some("from env".into()), || panic!("not asked")).unwrap(), "from env");
+        assert_eq!(
+            password_from(Some("from env".into()), || panic!("not asked")).unwrap(),
+            "from env"
+        );
         assert_eq!(password_from(None, || Ok("typed".into())).unwrap(), "typed");
         assert_eq!(trim_line("secret\r\n"), "secret");
         let a = |v: &[&str]| parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert!(a(&["--username", "root1", "--password", "x"]).is_err());
-        assert!(a(&["--username"]).unwrap_err().to_string().contains("needs a value"));
+        assert!(
+            a(&["--username"])
+                .unwrap_err()
+                .to_string()
+                .contains("needs a value")
+        );
         let o = a(&["--username", "root1", "--as-service-user"]).unwrap();
         assert!(o.username == "root1" && o.as_service_user);
         assert!(a(&[]).unwrap().username.is_empty(), "left out: asked for");
@@ -294,7 +387,12 @@ mod tests {
         assert_eq!(mode(0, true, true).unwrap(), Mode::Direct); // already the re-run copy
         assert_eq!(mode(1000, false, true).unwrap(), Mode::Direct);
         assert_eq!(mode(1000, false, false).unwrap(), Mode::Direct);
-        assert!(mode(0, false, false).unwrap_err().to_string().contains("run `postmark2jmap install` first"));
+        assert!(
+            mode(0, false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("run `postmark2jmap install` first")
+        );
     }
 
     #[test]
@@ -304,14 +402,34 @@ mod tests {
         let run = |exit: i32| {
             std::fs::write(&runuser, format!("#!/bin/sh\necho \"$@\" > {log}\necho \"P2J_DATA=$P2J_DATA\" >> {log}\nexit {exit}\n", log = log.display())).unwrap();
             std::fs::set_permissions(&runuser, std::fs::Permissions::from_mode(0o755)).unwrap();
-            run_as_service_user(runuser.to_str().unwrap(), Path::new("/usr/local/bin/postmark2jmap"), Path::new("/var/lib/postmark2jmap"), &opts()).unwrap()
+            run_as_service_user(
+                runuser.to_str().unwrap(),
+                Path::new("/usr/local/bin/postmark2jmap"),
+                Path::new("/var/lib/postmark2jmap"),
+                &opts(),
+            )
+            .unwrap()
         };
         assert_eq!(run(0), 0);
         let text = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(text.lines().next().unwrap(), "-u postmark2jmap -- /usr/local/bin/postmark2jmap init --as-service-user --username Admin.One");
-        assert!(text.contains("P2J_DATA=/var/lib/postmark2jmap") && !text.to_lowercase().contains("password"));
+        assert_eq!(
+            text.lines().next().unwrap(),
+            "-u postmark2jmap -- /usr/local/bin/postmark2jmap init --as-service-user --username Admin.One"
+        );
+        assert!(
+            text.contains("P2J_DATA=/var/lib/postmark2jmap")
+                && !text.to_lowercase().contains("password")
+        );
         assert_eq!(run(3), 3); // the child's failure is the exit code
-        assert!(run_as_service_user("/nonexistent/runuser", Path::new("x"), Path::new("x"), &opts()).is_err());
+        assert!(
+            run_as_service_user(
+                "/nonexistent/runuser",
+                Path::new("x"),
+                Path::new("x"),
+                &opts()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -319,22 +437,57 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path();
         std::fs::create_dir_all(r.join("etc/systemd/system")).unwrap();
-        std::fs::write(r.join("etc/systemd/system/postmark2jmap.service"), "[Service]\nEnvironment=P2J_DATA=/var/lib/postmark2jmap P2J_LISTEN=127.0.0.1:8080\n").unwrap();
-        std::fs::write(r.join("etc/postmark2jmap.env"), "P2J_PUBLIC_URL=https://m.example.org\n").unwrap();
+        std::fs::write(
+            r.join("etc/systemd/system/postmark2jmap.service"),
+            "[Service]\nEnvironment=P2J_DATA=/var/lib/postmark2jmap P2J_LISTEN=127.0.0.1:8080\n",
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("etc/postmark2jmap.env"),
+            "P2J_PUBLIC_URL=https://m.example.org\n",
+        )
+        .unwrap();
         let c = read_config(r);
-        assert_eq!((c.data, c.public_url.as_deref()), (r.join("var/lib/postmark2jmap"), Some("https://m.example.org")));
+        assert_eq!(
+            (c.data, c.public_url.as_deref()),
+            (
+                r.join("var/lib/postmark2jmap"),
+                Some("https://m.example.org")
+            )
+        );
         let none = read_config(&r.join("empty"));
         assert_eq!((none.data, none.public_url), (PathBuf::from("data"), None));
     }
 
     #[test]
     fn the_next_steps_lead_through_the_web_ui() {
-        let cfg = Cfg { data: "d".into(), public_url: Some("https://m.example.org/".into()) };
+        let cfg = Cfg {
+            data: "d".into(),
+            public_url: Some("https://m.example.org/".into()),
+        };
         let t = guidance(&cfg, &opts()).join("\n");
-        for want in ["systemctl enable --now postmark2jmap", "https://m.example.org/ui as admin.one", "two-factor", "Integrations", "Postmark Account API token", "Cloudflare", "Domains", "postmark2jmap doctor"] {
+        for want in [
+            "systemctl enable --now postmark2jmap",
+            "https://m.example.org/ui as admin.one",
+            "two-factor",
+            "Integrations",
+            "Postmark Account API token",
+            "Cloudflare",
+            "Domains",
+            "postmark2jmap doctor",
+        ] {
             assert!(t.contains(want), "{want} missing:\n{t}");
         }
-        assert!(!t.contains("P2J_INBOUND_AUTH") && !t.contains("P2J_POSTMARK_TOKEN") && !t.contains("/hooks/"), "no env settings to edit: {t}");
-        assert!(guidance(&Cfg::default(), &opts()).join("\n").contains("https://your.host/ui"));
+        assert!(
+            !t.contains("P2J_INBOUND_AUTH")
+                && !t.contains("P2J_POSTMARK_TOKEN")
+                && !t.contains("/hooks/"),
+            "no env settings to edit: {t}"
+        );
+        assert!(
+            guidance(&Cfg::default(), &opts())
+                .join("\n")
+                .contains("https://your.host/ui")
+        );
     }
 }

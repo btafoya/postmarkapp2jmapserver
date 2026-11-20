@@ -13,7 +13,19 @@ pub const MAX_SCRIPT: usize = 100_000;
 pub const MAX_SCRIPTS: i64 = 50;
 pub const MAX_NAME: usize = 255;
 /// Only extensions the delivery code is tested with; the compiler accepts more, but scripts using them are refused as invalid.
-pub const EXTENSIONS: [&str; 11] = ["fileinto", "imap4flags", "vacation", "variables", "body", "relational", "comparator-i;ascii-numeric", "envelope", "subaddress", "spamtest", "mailbox"];
+pub const EXTENSIONS: [&str; 11] = [
+    "fileinto",
+    "imap4flags",
+    "vacation",
+    "variables",
+    "body",
+    "relational",
+    "comparator-i;ascii-numeric",
+    "envelope",
+    "subaddress",
+    "spamtest",
+    "mailbox",
+];
 
 pub fn capability() -> Value {
     json!({"maxSizeScriptName": MAX_NAME, "maxSizeScript": MAX_SCRIPT, "maxNumberScripts": MAX_SCRIPTS, "maxNumberRedirects": 5,
@@ -35,15 +47,26 @@ impl Row {
 
 fn rows(s: &Store, acct: u32) -> crate::store::Result<Vec<Row>> {
     s.read(|c| {
-        let mut st = c.prepare("SELECT id, name, blob_id, active FROM sieve_scripts WHERE account_id=? ORDER BY name")?;
-        let r = st.query_map([acct], |r| Ok(Row { id: r.get::<_, i64>(0)? as u64, name: r.get(1)?, blob: r.get(2)?, active: r.get(3)? }))?;
+        let mut st = c.prepare(
+            "SELECT id, name, blob_id, active FROM sieve_scripts WHERE account_id=? ORDER BY name",
+        )?;
+        let r = st.query_map([acct], |r| {
+            Ok(Row {
+                id: r.get::<_, i64>(0)? as u64,
+                name: r.get(1)?,
+                blob: r.get(2)?,
+                active: r.get(3)?,
+            })
+        })?;
         Ok(r.collect::<std::result::Result<_, _>>()?)
     })
 }
 
 pub fn get(s: &Store, acct: u32, args: &Value) -> M {
     let all = rows(s, acct)?;
-    let props: Option<Vec<&str>> = args["properties"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect());
+    let props: Option<Vec<&str>> = args["properties"]
+        .as_array()
+        .map(|p| p.iter().filter_map(Value::as_str).collect());
     let pick = |mut o: Value| {
         if let (Some(p), Some(m)) = (&props, o.as_object_mut()) {
             m.retain(|k, _| k == "id" || p.contains(&k.as_str()));
@@ -62,19 +85,28 @@ pub fn get(s: &Store, acct: u32, args: &Value) -> M {
             }
         }
     }
-    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_SIEVE)?.to_string(), "list": list, "notFound": not_found}))
+    Ok(
+        json!({"accountId": args["accountId"], "state": s.state(acct, TY_SIEVE)?.to_string(), "list": list, "notFound": not_found}),
+    )
 }
 
 pub fn query(s: &Store, acct: u32, args: &Value) -> M {
     let f = &args["filter"];
     let ids: Vec<String> = rows(s, acct)?
         .into_iter()
-        .filter(|r| f["name"].as_str().is_none_or(|n| r.name == n) && f["isActive"].as_bool().is_none_or(|a| r.active == a))
+        .filter(|r| {
+            f["name"].as_str().is_none_or(|n| r.name == n)
+                && f["isActive"].as_bool().is_none_or(|a| r.active == a)
+        })
         .map(|r| id('x', r.id))
         .collect();
     let total = ids.len();
     let pos = args["position"].as_u64().unwrap_or(0) as usize;
-    let page: Vec<&String> = ids.iter().skip(pos).take(args["limit"].as_u64().map_or(usize::MAX, |l| l as usize)).collect();
+    let page: Vec<&String> = ids
+        .iter()
+        .skip(pos)
+        .take(args["limit"].as_u64().map_or(usize::MAX, |l| l as usize))
+        .collect();
     let mut out = json!({"accountId": args["accountId"], "queryState": s.state(acct, TY_SIEVE)?.to_string(), "canCalculateChanges": false, "position": pos, "ids": page});
     if args["calculateTotal"].as_bool() == Some(true) {
         out["total"] = json!(total);
@@ -85,27 +117,35 @@ pub fn query(s: &Store, acct: u32, args: &Value) -> M {
 fn invalid_sieve(bytes: &[u8]) -> Option<Value> {
     match std::str::from_utf8(bytes) {
         Err(_) => Some(json!({"type": "invalidSieve", "description": "script is not valid UTF-8"})),
-        Ok(t) => filter::validate(t).err().map(|e| json!({"type": "invalidSieve", "description": e})),
+        Ok(t) => filter::validate(t)
+            .err()
+            .map(|e| json!({"type": "invalidSieve", "description": e})),
     }
 }
 
 pub fn validate(s: &Store, acct: u32, args: &Value) -> M {
     let blob = args["blobId"].as_str().ok_or_else(|| bad("blobId"))?;
-    let (bytes, _) = load_blob(s, acct, blob)?.ok_or_else(|| MErr("blobNotFound", "no such blob".into()))?;
+    let (bytes, _) =
+        load_blob(s, acct, blob)?.ok_or_else(|| MErr("blobNotFound", "no such blob".into()))?;
     Ok(json!({"accountId": args["accountId"], "error": invalid_sieve(&bytes)}))
 }
 
 /// Resolve a blob a client names for a script, with RFC 9661's error types.
 fn script_blob(s: &Store, acct: u32, blob: Option<&str>) -> Result<String, Value> {
-    let blob = blob.ok_or_else(|| json!({"type": "invalidProperties", "properties": ["blobId"]}))?;
-    let (bytes, _) = load_blob(s, acct, blob).ok().flatten().ok_or_else(|| json!({"type": "blobNotFound"}))?;
+    let blob =
+        blob.ok_or_else(|| json!({"type": "invalidProperties", "properties": ["blobId"]}))?;
+    let (bytes, _) = load_blob(s, acct, blob)
+        .ok()
+        .flatten()
+        .ok_or_else(|| json!({"type": "blobNotFound"}))?;
     if bytes.len() > MAX_SCRIPT {
         return Err(json!({"type": "tooLarge"}));
     }
     if let Some(e) = invalid_sieve(&bytes) {
         return Err(e);
     }
-    s.script_blob(acct, &bytes).map_err(|_| json!({"type": "serverFail"}))
+    s.script_blob(acct, &bytes)
+        .map_err(|_| json!({"type": "serverFail"}))
 }
 
 fn valid_name(n: Option<&str>) -> Result<String, Value> {
@@ -132,7 +172,13 @@ pub fn set(s: &Store, acct: u32, args: &Value) -> M {
         .as_object()
         .into_iter()
         .flatten()
-        .map(|(cid, o)| (cid.clone(), valid_name(o["name"].as_str()).and_then(|n| script_blob(s, acct, o["blobId"].as_str()).map(|b| (n, b)))))
+        .map(|(cid, o)| {
+            (
+                cid.clone(),
+                valid_name(o["name"].as_str())
+                    .and_then(|n| script_blob(s, acct, o["blobId"].as_str()).map(|b| (n, b))),
+            )
+        })
         .collect();
     type Patch = (Option<String>, Option<String>);
     let updates: Vec<(String, Result<Patch, Value>)> = args["update"]
@@ -142,7 +188,12 @@ pub fn set(s: &Store, acct: u32, args: &Value) -> M {
         .map(|(raw, p)| {
             let patch = (|| -> Result<Patch, Value> {
                 let name = p.get("name").map(|n| valid_name(n.as_str())).transpose()?;
-                Ok((name, p.get("blobId").map(|b| script_blob(s, acct, b.as_str())).transpose()?))
+                Ok((
+                    name,
+                    p.get("blobId")
+                        .map(|b| script_blob(s, acct, b.as_str()))
+                        .transpose()?,
+                ))
             })();
             (raw.clone(), patch)
         })
@@ -238,7 +289,11 @@ pub fn set(s: &Store, acct: u32, args: &Value) -> M {
         "notDestroyed": if not_destroyed.is_empty() { Value::Null } else { Value::Object(not_destroyed) }});
     // RFC 9661 §2.5: activation is reported as an implicit SieveScript/set under the same call id.
     if !activated.is_empty() {
-        let upd: Map<String, Value> = rows(s, acct)?.into_iter().filter(|r| activated.contains(&r.id)).map(|r| (id('x', r.id), json!({"isActive": r.active}))).collect();
+        let upd: Map<String, Value> = rows(s, acct)?
+            .into_iter()
+            .filter(|r| activated.contains(&r.id))
+            .map(|r| (id('x', r.id), json!({"isActive": r.active})))
+            .collect();
         out["__implicit"] = json!([["SieveScript/set", {"accountId": args["accountId"], "oldState": new.to_string(), "newState": new.to_string(), "updated": upd}]]);
     }
     Ok(out)
@@ -247,7 +302,15 @@ pub fn set(s: &Store, acct: u32, args: &Value) -> M {
 // ---- VacationResponse (RFC 8621 §8): one object per account, id "singleton" ----
 
 pub const VACATION_CAPABILITY: &str = "urn:ietf:params:jmap:vacationresponse";
-const VACATION_PROPS: [&str; 7] = ["id", "isEnabled", "fromDate", "toDate", "subject", "textBody", "htmlBody"];
+const VACATION_PROPS: [&str; 7] = [
+    "id",
+    "isEnabled",
+    "fromDate",
+    "toDate",
+    "subject",
+    "textBody",
+    "htmlBody",
+];
 const MAX_VACATION_SUBJECT: usize = 200;
 /// Sieve strings are capped at 4096 bytes by the compiler; the body is quoted into one.
 const MAX_VACATION_BODY: usize = 3000;
@@ -286,7 +349,11 @@ pub fn vacation_get(s: &Store, acct: u32, args: &Value) -> M {
         None => list.push(v),
         Some(ids) => {
             for raw in ids.iter().filter_map(Value::as_str) {
-                if raw == "singleton" { list.push(v.clone()) } else { not_found.push(raw.to_string()) }
+                if raw == "singleton" {
+                    list.push(v.clone())
+                } else {
+                    not_found.push(raw.to_string())
+                }
             }
         }
     }
@@ -296,13 +363,21 @@ pub fn vacation_get(s: &Store, acct: u32, args: &Value) -> M {
             o.retain(|k, _| k == "id" || keep.contains(&k.as_str()));
         }
     }
-    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, crate::store::TY_VACATION)?.to_string(), "list": list, "notFound": not_found}))
+    Ok(
+        json!({"accountId": args["accountId"], "state": s.state(acct, crate::store::TY_VACATION)?.to_string(), "list": list, "notFound": not_found}),
+    )
 }
 
 /// Apply a patch to `v`; the error names the properties that were wrong.
 fn patch_vacation(v: &mut Vacation, patch: &Value) -> Result<(), Vec<String>> {
-    let Some(p) = patch.as_object() else { return Err(vec!["*".into()]) };
-    let mut bad: Vec<String> = p.keys().filter(|k| !VACATION_PROPS.contains(&k.as_str()) || *k == "id").cloned().collect();
+    let Some(p) = patch.as_object() else {
+        return Err(vec!["*".into()]);
+    };
+    let mut bad: Vec<String> = p
+        .keys()
+        .filter(|k| !VACATION_PROPS.contains(&k.as_str()) || *k == "id")
+        .cloned()
+        .collect();
     let text = |x: &Value, max: usize| -> Option<Option<String>> {
         match x {
             Value::Null => Some(None),
@@ -322,7 +397,9 @@ fn patch_vacation(v: &mut Vacation, patch: &Value) -> Result<(), Vec<String>> {
             "isEnabled" => x.as_bool().map(|b| v.enabled = b).is_some(),
             "fromDate" => date(x).map(|d| v.from = d).is_some(),
             "toDate" => date(x).map(|d| v.to = d).is_some(),
-            "subject" => text(x, MAX_VACATION_SUBJECT).map(|t| v.subject = t).is_some(),
+            "subject" => text(x, MAX_VACATION_SUBJECT)
+                .map(|t| v.subject = t)
+                .is_some(),
             "textBody" => text(x, MAX_VACATION_BODY).map(|t| v.text = t).is_some(),
             "htmlBody" => text(x, MAX_VACATION_HTML).map(|t| v.html = t).is_some(),
             _ => true, // already reported above
@@ -342,8 +419,19 @@ pub fn vacation_set(s: &Store, acct: u32, args: &Value) -> M {
         }
     }
     let singleton = || json!({"type": "singleton"});
-    let not_created: Map<String, Value> = args["create"].as_object().into_iter().flatten().map(|(k, _)| (k.clone(), singleton())).collect();
-    let not_destroyed: Map<String, Value> = args["destroy"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|k| (k.to_string(), singleton())).collect();
+    let not_created: Map<String, Value> = args["create"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| (k.clone(), singleton()))
+        .collect();
+    let not_destroyed: Map<String, Value> = args["destroy"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|k| (k.to_string(), singleton()))
+        .collect();
     let (mut updated, mut not_updated) = (Map::new(), Map::new());
     for (k, patch) in args["update"].as_object().into_iter().flatten() {
         if k != "singleton" {
@@ -369,7 +457,15 @@ pub fn vacation_set(s: &Store, acct: u32, args: &Value) -> M {
             Ok(())
         })?;
     }
-    let nul = |m: Map<String, Value>| if m.is_empty() { Value::Null } else { Value::Object(m) };
-    Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, crate::store::TY_VACATION)?.to_string(),
-        "created": null, "updated": nul(updated), "destroyed": null, "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}))
+    let nul = |m: Map<String, Value>| {
+        if m.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(m)
+        }
+    };
+    Ok(
+        json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, crate::store::TY_VACATION)?.to_string(),
+        "created": null, "updated": nul(updated), "destroyed": null, "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}),
+    )
 }

@@ -46,7 +46,10 @@ struct Report(Vec<Finding>);
 
 impl Report {
     fn add(&mut self, level: Level, text: impl Into<String>) {
-        self.0.push(Finding { level, text: text.into() });
+        self.0.push(Finding {
+            level,
+            text: text.into(),
+        });
     }
     fn ok(&mut self, text: impl Into<String>) {
         self.add(Level::Ok, text);
@@ -63,7 +66,11 @@ impl Report {
 }
 
 pub fn exit_code(findings: &[Finding]) -> i32 {
-    match findings.iter().map(|f| f.level).fold(Level::Ok, |a, b| if b > a { b } else { a }) {
+    match findings
+        .iter()
+        .map(|f| f.level)
+        .fold(Level::Ok, |a, b| if b > a { b } else { a })
+    {
         Level::Problem => 2,
         Level::Warn => 1,
         _ => 0,
@@ -84,7 +91,11 @@ pub fn render(findings: &[Finding]) -> Vec<String> {
         })
         .collect();
     let count = |l: Level| findings.iter().filter(|f| f.level == l).count();
-    lines.push(format!("{} problem(s), {} warning(s)", count(Level::Problem), count(Level::Warn)));
+    lines.push(format!(
+        "{} problem(s), {} warning(s)",
+        count(Level::Problem),
+        count(Level::Warn)
+    ));
     lines
 }
 
@@ -99,7 +110,11 @@ pub(crate) fn parse_env(text: &str) -> HashMap<String, String> {
             let l = l.trim();
             let (k, v) = l.split_once('=').filter(|_| !l.starts_with('#'))?;
             let v = v.trim();
-            let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\''))).unwrap_or(v);
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+                .unwrap_or(v);
             Some((k.trim().to_string(), v.to_string()))
         })
         .collect()
@@ -142,11 +157,16 @@ fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0)
+        .then(|| s.f_bavail as u64 * s.f_frsize as u64)
 }
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder().timeout(Duration::from_secs(6)).redirect(reqwest::redirect::Policy::none()).build().expect("http client")
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("http client")
 }
 
 /// Output of a command if it ran, trimmed (stdout only: a stopped unit makes `systemctl is-active` exit non-zero while still printing its state).
@@ -160,7 +180,9 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
     let service_user = service_user_ids(&d.root).ok().flatten();
     match service_user {
         Some((uid, _)) => r.ok(format!("the system user {SERVICE_USER} exists (uid {uid})")),
-        None => r.problem(format!("the system user {SERVICE_USER} does not exist: run `postmark2jmap install`")),
+        None => r.problem(format!(
+            "the system user {SERVICE_USER} does not exist: run `postmark2jmap install`"
+        )),
     }
 
     // ---- the unit ----
@@ -168,12 +190,17 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
     let unit = fs::read_to_string(&unit_path).ok();
     let mut active: Option<bool> = None;
     match &unit {
-        None => r.problem(format!("{} is not installed: run `postmark2jmap install`", unit_path.display())),
+        None => r.problem(format!(
+            "{} is not installed: run `postmark2jmap install`",
+            unit_path.display()
+        )),
         Some(_) if !d.exec => r.skipped("the service state is not checked outside the real system"),
         Some(_) => {
             match command_out(&d.systemctl, &["is-enabled", "postmark2jmap"]).as_deref() {
                 Some("enabled") => r.ok("the service is enabled at boot"),
-                Some(other) => r.warn(format!("the service is not enabled at boot ({other}): systemctl enable postmark2jmap")),
+                Some(other) => r.warn(format!(
+                    "the service is not enabled at boot ({other}): systemctl enable postmark2jmap"
+                )),
                 None => r.skipped("systemctl could not be run"),
             }
             match command_out(&d.systemctl, &["is-active", "postmark2jmap"]).as_deref() {
@@ -183,9 +210,28 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
                 }
                 Some(state) => {
                     active = Some(false);
-                    let tail = command_out(&d.journalctl, &["-u", "postmark2jmap", "-n", "15", "--no-pager", "-o", "cat"]).unwrap_or_default();
-                    let tail: Vec<String> = tail.lines().rev().take(15).map(|l| l.chars().take(200).collect::<String>()).collect::<Vec<_>>().into_iter().rev().collect();
-                    r.problem(format!("the service is {state}: systemctl start postmark2jmap{}", if tail.is_empty() { String::new() } else { format!("; last log lines:\n        {}", tail.join("\n        ")) }));
+                    let tail = command_out(
+                        &d.journalctl,
+                        &["-u", "postmark2jmap", "-n", "15", "--no-pager", "-o", "cat"],
+                    )
+                    .unwrap_or_default();
+                    let tail: Vec<String> = tail
+                        .lines()
+                        .rev()
+                        .take(15)
+                        .map(|l| l.chars().take(200).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    r.problem(format!(
+                        "the service is {state}: systemctl start postmark2jmap{}",
+                        if tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; last log lines:\n        {}", tail.join("\n        "))
+                        }
+                    ));
                 }
                 None => r.skipped("systemctl could not be run"),
             }
@@ -199,8 +245,17 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
         Ok(text) => {
             vars.extend(parse_env(&text));
             match fs::metadata(&env_path) {
-                Ok(m) if mode(&m) & 0o077 != 0 => r.problem(format!("{} is readable by others (mode {:o}): chmod 600 {}", env_path.display(), mode(&m), env_path.display())),
-                Ok(m) if m.uid() != 0 && d.root == Path::new("/") => r.warn(format!("{} is not owned by root: chown root {}", env_path.display(), env_path.display())),
+                Ok(m) if mode(&m) & 0o077 != 0 => r.problem(format!(
+                    "{} is readable by others (mode {:o}): chmod 600 {}",
+                    env_path.display(),
+                    mode(&m),
+                    env_path.display()
+                )),
+                Ok(m) if m.uid() != 0 && d.root == Path::new("/") => r.warn(format!(
+                    "{} is not owned by root: chown root {}",
+                    env_path.display(),
+                    env_path.display()
+                )),
                 Ok(_) => r.ok(format!("{} is private", env_path.display())),
                 Err(_) => {}
             }
@@ -210,7 +265,10 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
             vars.extend(std::env::vars().filter(|(k, _)| k.starts_with("P2J_")));
         }
         Err(_) => {
-            r.problem(format!("{} is missing: run `postmark2jmap install`", env_path.display()));
+            r.problem(format!(
+                "{} is missing: run `postmark2jmap install`",
+                env_path.display()
+            ));
             vars.extend(std::env::vars().filter(|(k, _)| k.starts_with("P2J_")));
         }
     }
@@ -218,7 +276,9 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
 
     let public = var("P2J_PUBLIC_URL");
     match &public {
-        None => r.problem("P2J_PUBLIC_URL is not set: the https address users and Postmark reach this server at"),
+        None => r.problem(
+            "P2J_PUBLIC_URL is not set: the https address users and Postmark reach this server at",
+        ),
         Some(u) => {
             let host = u.strip_prefix("https://");
             if host.is_none() {
@@ -248,7 +308,9 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
     }
 
     // ---- the key ----
-    let key_path = unit_key.map(|k| at(d, &k)).or_else(|| var("P2J_KEY_FILE").map(PathBuf::from));
+    let key_path = unit_key
+        .map(|k| at(d, &k))
+        .or_else(|| var("P2J_KEY_FILE").map(PathBuf::from));
     match key_path {
         None => r.warn("no key file is configured (LoadCredential=p2j-key in the unit, or P2J_KEY_FILE): stored integration secrets cannot be encrypted"),
         Some(p) => match (fs::metadata(&p), fs::read_to_string(&p)) {
@@ -269,7 +331,11 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
 
     // ---- the data directory ----
     let data = PathBuf::from(var("P2J_DATA").unwrap_or_else(|| "data".into()));
-    let data = if data.is_absolute() { at(d, &data.to_string_lossy()) } else { data };
+    let data = if data.is_absolute() {
+        at(d, &data.to_string_lossy())
+    } else {
+        data
+    };
     match fs::metadata(&data) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => r.problem(format!("the data directory {} does not exist: run `postmark2jmap install` (or start the service once)", data.display())),
         Err(_) => r.skipped(format!("the data directory {} cannot be read: run doctor as root or as {SERVICE_USER}", data.display())),
@@ -312,7 +378,10 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
     if d.offline {
         r.skipped("the public URL is not checked (--offline)");
     } else {
-        let base = d.public_override.clone().or_else(|| public.clone().filter(|u| u.starts_with("https://")));
+        let base = d
+            .public_override
+            .clone()
+            .or_else(|| public.clone().filter(|u| u.starts_with("https://")));
         match base {
             None => r.skipped("the public URL is not checked until P2J_PUBLIC_URL is valid"),
             Some(b) => match client().get(format!("{}/.well-known/jmap", b.trim_end_matches('/'))).send().await {
@@ -333,26 +402,53 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
         // Stopped service: immutable reads the file as it is, with no -wal or -shm created beside it.
         // Running service (both exist, so the service has the database open): immutable would ignore the WAL and miss recent writes,
         // and a plain read-only open creates nothing.
-        let live = ["db.sqlite-wal", "db.sqlite-shm"].iter().all(|f| data.join(f).exists());
+        let live = ["db.sqlite-wal", "db.sqlite-shm"]
+            .iter()
+            .all(|f| data.join(f).exists());
         let mode = if live { "mode=ro" } else { "immutable=1" };
-        let uri = format!("file:{}?{mode}", db.to_string_lossy().replace('%', "%25").replace('?', "%3f").replace('#', "%23"));
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        let uri = format!(
+            "file:{}?{mode}",
+            db.to_string_lossy()
+                .replace('%', "%25")
+                .replace('?', "%3f")
+                .replace('#', "%23")
+        );
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
         match rusqlite::Connection::open_with_flags(uri, flags) {
-            Err(_) => r.skipped("the database cannot be read: run doctor as root or as the service user"),
+            Err(_) => {
+                r.skipped("the database cannot be read: run doctor as root or as the service user")
+            }
             Ok(c) => {
                 let count = |sql: &str| c.query_row(sql, [], |row| row.get::<_, i64>(0));
-                match (count("SELECT COUNT(*) FROM domains"), count("SELECT COUNT(*) FROM accounts WHERE role='superadmin'")) {
-                    (Ok(0), _) => r.warn("no domain exists yet: add one under Domains in the web UI"),
-                    (Ok(_), Ok(0)) => r.warn("no superadmin exists yet: create one with `postmark2jmap init`"),
+                match (
+                    count("SELECT COUNT(*) FROM domains"),
+                    count("SELECT COUNT(*) FROM accounts WHERE role='superadmin'"),
+                ) {
+                    (Ok(0), _) => {
+                        r.warn("no domain exists yet: add one under Domains in the web UI")
+                    }
+                    (Ok(_), Ok(0)) => {
+                        r.warn("no superadmin exists yet: create one with `postmark2jmap init`")
+                    }
                     (Ok(_), Ok(_)) => r.ok("a domain and a superadmin exist"),
                     _ => r.warn("the database has no tables yet: start the service once"),
                 }
                 // Presence only: the tokens are encrypted and doctor never decrypts anything.
                 if count("SELECT COUNT(*) FROM domains").is_ok_and(|n| n > 0) {
-                    for (name, label) in [("postmark_account_token", "Postmark Account token"), ("cloudflare_token", "Cloudflare token")] {
-                        match c.query_row("SELECT EXISTS(SELECT 1 FROM secrets WHERE name=?)", [name], |row| row.get::<_, bool>(0)) {
+                    for (name, label) in [
+                        ("postmark_account_token", "Postmark Account token"),
+                        ("cloudflare_token", "Cloudflare token"),
+                    ] {
+                        match c.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM secrets WHERE name=?)",
+                            [name],
+                            |row| row.get::<_, bool>(0),
+                        ) {
                             Ok(true) => r.ok(format!("the {label} is set")),
-                            Ok(false) => r.warn(format!("the {label} is not set: add it under Integrations in the web UI")),
+                            Ok(false) => r.warn(format!(
+                                "the {label} is not set: add it under Integrations in the web UI"
+                            )),
                             Err(_) => {}
                         }
                     }
@@ -394,7 +490,13 @@ pub async fn cli(args: &[String]) -> crate::store::Result<i32> {
 pub(crate) mod tests {
     use super::*;
     use crate::{install, store::Store};
-    use axum::{Router, extract::State, http::{HeaderMap, StatusCode, header}, response::IntoResponse, routing::get};
+    use axum::{
+        Router,
+        extract::State,
+        http::{HeaderMap, StatusCode, header},
+        response::IntoResponse,
+        routing::get,
+    };
     use std::sync::{
         Arc,
         atomic::{AtomicU16, AtomicUsize, Ordering},
@@ -426,7 +528,15 @@ pub(crate) mod tests {
 
     async fn well_known(State(m): State<Arc<Mock>>) -> axum::response::Response {
         m.hits.fetch_add(1, Ordering::SeqCst);
-        if m.redirect.load(Ordering::SeqCst) == 0 { (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, "/jmap/session")]).into_response() } else { StatusCode::OK.into_response() }
+        if m.redirect.load(Ordering::SeqCst) == 0 {
+            (
+                StatusCode::PERMANENT_REDIRECT,
+                [(header::LOCATION, "/jmap/session")],
+            )
+                .into_response()
+        } else {
+            StatusCode::OK.into_response()
+        }
     }
 
     /// A staged install made by the installer itself, filled in like an operator would, with a database, a key, mock services and a stand-in systemctl.
@@ -435,21 +545,46 @@ pub(crate) mod tests {
         let root = dir.path().join("root");
         fs::create_dir_all(root.join("etc")).unwrap();
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        fs::write(root.join("etc/passwd"), format!("postmark2jmap:x:{uid}:{gid}::/nonexistent:/usr/sbin/nologin\n")).unwrap();
+        fs::write(
+            root.join("etc/passwd"),
+            format!("postmark2jmap:x:{uid}:{gid}::/nonexistent:/usr/sbin/nologin\n"),
+        )
+        .unwrap();
         let exe = dir.path().join("binary");
         fs::write(&exe, b"binary").unwrap();
-        let host = install::Host { root: root.clone(), exec: false, chown: false, systemctl: "x".into(), useradd: "x".into(), exe };
-        install::run(&host, &install::Options { yes: true, ..Default::default() }, &|| true).unwrap();
+        let host = install::Host {
+            root: root.clone(),
+            exec: false,
+            chown: false,
+            systemctl: "x".into(),
+            useradd: "x".into(),
+            exe,
+        };
+        install::run(
+            &host,
+            &install::Options {
+                yes: true,
+                ..Default::default()
+            },
+            &|| true,
+        )
+        .unwrap();
 
         let mock = Arc::new(Mock::default());
         mock.health.store(200, Ordering::SeqCst);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let app = Router::new().route("/healthz", get(healthz)).route("/.well-known/jmap", get(well_known)).with_state(mock.clone());
+        let app = Router::new()
+            .route("/healthz", get(healthz))
+            .route("/.well-known/jmap", get(well_known))
+            .with_state(mock.clone());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
 
         let env_path = root.join("etc/postmark2jmap.env");
-        let env = fs::read_to_string(&env_path).unwrap().replace("P2J_PUBLIC_URL=https://mail.example.com", "P2J_PUBLIC_URL=https://mail.example.org");
+        let env = fs::read_to_string(&env_path).unwrap().replace(
+            "P2J_PUBLIC_URL=https://mail.example.com",
+            "P2J_PUBLIC_URL=https://mail.example.org",
+        );
         fs::write(&env_path, format!("{env}P2J_LISTEN=127.0.0.1:{port}\n")).unwrap();
 
         let data = root.join("var/lib/postmark2jmap");
@@ -463,14 +598,35 @@ pub(crate) mod tests {
 
         fs::write(dir.path().join("enabled"), "enabled").unwrap();
         fs::write(dir.path().join("active"), "active").unwrap();
-        script(&dir.path().join("systemctl"), &format!("case \"$1\" in is-enabled) cat {d}/enabled;; is-active) cat {d}/active;; esac", d = dir.path().display()));
-        script(&dir.path().join("journalctl"), "echo 'booting'; echo 'P2J_PUBLIC_URL is not set'");
-        Fx { dir, root, mock, port }
+        script(
+            &dir.path().join("systemctl"),
+            &format!(
+                "case \"$1\" in is-enabled) cat {d}/enabled;; is-active) cat {d}/active;; esac",
+                d = dir.path().display()
+            ),
+        );
+        script(
+            &dir.path().join("journalctl"),
+            "echo 'booting'; echo 'P2J_PUBLIC_URL is not set'",
+        );
+        Fx {
+            dir,
+            root,
+            mock,
+            port,
+        }
     }
 
     impl Fx {
         pub(crate) fn doctor(&self) -> Doctor {
-            Doctor { root: self.root.clone(), exec: true, systemctl: self.dir.path().join("systemctl").display().to_string(), journalctl: self.dir.path().join("journalctl").display().to_string(), offline: false, public_override: Some(format!("http://127.0.0.1:{}", self.port)) }
+            Doctor {
+                root: self.root.clone(),
+                exec: true,
+                systemctl: self.dir.path().join("systemctl").display().to_string(),
+                journalctl: self.dir.path().join("journalctl").display().to_string(),
+                offline: false,
+                public_override: Some(format!("http://127.0.0.1:{}", self.port)),
+            }
         }
         fn env_path(&self) -> PathBuf {
             self.root.join("etc/postmark2jmap.env")
@@ -492,21 +648,43 @@ pub(crate) mod tests {
     }
 
     fn has(f: &[Finding], level: Level, needle: &str) -> bool {
-        f.iter().any(|x| x.level == level && x.text.contains(needle))
+        f.iter()
+            .any(|x| x.level == level && x.text.contains(needle))
     }
 
     fn only_this_is_wrong(f: &[Finding], level: Level, needle: &str) {
         let bad: Vec<&Finding> = f.iter().filter(|x| x.level >= Level::Warn).collect();
-        assert!(bad.len() == 1 && bad[0].level == level && bad[0].text.contains(needle), "expected exactly one {level:?} about {needle:?}, got {bad:#?}");
+        assert!(
+            bad.len() == 1 && bad[0].level == level && bad[0].text.contains(needle),
+            "expected exactly one {level:?} about {needle:?}, got {bad:#?}"
+        );
     }
 
     #[tokio::test]
     async fn a_correct_install_is_all_ok_and_prints_no_secret() {
         let fx = fixture().await;
         let f = fx.check().await;
-        assert_eq!(exit_code(&f), 0, "{:#?}", f.iter().filter(|x| x.level != Level::Ok).collect::<Vec<_>>());
+        assert_eq!(
+            exit_code(&f),
+            0,
+            "{:#?}",
+            f.iter()
+                .filter(|x| x.level != Level::Ok)
+                .collect::<Vec<_>>()
+        );
         let text = render(&f).join("\n");
-        for want in ["system user", "enabled at boot", "running", "private", "P2J_PUBLIC_URL looks right", "Postmark Account token is set", "Cloudflare token is set", "healthz answers", "public URL reaches", "a domain and a superadmin"] {
+        for want in [
+            "system user",
+            "enabled at boot",
+            "running",
+            "private",
+            "P2J_PUBLIC_URL looks right",
+            "Postmark Account token is set",
+            "Cloudflare token is set",
+            "healthz answers",
+            "public URL reaches",
+            "a domain and a superadmin",
+        ] {
             assert!(text.contains(want), "{want} missing:\n{text}");
         }
         assert_eq!(text.lines().last().unwrap(), "0 problem(s), 0 warning(s)");
@@ -515,23 +693,49 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unset_or_template_settings_are_problems_with_the_variable_named() {
         let fx = fixture().await;
-        fx.edit_env("P2J_PUBLIC_URL=https://mail.example.org", "P2J_PUBLIC_URL=https://mail.example.com");
-        only_this_is_wrong(&fx.check().await, Level::Problem, "P2J_PUBLIC_URL still holds the template value");
-        for (url, why) in [("http://mail.example.org", "must start with https://"), ("https://mail.example.org/mail", "just the address"), ("https://mail.example.org/", "just the address")] {
+        fx.edit_env(
+            "P2J_PUBLIC_URL=https://mail.example.org",
+            "P2J_PUBLIC_URL=https://mail.example.com",
+        );
+        only_this_is_wrong(
+            &fx.check().await,
+            Level::Problem,
+            "P2J_PUBLIC_URL still holds the template value",
+        );
+        for (url, why) in [
+            ("http://mail.example.org", "must start with https://"),
+            ("https://mail.example.org/mail", "just the address"),
+            ("https://mail.example.org/", "just the address"),
+        ] {
             let fx = fixture().await;
-            fx.edit_env("P2J_PUBLIC_URL=https://mail.example.org", &format!("P2J_PUBLIC_URL={url}"));
+            fx.edit_env(
+                "P2J_PUBLIC_URL=https://mail.example.org",
+                &format!("P2J_PUBLIC_URL={url}"),
+            );
             assert!(has(&fx.check().await, Level::Problem, why), "{url}");
         }
         // the old Postmark settings are ignored now: left in the file, they are only a warning each, and never printed
         let fx = fixture().await;
-        fx.append_env("P2J_POSTMARK_TOKEN=tok-REALLYSECRET-123\nP2J_INBOUND_AUTH=postmark:hook-SECRET-456");
+        fx.append_env(
+            "P2J_POSTMARK_TOKEN=tok-REALLYSECRET-123\nP2J_INBOUND_AUTH=postmark:hook-SECRET-456",
+        );
         let f = fx.check().await;
-        assert!(has(&f, Level::Warn, "P2J_POSTMARK_TOKEN is no longer used") && has(&f, Level::Warn, "P2J_INBOUND_AUTH is no longer used"));
+        assert!(
+            has(&f, Level::Warn, "P2J_POSTMARK_TOKEN is no longer used")
+                && has(&f, Level::Warn, "P2J_INBOUND_AUTH is no longer used")
+        );
         assert_eq!(exit_code(&f), 1);
-        assert!(!render(&f).join("\n").contains("REALLYSECRET") && !render(&f).join("\n").contains("hook-SECRET"));
+        assert!(
+            !render(&f).join("\n").contains("REALLYSECRET")
+                && !render(&f).join("\n").contains("hook-SECRET")
+        );
         let fx = fixture().await;
         fx.append_env("P2J_RECOVERY_DAYS=soon");
-        only_this_is_wrong(&fx.check().await, Level::Problem, "P2J_RECOVERY_DAYS must be a whole number");
+        only_this_is_wrong(
+            &fx.check().await,
+            Level::Problem,
+            "P2J_RECOVERY_DAYS must be a whole number",
+        );
         let fx = fixture().await;
         fx.append_env("P2J_IMIP_AUTH=off");
         only_this_is_wrong(&fx.check().await, Level::Warn, "P2J_IMIP_AUTH=off");
@@ -548,20 +752,47 @@ pub(crate) mod tests {
         only_this_is_wrong(&fx.check().await, Level::Problem, "key");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&key, "not a key\n").unwrap();
-        assert!(has(&fx.check().await, Level::Problem, "not 64 hex characters"));
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "not 64 hex characters"
+        ));
         fs::remove_file(&key).unwrap();
-        assert!(has(&fx.check().await, Level::Problem, "is missing: run `postmark2jmap keygen"));
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "is missing: run `postmark2jmap keygen"
+        ));
         // a data directory (and the database in it) owned by someone else than the service user
         let fx = fixture().await;
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        fs::write(fx.root.join("etc/passwd"), format!("postmark2jmap:x:{}:{gid}::/nonexistent:/usr/sbin/nologin\n", uid + 1)).unwrap();
-        assert!(has(&fx.check().await, Level::Problem, "is not owned by postmark2jmap"));
+        fs::write(
+            fx.root.join("etc/passwd"),
+            format!(
+                "postmark2jmap:x:{}:{gid}::/nonexistent:/usr/sbin/nologin\n",
+                uid + 1
+            ),
+        )
+        .unwrap();
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "is not owned by postmark2jmap"
+        ));
         // no such user at all
         fs::write(fx.root.join("etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
-        assert!(has(&fx.check().await, Level::Problem, "system user postmark2jmap does not exist"));
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "system user postmark2jmap does not exist"
+        ));
         // a data directory open to others
         let fx = fixture().await;
-        fs::set_permissions(fx.root.join("var/lib/postmark2jmap"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            fx.root.join("var/lib/postmark2jmap"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         only_this_is_wrong(&fx.check().await, Level::Warn, "open to others");
         let fx = fixture().await;
         fs::remove_dir_all(fx.root.join("var/lib/postmark2jmap")).unwrap();
@@ -569,7 +800,11 @@ pub(crate) mod tests {
         // little free space is a problem, a margin a warning
         let fx = fixture().await;
         fx.append_env("P2J_MIN_FREE_MB=999999999");
-        assert!(has(&fx.check().await, Level::Problem, "inbound mail is refused below"));
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "inbound mail is refused below"
+        ));
     }
 
     #[tokio::test]
@@ -580,14 +815,22 @@ pub(crate) mod tests {
         let fx = fixture().await;
         fs::write(fx.dir.path().join("active"), "failed").unwrap();
         let f = fx.check().await;
-        assert!(has(&f, Level::Problem, "the service is failed") && has(&f, Level::Problem, "P2J_PUBLIC_URL is not set"), "the journal tail is shown: {f:#?}");
+        assert!(
+            has(&f, Level::Problem, "the service is failed")
+                && has(&f, Level::Problem, "P2J_PUBLIC_URL is not set"),
+            "the journal tail is shown: {f:#?}"
+        );
         assert!(has(&f, Level::Skipped, "health check is skipped")); // no second complaint about the same cause
         let fx = fixture().await;
         fx.mock.health.store(503, Ordering::SeqCst);
         only_this_is_wrong(&fx.check().await, Level::Problem, "answered 503");
         let fx = fixture().await;
         fx.append_env("P2J_LISTEN=127.0.0.1:1");
-        assert!(has(&fx.check().await, Level::Problem, "nothing answers on 127.0.0.1:1"));
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "nothing answers on 127.0.0.1:1"
+        ));
         let fx = fixture().await;
         fs::remove_file(fx.root.join("etc/systemd/system/postmark2jmap.service")).unwrap();
         assert!(has(&fx.check().await, Level::Problem, "is not installed"));
@@ -597,10 +840,18 @@ pub(crate) mod tests {
     async fn the_public_url_is_checked_and_offline_makes_no_call() {
         let fx = fixture().await;
         fx.mock.redirect.store(1, Ordering::SeqCst);
-        only_this_is_wrong(&fx.check().await, Level::Problem, "instead of redirecting to the session");
+        only_this_is_wrong(
+            &fx.check().await,
+            Level::Problem,
+            "instead of redirecting to the session",
+        );
         let mut d = fx.doctor();
         d.public_override = Some("http://127.0.0.1:1".into());
-        assert!(has(&check(&d).await, Level::Problem, "public URL cannot be reached"));
+        assert!(has(
+            &check(&d).await,
+            Level::Problem,
+            "public URL cannot be reached"
+        ));
         // offline: only the local health check calls anything
         let fx = fixture().await;
         let mut d = fx.doctor();
@@ -615,10 +866,15 @@ pub(crate) mod tests {
     async fn missing_integration_tokens_are_a_warning_once_there_is_a_domain() {
         let fx = fixture().await;
         let s = Store::open(&fx.root.join("var/lib/postmark2jmap")).unwrap();
-        s.read(|c| Ok(c.execute("DELETE FROM secrets", [])?)).unwrap();
+        s.read(|c| Ok(c.execute("DELETE FROM secrets", [])?))
+            .unwrap();
         drop(s);
         let f = fx.check().await;
-        assert!(has(&f, Level::Warn, "Postmark Account token is not set") && has(&f, Level::Warn, "Cloudflare token is not set"), "{f:#?}");
+        assert!(
+            has(&f, Level::Warn, "Postmark Account token is not set")
+                && has(&f, Level::Warn, "Cloudflare token is not set"),
+            "{f:#?}"
+        );
         assert_eq!(exit_code(&f), 1);
     }
 
@@ -627,11 +883,13 @@ pub(crate) mod tests {
         let fx = fixture().await;
         let data = fx.root.join("var/lib/postmark2jmap");
         let s = Store::open(&data).unwrap();
-        s.read(|c| Ok(c.execute("DELETE FROM accounts WHERE role='superadmin'", [])?)).unwrap();
+        s.read(|c| Ok(c.execute("DELETE FROM accounts WHERE role='superadmin'", [])?))
+            .unwrap();
         drop(s);
         only_this_is_wrong(&fx.check().await, Level::Warn, "no superadmin exists yet");
         let s = Store::open(&data).unwrap();
-        s.read(|c| Ok(c.execute("DELETE FROM domains", [])?)).unwrap();
+        s.read(|c| Ok(c.execute("DELETE FROM domains", [])?))
+            .unwrap();
         drop(s);
         only_this_is_wrong(&fx.check().await, Level::Warn, "no domain exists yet");
         for f in ["db.sqlite", "db.sqlite-wal", "db.sqlite-shm"] {
@@ -645,8 +903,12 @@ pub(crate) mod tests {
         let fx = fixture().await;
         let data = fx.root.join("var/lib/postmark2jmap");
         let s = Store::open(&data).unwrap(); // stays open, like the running service: its writes sit in db.sqlite-wal
-        s.read(|c| Ok(c.execute("DELETE FROM domains", [])?)).unwrap();
-        assert!(data.join("db.sqlite-wal").metadata().unwrap().len() > 0, "the write is still only in the WAL");
+        s.read(|c| Ok(c.execute("DELETE FROM domains", [])?))
+            .unwrap();
+        assert!(
+            data.join("db.sqlite-wal").metadata().unwrap().len() > 0,
+            "the write is still only in the WAL"
+        );
         only_this_is_wrong(&fx.check().await, Level::Warn, "no domain exists yet");
         drop(s);
     }
@@ -661,7 +923,11 @@ pub(crate) mod tests {
                 for e in fs::read_dir(&d).unwrap().flatten() {
                     let p = e.path();
                     let m = fs::metadata(&p).unwrap();
-                    if m.is_dir() { stack.push(p) } else { v.push((p, m.len(), mode(&m), m.mtime())) }
+                    if m.is_dir() {
+                        stack.push(p)
+                    } else {
+                        v.push((p, m.len(), mode(&m), m.mtime()))
+                    }
                 }
             }
             v.sort();
@@ -670,7 +936,11 @@ pub(crate) mod tests {
         let before = snapshot(&fx.root);
         fx.check().await;
         fx.check().await;
-        assert_eq!(before, snapshot(&fx.root), "no file was created, changed or touched");
+        assert_eq!(
+            before,
+            snapshot(&fx.root),
+            "no file was created, changed or touched"
+        );
     }
 
     #[tokio::test]
@@ -681,16 +951,52 @@ pub(crate) mod tests {
         let fx = fixture().await;
         fs::set_permissions(fx.env_path(), fs::Permissions::from_mode(0o000)).unwrap();
         let f = fx.check().await;
-        assert!(has(&f, Level::Skipped, "cannot be read: run doctor as root"));
+        assert!(has(
+            &f,
+            Level::Skipped,
+            "cannot be read: run doctor as root"
+        ));
         fs::set_permissions(fx.env_path(), fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     #[test]
     fn exit_codes_follow_the_worst_finding() {
-        let f = |l: Level| vec![Finding { level: Level::Ok, text: String::new() }, Finding { level: l, text: String::new() }];
-        assert_eq!((exit_code(&f(Level::Ok)), exit_code(&f(Level::Skipped)), exit_code(&f(Level::Warn)), exit_code(&f(Level::Problem))), (0, 0, 1, 2));
-        assert_eq!(parse_env("# c\nA=1\nB=\"two words\"\nC='x'\n\nD = spaced \n").get("B").map(String::as_str), Some("two words"));
-        let (env, key) = parse_unit("Environment=P2J_DATA=/d P2J_LISTEN=1.2.3.4:9\nLoadCredential=p2j-key:/k\n");
-        assert_eq!((env["P2J_DATA"].as_str(), env["P2J_LISTEN"].as_str(), key.as_deref()), ("/d", "1.2.3.4:9", Some("/k")));
+        let f = |l: Level| {
+            vec![
+                Finding {
+                    level: Level::Ok,
+                    text: String::new(),
+                },
+                Finding {
+                    level: l,
+                    text: String::new(),
+                },
+            ]
+        };
+        assert_eq!(
+            (
+                exit_code(&f(Level::Ok)),
+                exit_code(&f(Level::Skipped)),
+                exit_code(&f(Level::Warn)),
+                exit_code(&f(Level::Problem))
+            ),
+            (0, 0, 1, 2)
+        );
+        assert_eq!(
+            parse_env("# c\nA=1\nB=\"two words\"\nC='x'\n\nD = spaced \n")
+                .get("B")
+                .map(String::as_str),
+            Some("two words")
+        );
+        let (env, key) =
+            parse_unit("Environment=P2J_DATA=/d P2J_LISTEN=1.2.3.4:9\nLoadCredential=p2j-key:/k\n");
+        assert_eq!(
+            (
+                env["P2J_DATA"].as_str(),
+                env["P2J_LISTEN"].as_str(),
+                key.as_deref()
+            ),
+            ("/d", "1.2.3.4:9", Some("/k"))
+        );
     }
 }

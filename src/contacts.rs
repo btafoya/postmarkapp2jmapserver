@@ -13,10 +13,31 @@ const MAX_CARD: usize = 2 << 20;
 const MAX_BOOKS: i64 = 100;
 const MAX_OBJECTS: usize = 500;
 const DEFAULT_BOOK: &str = "Personal Address Book";
-const KINDS: [&str; 6] = ["individual", "group", "org", "location", "device", "application"];
+const KINDS: [&str; 6] = [
+    "individual",
+    "group",
+    "org",
+    "location",
+    "device",
+    "application",
+];
 /// JSContact properties that are maps of objects.
 const MAPS: [&str; 15] = [
-    "emails", "phones", "onlineServices", "addresses", "organizations", "titles", "nicknames", "notes", "media", "anniversaries", "personalInfo", "links", "directories", "cryptoKeys", "calendars",
+    "emails",
+    "phones",
+    "onlineServices",
+    "addresses",
+    "organizations",
+    "titles",
+    "nicknames",
+    "notes",
+    "media",
+    "anniversaries",
+    "personalInfo",
+    "links",
+    "directories",
+    "cryptoKeys",
+    "calendars",
 ];
 /// JSContact maps of `true`.
 const SETS: [&str; 2] = ["keywords", "members"];
@@ -30,7 +51,11 @@ fn rights(is_default: bool) -> Value {
 }
 
 fn nul(m: Map<String, Value>) -> Value {
-    if m.is_empty() { Value::Null } else { Value::Object(m) }
+    if m.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(m)
+    }
 }
 
 fn invalid(props: &[&str], why: &str) -> Value {
@@ -57,7 +82,16 @@ impl Book {
 
 fn load_books(c: &Connection, acct: u32) -> StoreResult<Vec<Book>> {
     let mut s = c.prepare("SELECT id, name, description, sort_order, color, is_default FROM address_books WHERE account_id=? ORDER BY sort_order, id")?;
-    let r = s.query_map([acct], |r| Ok(Book { id: r.get::<_, i64>(0)? as u64, name: r.get(1)?, description: r.get(2)?, sort_order: r.get(3)?, color: r.get(4)?, is_default: r.get(5)? }))?;
+    let r = s.query_map([acct], |r| {
+        Ok(Book {
+            id: r.get::<_, i64>(0)? as u64,
+            name: r.get(1)?,
+            description: r.get(2)?,
+            sort_order: r.get(3)?,
+            color: r.get(4)?,
+            is_default: r.get(5)?,
+        })
+    })?;
     Ok(r.collect::<std::result::Result<_, _>>()?)
 }
 
@@ -65,10 +99,17 @@ impl Store {
     /// Every account has a default address book; it is made the first time contacts are touched.
     fn ensure_default_book(&self, acct: u32) -> StoreResult<()> {
         self.txn(|t| {
-            let n: i64 = t.tx.query_row("SELECT COUNT(*) FROM address_books WHERE account_id=?", [acct], |r| r.get(0))?;
+            let n: i64 = t.tx.query_row(
+                "SELECT COUNT(*) FROM address_books WHERE account_id=?",
+                [acct],
+                |r| r.get(0),
+            )?;
             if n == 0 {
                 let book = t.next_id(acct, TY_ABOOK)?;
-                t.tx.execute("INSERT INTO address_books (account_id, id, name, is_default) VALUES (?,?,?,1)", params![acct, book as i64, DEFAULT_BOOK])?;
+                t.tx.execute(
+                    "INSERT INTO address_books (account_id, id, name, is_default) VALUES (?,?,?,1)",
+                    params![acct, book as i64, DEFAULT_BOOK],
+                )?;
                 t.change(acct, TY_ABOOK, book, Kind::Created);
             }
             Ok(())
@@ -76,18 +117,72 @@ impl Store {
     }
 }
 
-fn parse_book_props(o: &Map<String, Value>, creating: bool) -> Result<(Option<String>, Option<Option<String>>, Option<i64>, Option<Option<String>>), Value> {
+fn parse_book_props(
+    o: &Map<String, Value>,
+    creating: bool,
+) -> Result<
+    (
+        Option<String>,
+        Option<Option<String>>,
+        Option<i64>,
+        Option<Option<String>>,
+    ),
+    Value,
+> {
     let (mut name, mut desc, mut sort, mut color) = (None, None, None, None);
     for (k, v) in o {
         match k.as_str() {
-            "name" => name = Some(v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.len() <= 255 && !n.chars().any(char::is_control)).ok_or_else(|| invalid(&["name"], "a name of 1 to 255 characters is required"))?.to_string()),
-            "description" => desc = Some(match v { Value::Null => None, Value::String(d) if d.len() <= 4000 => Some(d.clone()), _ => return Err(invalid(&["description"], "a text of up to 4000 characters or null")) }),
-            "sortOrder" => sort = Some(v.as_u64().filter(|n| *n <= u32::MAX as u64).ok_or_else(|| invalid(&["sortOrder"], "a non-negative whole number"))? as i64),
+            "name" => {
+                name = Some(
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|n| {
+                            !n.is_empty() && n.len() <= 255 && !n.chars().any(char::is_control)
+                        })
+                        .ok_or_else(|| {
+                            invalid(&["name"], "a name of 1 to 255 characters is required")
+                        })?
+                        .to_string(),
+                )
+            }
+            "description" => {
+                desc = Some(match v {
+                    Value::Null => None,
+                    Value::String(d) if d.len() <= 4000 => Some(d.clone()),
+                    _ => {
+                        return Err(invalid(
+                            &["description"],
+                            "a text of up to 4000 characters or null",
+                        ));
+                    }
+                })
+            }
+            "sortOrder" => {
+                sort = Some(
+                    v.as_u64()
+                        .filter(|n| *n <= u32::MAX as u64)
+                        .ok_or_else(|| invalid(&["sortOrder"], "a non-negative whole number"))?
+                        as i64,
+                )
+            }
             // ponytail: subscription is accepted but not stored; every address book is reported subscribed.
             "isSubscribed" if v.is_boolean() => {}
-            "color" => color = Some(match v { Value::Null => None, Value::String(c) if c.len() <= 32 => Some(c.clone()), _ => return Err(invalid(&["color"], "a short text or null")) }),
-            "isDefault" => return Err(invalid(&["isDefault"], "isDefault is set with onSuccessSetIsDefault")),
-            k if k == "shareWith" || k.starts_with("shareWith/") => return Err(invalid(&["shareWith"], "sharing is not supported")),
+            "color" => {
+                color = Some(match v {
+                    Value::Null => None,
+                    Value::String(c) if c.len() <= 32 => Some(c.clone()),
+                    _ => return Err(invalid(&["color"], "a short text or null")),
+                })
+            }
+            "isDefault" => {
+                return Err(invalid(
+                    &["isDefault"],
+                    "isDefault is set with onSuccessSetIsDefault",
+                ));
+            }
+            k if k == "shareWith" || k.starts_with("shareWith/") => {
+                return Err(invalid(&["shareWith"], "sharing is not supported"));
+            }
             other => return Err(invalid(&[other], "unknown or read-only property")),
         }
     }
@@ -100,7 +195,9 @@ fn parse_book_props(o: &Map<String, Value>, creating: bool) -> Result<(Option<St
 pub fn address_book_get(s: &Store, acct: u32, args: &Value) -> M {
     s.ensure_default_book(acct)?;
     let books = s.read(|c| load_books(c, acct))?;
-    let keep: Option<Vec<&str>> = args["properties"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect());
+    let keep: Option<Vec<&str>> = args["properties"]
+        .as_array()
+        .map(|p| p.iter().filter_map(Value::as_str).collect());
     let pick = |mut v: Value| {
         if let (Some(k), Some(o)) = (&keep, v.as_object_mut()) {
             o.retain(|name, _| name == "id" || k.contains(&name.as_str()));
@@ -119,17 +216,23 @@ pub fn address_book_get(s: &Store, acct: u32, args: &Value) -> M {
             }
         }
     }
-    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_ABOOK)?.to_string(), "list": list, "notFound": not_found}))
+    Ok(
+        json!({"accountId": args["accountId"], "state": s.state(acct, TY_ABOOK)?.to_string(), "list": list, "notFound": not_found}),
+    )
 }
 
 pub fn address_book_set(s: &Store, acct: u32, args: &Value) -> M {
     s.ensure_default_book(acct)?;
     let old = s.state(acct, TY_ABOOK)?;
-    if args["ifInState"].as_str().is_some_and(|i| i != old.to_string()) {
+    if args["ifInState"]
+        .as_str()
+        .is_some_and(|i| i != old.to_string())
+    {
         return Err(MErr("stateMismatch", "state mismatch".into()));
     }
     let remove_contents = args["onDestroyRemoveContents"].as_bool() == Some(true);
-    let (mut created, mut not_created, mut updated, mut not_updated) = (Map::new(), Map::new(), Map::new(), Map::new());
+    let (mut created, mut not_created, mut updated, mut not_updated) =
+        (Map::new(), Map::new(), Map::new(), Map::new());
     let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
     let mut made: Map<String, Value> = Map::new();
     let mut default_changed: Vec<u64> = vec![];
@@ -237,7 +340,11 @@ pub fn address_book_set(s: &Store, acct: u32, args: &Value) -> M {
     // RFC 9610: changing the default is reported as an implicit AddressBook/set under the same call id.
     if !default_changed.is_empty() {
         let books = s.read(|c| load_books(c, acct))?;
-        let upd: Map<String, Value> = books.iter().filter(|b| default_changed.contains(&b.id)).map(|b| (id('r', b.id), json!({"isDefault": b.is_default}))).collect();
+        let upd: Map<String, Value> = books
+            .iter()
+            .filter(|b| default_changed.contains(&b.id))
+            .map(|b| (id('r', b.id), json!({"isDefault": b.is_default})))
+            .collect();
         out["__implicit"] = json!([["AddressBook/set", {"accountId": args["accountId"], "oldState": new.to_string(), "newState": new.to_string(), "updated": upd}]]);
     }
     Ok(out)
@@ -260,7 +367,15 @@ impl Row {
         let mut o = self.card.clone();
         o.insert("id".into(), json!(id('k', self.id)));
         o.insert("uid".into(), json!(self.uid));
-        o.insert("addressBookIds".into(), Value::Object(self.books.iter().map(|b| (id('r', *b), Value::Bool(true))).collect()));
+        o.insert(
+            "addressBookIds".into(),
+            Value::Object(
+                self.books
+                    .iter()
+                    .map(|b| (id('r', *b), Value::Bool(true)))
+                    .collect(),
+            ),
+        );
         o.insert("created".into(), json!(rfc3339(self.created)));
         o.insert("updated".into(), json!(rfc3339(self.updated)));
         Value::Object(o)
@@ -269,18 +384,44 @@ impl Row {
 
 fn load_card(c: &Connection, acct: u32, n: u64) -> StoreResult<Option<Row>> {
     let row = c
-        .query_row("SELECT uid, card, created, updated FROM contacts WHERE account_id=? AND id=?", params![acct, n as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))
+        .query_row(
+            "SELECT uid, card, created, updated FROM contacts WHERE account_id=? AND id=?",
+            params![acct, n as i64],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
         .optional()?;
-    let Some((uid, card, created, updated)) = row else { return Ok(None) };
-    let mut s = c.prepare("SELECT book_id FROM contact_books WHERE account_id=? AND contact_id=?")?;
-    let books = s.query_map(params![acct, n as i64], |r| Ok(r.get::<_, i64>(0)? as u64))?.collect::<std::result::Result<_, _>>()?;
-    Ok(Some(Row { id: n, uid, created, updated, card: serde_json::from_str(&card)?, books }))
+    let Some((uid, card, created, updated)) = row else {
+        return Ok(None);
+    };
+    let mut s =
+        c.prepare("SELECT book_id FROM contact_books WHERE account_id=? AND contact_id=?")?;
+    let books = s
+        .query_map(params![acct, n as i64], |r| Ok(r.get::<_, i64>(0)? as u64))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(Some(Row {
+        id: n,
+        uid,
+        created,
+        updated,
+        card: serde_json::from_str(&card)?,
+        books,
+    }))
 }
 
 /// The JSContact properties a client can break: wrong shapes are refused, unknown (vendor) properties are kept.
 fn validate(card: &Map<String, Value>) -> Result<(), Vec<String>> {
     let mut bad: Vec<String> = vec![];
-    let is_obj_of_obj = |v: &Value| v.as_object().is_some_and(|m| m.values().all(Value::is_object));
+    let is_obj_of_obj = |v: &Value| {
+        v.as_object()
+            .is_some_and(|m| m.values().all(Value::is_object))
+    };
     for (k, v) in card {
         let ok = match k.as_str() {
             "@type" => v == "Card",
@@ -290,7 +431,9 @@ fn validate(card: &Map<String, Value>) -> Result<(), Vec<String>> {
             "speakToAs" | "relatedTo" => v.is_object(),
             k if MAPS.contains(&k) => is_obj_of_obj(v),
             "preferredLanguages" | "schedulingAddresses" => is_obj_of_obj(v),
-            k if SETS.contains(&k) => v.as_object().is_some_and(|m| m.values().all(|x| x == &Value::Bool(true))),
+            k if SETS.contains(&k) => v
+                .as_object()
+                .is_some_and(|m| m.values().all(|x| x == &Value::Bool(true))),
             _ => true,
         };
         if !ok {
@@ -302,28 +445,91 @@ fn validate(card: &Map<String, Value>) -> Result<(), Vec<String>> {
 
 /// Lowercase search text: (name, email, phone, organization, everything).
 fn texts(card: &Map<String, Value>) -> (String, String, String, String, String) {
-    let strs = |prop: &str, field: &str| -> Vec<String> { card.get(prop).and_then(Value::as_object).into_iter().flat_map(|m| m.values()).filter_map(|o| o.get(field).and_then(Value::as_str)).map(str::to_lowercase).collect() };
-    let mut name: Vec<String> = card.get("name").and_then(|n| n.get("full")).and_then(Value::as_str).map(str::to_lowercase).into_iter().collect();
-    name.extend(card.get("name").and_then(|n| n.get("components")).and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("value").and_then(Value::as_str)).map(str::to_lowercase));
+    let strs = |prop: &str, field: &str| -> Vec<String> {
+        card.get(prop)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter_map(|o| o.get(field).and_then(Value::as_str))
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let mut name: Vec<String> = card
+        .get("name")
+        .and_then(|n| n.get("full"))
+        .and_then(Value::as_str)
+        .map(str::to_lowercase)
+        .into_iter()
+        .collect();
+    name.extend(
+        card.get("name")
+            .and_then(|n| n.get("components"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("value").and_then(Value::as_str))
+            .map(str::to_lowercase),
+    );
     name.extend(strs("nicknames", "name"));
     let email = strs("emails", "address");
     let phone = strs("phones", "number");
     let mut org = strs("organizations", "name");
-    org.extend(card.get("organizations").and_then(Value::as_object).into_iter().flat_map(|m| m.values()).flat_map(|o| o.get("units").and_then(Value::as_array).into_iter().flatten()).filter_map(|u| u.get("name").and_then(Value::as_str)).map(str::to_lowercase));
-    let mut all: Vec<String> = name.iter().chain(&email).chain(&phone).chain(&org).cloned().collect();
+    org.extend(
+        card.get("organizations")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .flat_map(|o| {
+                o.get("units")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(|u| u.get("name").and_then(Value::as_str))
+            .map(str::to_lowercase),
+    );
+    let mut all: Vec<String> = name
+        .iter()
+        .chain(&email)
+        .chain(&phone)
+        .chain(&org)
+        .cloned()
+        .collect();
     all.extend(strs("titles", "name"));
     all.extend(strs("notes", "note"));
     all.extend(strs("addresses", "full"));
     all.extend(strs("onlineServices", "uri"));
-    all.extend(card.get("addresses").and_then(Value::as_object).into_iter().flat_map(|m| m.values()).flat_map(|a| a.get("components").and_then(Value::as_array).into_iter().flatten()).filter_map(|c| c.get("value").and_then(Value::as_str)).map(str::to_lowercase));
-    all.extend(card.get("keywords").and_then(Value::as_object).into_iter().flat_map(|m| m.keys()).map(|k| k.to_lowercase()));
+    all.extend(
+        card.get("addresses")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|m| m.values())
+            .flat_map(|a| {
+                a.get("components")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter_map(|c| c.get("value").and_then(Value::as_str))
+            .map(str::to_lowercase),
+    );
+    all.extend(
+        card.get("keywords")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .map(|k| k.to_lowercase()),
+    );
     let j = |v: Vec<String>| v.join(" ");
     (j(name), j(email), j(phone), j(org), j(all))
 }
 
 /// Apply one key of a JMAP patch (RFC 8620 §5.3) to the card with its server-owned properties. Intermediate objects must exist.
 fn patch_doc(doc: &mut Map<String, Value>, key: &str, val: Value) -> Result<(), ()> {
-    let parts: Vec<String> = key.split('/').map(|p| p.replace("~1", "/").replace("~0", "~")).collect();
+    let parts: Vec<String> = key
+        .split('/')
+        .map(|p| p.replace("~1", "/").replace("~0", "~"))
+        .collect();
     let (last, parents) = parts.split_last().ok_or(())?;
     let target = match parents.split_first() {
         None => doc,
@@ -345,35 +551,66 @@ fn patch_doc(doc: &mut Map<String, Value>, key: &str, val: Value) -> Result<(), 
 
 /// Book ids named by an `addressBookIds` map; an error value if it is malformed, names no book, or a book that does not exist.
 fn book_ids(v: &Value, have: &BTreeSet<u64>) -> Result<BTreeSet<u64>, Value> {
-    let m = v.as_object().ok_or_else(|| invalid(&["addressBookIds"], "a map of address book ids"))?;
+    let m = v
+        .as_object()
+        .ok_or_else(|| invalid(&["addressBookIds"], "a map of address book ids"))?;
     let mut out = BTreeSet::new();
     for (k, on) in m {
         if on == &Value::Bool(true) {
-            let n = parse_id('r', k).filter(|n| have.contains(n)).ok_or_else(|| invalid(&["addressBookIds"], "no such address book"))?;
+            let n = parse_id('r', k)
+                .filter(|n| have.contains(n))
+                .ok_or_else(|| invalid(&["addressBookIds"], "no such address book"))?;
             out.insert(n);
         }
     }
     if out.is_empty() {
-        return Err(invalid(&["addressBookIds"], "Contact has to belong to at least one address book"));
+        return Err(invalid(
+            &["addressBookIds"],
+            "Contact has to belong to at least one address book",
+        ));
     }
     Ok(out)
 }
 
-fn write_card(t: &mut Txn, acct: u32, n: u64, uid: &str, card: &Map<String, Value>, books: &BTreeSet<u64>, created: i64, updated: i64, new: bool) -> StoreResult<()> {
+fn write_card(
+    t: &mut Txn,
+    acct: u32,
+    n: u64,
+    uid: &str,
+    card: &Map<String, Value>,
+    books: &BTreeSet<u64>,
+    created: i64,
+    updated: i64,
+    new: bool,
+) -> StoreResult<()> {
     let (name, email, phone, org, all) = texts(card);
-    let kind = card.get("kind").and_then(Value::as_str).unwrap_or("individual");
+    let kind = card
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("individual");
     let text = serde_json::to_string(card)?;
     if new {
-        t.tx.execute("INSERT INTO contacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", params![acct, n as i64, uid, kind, text, created, updated, name, email, phone, org, all])?;
+        t.tx.execute(
+            "INSERT INTO contacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                acct, n as i64, uid, kind, text, created, updated, name, email, phone, org, all
+            ],
+        )?;
     } else {
         t.tx.execute(
             "UPDATE contacts SET kind=?, card=?, updated=?, name_t=?, email_t=?, phone_t=?, org_t=?, text_t=? WHERE account_id=? AND id=?",
             params![kind, text, updated, name, email, phone, org, all, acct, n as i64],
         )?;
-        t.tx.execute("DELETE FROM contact_books WHERE account_id=? AND contact_id=?", params![acct, n as i64])?;
+        t.tx.execute(
+            "DELETE FROM contact_books WHERE account_id=? AND contact_id=?",
+            params![acct, n as i64],
+        )?;
     }
     for b in books {
-        t.tx.execute("INSERT INTO contact_books VALUES (?,?,?)", params![acct, n as i64, *b as i64])?;
+        t.tx.execute(
+            "INSERT INTO contact_books VALUES (?,?,?)",
+            params![acct, n as i64, *b as i64],
+        )?;
     }
     Ok(())
 }
@@ -381,10 +618,14 @@ fn write_card(t: &mut Txn, acct: u32, n: u64, uid: &str, card: &Map<String, Valu
 pub fn contact_set(s: &Store, acct: u32, args: &Value) -> M {
     s.ensure_default_book(acct)?;
     let old = s.state(acct, TY_CONTACT)?;
-    if args["ifInState"].as_str().is_some_and(|i| i != old.to_string()) {
+    if args["ifInState"]
+        .as_str()
+        .is_some_and(|i| i != old.to_string())
+    {
         return Err(MErr("stateMismatch", "state mismatch".into()));
     }
-    let (mut created, mut not_created, mut updated, mut not_updated) = (Map::new(), Map::new(), Map::new(), Map::new());
+    let (mut created, mut not_created, mut updated, mut not_updated) =
+        (Map::new(), Map::new(), Map::new(), Map::new());
     let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
     s.txn(|t| {
         let have: BTreeSet<u64> = load_books(&t.tx, acct)?.into_iter().map(|b| b.id).collect();
@@ -484,8 +725,10 @@ pub fn contact_set(s: &Store, acct: u32, args: &Value) -> M {
         }
         Ok(())
     })?;
-    Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_CONTACT)?.to_string(), "created": nul(created), "updated": nul(updated),
-        "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) }, "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}))
+    Ok(
+        json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_CONTACT)?.to_string(), "created": nul(created), "updated": nul(updated),
+        "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) }, "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}),
+    )
 }
 
 /// A random RFC 4122 version 4 UUID.
@@ -494,12 +737,21 @@ fn uuid() -> String {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 pub fn contact_get(s: &Store, acct: u32, args: &Value) -> M {
     s.ensure_default_book(acct)?;
-    let keep: Option<Vec<&str>> = args["properties"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect());
+    let keep: Option<Vec<&str>> = args["properties"]
+        .as_array()
+        .map(|p| p.iter().filter_map(Value::as_str).collect());
     let pick = |mut v: Value| {
         if let (Some(k), Some(o)) = (&keep, v.as_object_mut()) {
             o.retain(|name, _| name == "id" || k.contains(&name.as_str()));
@@ -510,8 +762,11 @@ pub fn contact_get(s: &Store, acct: u32, args: &Value) -> M {
     s.read(|c| {
         match args["ids"].as_array() {
             None => {
-                let mut st = c.prepare("SELECT id FROM contacts WHERE account_id=? ORDER BY id LIMIT ?")?;
-                let ids: Vec<i64> = st.query_map(params![acct, MAX_OBJECTS as i64], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                let mut st =
+                    c.prepare("SELECT id FROM contacts WHERE account_id=? ORDER BY id LIMIT ?")?;
+                let ids: Vec<i64> = st
+                    .query_map(params![acct, MAX_OBJECTS as i64], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
                 for n in ids {
                     if let Some(r) = load_card(c, acct, n as u64)? {
                         list.push(pick(r.json()));
@@ -521,7 +776,11 @@ pub fn contact_get(s: &Store, acct: u32, args: &Value) -> M {
             Some(ids) if ids.len() > MAX_OBJECTS => return Err("too many ids".into()),
             Some(ids) => {
                 for raw in ids.iter().filter_map(Value::as_str) {
-                    match parse_id('k', raw).map(|n| load_card(c, acct, n)).transpose()?.flatten() {
+                    match parse_id('k', raw)
+                        .map(|n| load_card(c, acct, n))
+                        .transpose()?
+                        .flatten()
+                    {
                         Some(r) => list.push(pick(r.json())),
                         None => not_found.push(raw.to_string()),
                     }
@@ -530,20 +789,41 @@ pub fn contact_get(s: &Store, acct: u32, args: &Value) -> M {
         }
         Ok(())
     })
-    .map_err(|e| if e.to_string() == "too many ids" { MErr("requestTooLarge", "too many ids".into()) } else { MErr::from(e) })?;
-    Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_CONTACT)?.to_string(), "list": list, "notFound": not_found}))
+    .map_err(|e| {
+        if e.to_string() == "too many ids" {
+            MErr("requestTooLarge", "too many ids".into())
+        } else {
+            MErr::from(e)
+        }
+    })?;
+    Ok(
+        json!({"accountId": args["accountId"], "state": s.state(acct, TY_CONTACT)?.to_string(), "list": list, "notFound": not_found}),
+    )
 }
 
 // ---- query ----
 
 fn like(s: &str) -> String {
-    format!("%{}%", s.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+    format!(
+        "%{}%",
+        s.to_lowercase()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
 }
 
 fn filter_sql(f: &Value, p: &mut Vec<Sql>) -> Result<String, MErr> {
-    let o = f.as_object().ok_or_else(|| bad("filter must be an object"))?;
+    let o = f
+        .as_object()
+        .ok_or_else(|| bad("filter must be an object"))?;
     if let Some(op) = o.get("operator") {
-        let parts = o["conditions"].as_array().ok_or_else(|| bad("conditions"))?.iter().map(|c| filter_sql(c, p)).collect::<Result<Vec<_>, _>>()?;
+        let parts = o["conditions"]
+            .as_array()
+            .ok_or_else(|| bad("conditions"))?
+            .iter()
+            .map(|c| filter_sql(c, p))
+            .collect::<Result<Vec<_>, _>>()?;
         if parts.is_empty() {
             return Ok("1".into());
         }
@@ -556,16 +836,24 @@ fn filter_sql(f: &Value, p: &mut Vec<Sql>) -> Result<String, MErr> {
     }
     let mut c: Vec<String> = vec![];
     let text = |p: &mut Vec<Sql>, col: &str, v: &Value| -> Result<String, MErr> {
-        p.push(Sql::Text(like(v.as_str().ok_or_else(|| bad("filter value must be a string"))?)));
+        p.push(Sql::Text(like(
+            v.as_str()
+                .ok_or_else(|| bad("filter value must be a string"))?,
+        )));
         Ok(format!("c.{col} LIKE ? ESCAPE '\\'"))
     };
     let component = |p: &mut Vec<Sql>, kind: &str, v: &Value| -> Result<String, MErr> {
         p.push(Sql::Text(kind.into()));
-        p.push(Sql::Text(like(v.as_str().ok_or_else(|| bad("filter value must be a string"))?)));
+        p.push(Sql::Text(like(
+            v.as_str()
+                .ok_or_else(|| bad("filter value must be a string"))?,
+        )));
         Ok("EXISTS (SELECT 1 FROM json_each(c.card, '$.name.components') j WHERE json_extract(j.value, '$.kind') = ? AND lower(json_extract(j.value, '$.value')) LIKE ? ESCAPE '\\')".into())
     };
     let date = |p: &mut Vec<Sql>, v: &Value, col: &str, op: &str| -> Result<String, MErr> {
-        p.push(Sql::Integer(parse_rfc3339(v.as_str().unwrap_or("")).ok_or_else(|| bad("date"))?));
+        p.push(Sql::Integer(
+            parse_rfc3339(v.as_str().unwrap_or("")).ok_or_else(|| bad("date"))?,
+        ));
         Ok(format!("c.{col} {op} ?"))
     };
     for (k, v) in o {
@@ -600,7 +888,11 @@ fn filter_sql(f: &Value, p: &mut Vec<Sql>) -> Result<String, MErr> {
             _ => return Err(MErr("unsupportedFilter", format!("unsupported filter {k}"))),
         });
     }
-    Ok(if c.is_empty() { "1".into() } else { format!("({})", c.join(" AND ")) })
+    Ok(if c.is_empty() {
+        "1".into()
+    } else {
+        format!("({})", c.join(" AND "))
+    })
 }
 
 fn order_sql(args: &Value) -> Result<String, MErr> {
@@ -608,7 +900,11 @@ fn order_sql(args: &Value) -> Result<String, MErr> {
         Value::Array(a) if !a.is_empty() => a.clone(),
         _ => return Ok("c.id".into()),
     };
-    let comp = |kind: &str| format!("(SELECT lower(json_extract(j.value, '$.value')) FROM json_each(c.card, '$.name.components') j WHERE json_extract(j.value, '$.kind') = '{kind}' LIMIT 1)");
+    let comp = |kind: &str| {
+        format!(
+            "(SELECT lower(json_extract(j.value, '$.value')) FROM json_each(c.card, '$.name.components') j WHERE json_extract(j.value, '$.kind') = '{kind}' LIMIT 1)"
+        )
+    };
     let mut parts = vec![];
     for s in sorts {
         let col = match s["property"].as_str() {
@@ -618,7 +914,14 @@ fn order_sql(args: &Value) -> Result<String, MErr> {
             Some("name/surname") => comp("surname"),
             _ => return Err(MErr("unsupportedSort", "unsupported sort property".into())),
         };
-        parts.push(format!("{col} {}", if s["isAscending"].as_bool().unwrap_or(true) { "ASC" } else { "DESC" }));
+        parts.push(format!(
+            "{col} {}",
+            if s["isAscending"].as_bool().unwrap_or(true) {
+                "ASC"
+            } else {
+                "DESC"
+            }
+        ));
     }
     parts.push("c.id".into());
     Ok(parts.join(", "))
@@ -634,18 +937,33 @@ pub fn contact_query(s: &Store, acct: u32, args: &Value) -> M {
     let order = order_sql(args)?;
     let where_ = format!("c.account_id = ? AND {filt}");
     let pos = args["position"].as_i64().unwrap_or(0);
-    let limit = args["limit"].as_u64().unwrap_or(MAX_OBJECTS as u64).min(MAX_OBJECTS as u64);
+    let limit = args["limit"]
+        .as_u64()
+        .unwrap_or(MAX_OBJECTS as u64)
+        .min(MAX_OBJECTS as u64);
     let (ids, total, position) = s.read(|c| {
-        let total: i64 = c.query_row(&format!("SELECT COUNT(*) FROM contacts c WHERE {where_}"), params_from_iter(p.iter()), |r| r.get(0))?;
+        let total: i64 = c.query_row(
+            &format!("SELECT COUNT(*) FROM contacts c WHERE {where_}"),
+            params_from_iter(p.iter()),
+            |r| r.get(0),
+        )?;
         let position = if pos < 0 { (total + pos).max(0) } else { pos };
         let mut q = p.clone();
         q.push(Sql::Integer(limit as i64));
         q.push(Sql::Integer(position));
-        let mut st = c.prepare(&format!("SELECT c.id FROM contacts c WHERE {where_} ORDER BY {order} LIMIT ? OFFSET ?"))?;
-        let ids: Vec<u64> = st.query_map(params_from_iter(q.iter()), |r| Ok(r.get::<_, i64>(0)? as u64))?.collect::<std::result::Result<_, _>>()?;
+        let mut st = c.prepare(&format!(
+            "SELECT c.id FROM contacts c WHERE {where_} ORDER BY {order} LIMIT ? OFFSET ?"
+        ))?;
+        let ids: Vec<u64> = st
+            .query_map(params_from_iter(q.iter()), |r| {
+                Ok(r.get::<_, i64>(0)? as u64)
+            })?
+            .collect::<std::result::Result<_, _>>()?;
         Ok((ids, total, position))
     })?;
     // `total` is sent even when not asked for: Bulwark reads it to know when to stop paging.
-    Ok(json!({"accountId": args["accountId"], "queryState": s.state(acct, TY_CONTACT)?.to_string(), "canCalculateChanges": false, "position": position,
-        "ids": ids.into_iter().map(|i| id('k', i)).collect::<Vec<_>>(), "total": total}))
+    Ok(
+        json!({"accountId": args["accountId"], "queryState": s.state(acct, TY_CONTACT)?.to_string(), "canCalculateChanges": false, "position": position,
+        "ids": ids.into_iter().map(|i| id('k', i)).collect::<Vec<_>>(), "total": total}),
+    )
 }

@@ -65,15 +65,25 @@ pub fn decode(buf: &[u8], pos: &mut usize, depth: usize) -> R<Cbor> {
         0 => Cbor::Int(i64::try_from(arg).map_err(|_| "cbor integer too large")?),
         1 => Cbor::Int(-1 - i64::try_from(arg).map_err(|_| "cbor integer too large")?),
         2 => Cbor::Bytes(take(pos, arg)?.to_vec()),
-        3 => Cbor::Text(String::from_utf8(take(pos, arg)?.to_vec()).map_err(|_| "cbor text is not UTF-8")?),
+        3 => Cbor::Text(
+            String::from_utf8(take(pos, arg)?.to_vec()).map_err(|_| "cbor text is not UTF-8")?,
+        ),
         4 | 5 => {
             if arg as usize > MAX_ITEMS {
                 return Err("cbor collection too large");
             }
             if major == 4 {
-                Cbor::Array((0..arg).map(|_| decode(buf, pos, depth + 1)).collect::<R<_>>()?)
+                Cbor::Array(
+                    (0..arg)
+                        .map(|_| decode(buf, pos, depth + 1))
+                        .collect::<R<_>>()?,
+                )
             } else {
-                Cbor::Map((0..arg).map(|_| Ok((decode(buf, pos, depth + 1)?, decode(buf, pos, depth + 1)?))).collect::<R<_>>()?)
+                Cbor::Map(
+                    (0..arg)
+                        .map(|_| Ok((decode(buf, pos, depth + 1)?, decode(buf, pos, depth + 1)?)))
+                        .collect::<R<_>>()?,
+                )
             }
         }
         7 if (20..=22).contains(&info) => Cbor::Simple,
@@ -93,11 +103,23 @@ fn auth_data(ad: &[u8]) -> R<AuthData> {
     if ad.len() < 37 {
         return Err("authenticator data too short");
     }
-    let (rp_hash, flags, count) = (<[u8; 32]>::try_from(&ad[..32]).unwrap(), ad[32], u32::from_be_bytes(ad[33..37].try_into().unwrap()));
+    let (rp_hash, flags, count) = (
+        <[u8; 32]>::try_from(&ad[..32]).unwrap(),
+        ad[32],
+        u32::from_be_bytes(ad[33..37].try_into().unwrap()),
+    );
     let credential = if flags & FLAG_AT != 0 {
         let rest = ad.get(37 + 16..).ok_or("authenticator data too short")?; // skip the AAGUID
-        let len = u16::from_be_bytes(rest.get(..2).ok_or("authenticator data too short")?.try_into().unwrap()) as usize;
-        let id = rest.get(2..2 + len).ok_or("authenticator data too short")?.to_vec();
+        let len = u16::from_be_bytes(
+            rest.get(..2)
+                .ok_or("authenticator data too short")?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let id = rest
+            .get(2..2 + len)
+            .ok_or("authenticator data too short")?
+            .to_vec();
         if id.is_empty() || len > 1023 {
             return Err("bad credential id");
         }
@@ -107,7 +129,12 @@ fn auth_data(ad: &[u8]) -> R<AuthData> {
     } else {
         None
     };
-    Ok(AuthData { rp_hash, flags, count, credential })
+    Ok(AuthData {
+        rp_hash,
+        flags,
+        count,
+        credential,
+    })
 }
 
 /// The browser's `clientDataJSON`: right kind of ceremony, our challenge, our origin, not framed cross-origin.
@@ -116,7 +143,12 @@ fn check_client_data(raw: &[u8], kind: &str, challenge: &[u8], origin: &str) -> 
     if v["type"] != kind {
         return Err("wrong ceremony type");
     }
-    if v["challenge"].as_str().and_then(|c| B64.decode(c).ok()).as_deref() != Some(challenge) {
+    if v["challenge"]
+        .as_str()
+        .and_then(|c| B64.decode(c).ok())
+        .as_deref()
+        != Some(challenge)
+    {
         return Err("wrong challenge");
     }
     if v["origin"] != origin {
@@ -148,7 +180,10 @@ pub struct NewCredential {
 
 fn cose_p256(k: &Cbor) -> R<Vec<u8>> {
     let int = |n: i64| Cbor::Int(n);
-    if k.get(&int(1)) != Some(&int(2)) || k.get(&int(3)) != Some(&int(-7)) || k.get(&int(-1)) != Some(&int(1)) {
+    if k.get(&int(1)) != Some(&int(2))
+        || k.get(&int(3)) != Some(&int(-7))
+        || k.get(&int(-1)) != Some(&int(1))
+    {
         return Err("only ES256 (P-256) keys are supported");
     }
     let coord = |n: i64| match k.get(&int(n)) {
@@ -163,21 +198,43 @@ fn cose_p256(k: &Cbor) -> R<Vec<u8>> {
 }
 
 /// Check what the browser returned from `navigator.credentials.create` for the challenge we issued.
-pub fn verify_registration(rp_id: &str, origin: &str, challenge: &[u8], client_data: &[u8], attestation_object: &[u8]) -> R<NewCredential> {
+pub fn verify_registration(
+    rp_id: &str,
+    origin: &str,
+    challenge: &[u8],
+    client_data: &[u8],
+    attestation_object: &[u8],
+) -> R<NewCredential> {
     check_client_data(client_data, "webauthn.create", challenge, origin)?;
     let mut pos = 0;
     let att = decode(attestation_object, &mut pos, 0)?;
-    let Some(Cbor::Bytes(ad)) = att.get(&Cbor::Text("authData".into())) else { return Err("no authenticator data") };
+    let Some(Cbor::Bytes(ad)) = att.get(&Cbor::Text("authData".into())) else {
+        return Err("no authenticator data");
+    };
     let ad = auth_data(ad)?;
     check_rp(&ad, rp_id)?;
     let (id, key) = ad.credential.ok_or("no credential in the registration")?;
-    Ok(NewCredential { id, public_key: cose_p256(&key)?, sign_count: ad.count })
+    Ok(NewCredential {
+        id,
+        public_key: cose_p256(&key)?,
+        sign_count: ad.count,
+    })
 }
 
 /// Check a sign-in assertion; returns the authenticator's new signature counter.
 /// A counter that does not move forward (when either side uses one) means a cloned authenticator, and is refused.
 /// `require_uv`: the authenticator must have checked the user (PIN or biometric); a passkey that signs in alone needs it, a second factor does not.
-pub fn verify_assertion(rp_id: &str, origin: &str, challenge: &[u8], public_key: &[u8], stored_count: u32, client_data: &[u8], authenticator_data: &[u8], signature: &[u8], require_uv: bool) -> R<u32> {
+pub fn verify_assertion(
+    rp_id: &str,
+    origin: &str,
+    challenge: &[u8],
+    public_key: &[u8],
+    stored_count: u32,
+    client_data: &[u8],
+    authenticator_data: &[u8],
+    signature: &[u8],
+    require_uv: bool,
+) -> R<u32> {
     check_client_data(client_data, "webauthn.get", challenge, origin)?;
     let ad = auth_data(authenticator_data)?;
     check_rp(&ad, rp_id)?;
@@ -188,7 +245,8 @@ pub fn verify_assertion(rp_id: &str, origin: &str, challenge: &[u8], public_key:
     let sig = Signature::from_der(signature).map_err(|_| "bad signature encoding")?;
     let mut signed = authenticator_data.to_vec();
     signed.extend_from_slice(&Sha256::digest(client_data));
-    key.verify(&signed, &sig).map_err(|_| "signature does not verify")?;
+    key.verify(&signed, &sig)
+        .map_err(|_| "signature does not verify")?;
     if (ad.count != 0 || stored_count != 0) && ad.count <= stored_count {
         return Err("signature counter went backwards");
     }
@@ -212,7 +270,13 @@ pub(crate) mod tests {
 
     fn cbor_bytes(b: &[u8]) -> Vec<u8> {
         assert!(b.len() < 256 * 256);
-        let mut v = if b.len() < 24 { vec![0x40 | b.len() as u8] } else if b.len() < 256 { vec![0x58, b.len() as u8] } else { vec![0x59, (b.len() >> 8) as u8, b.len() as u8] };
+        let mut v = if b.len() < 24 {
+            vec![0x40 | b.len() as u8]
+        } else if b.len() < 256 {
+            vec![0x58, b.len() as u8]
+        } else {
+            vec![0x59, (b.len() >> 8) as u8, b.len() as u8]
+        };
         v.extend_from_slice(b);
         v
     }
@@ -225,7 +289,11 @@ pub(crate) mod tests {
 
     impl Authenticator {
         pub fn new(seed: u8) -> Authenticator {
-            Authenticator { key: SigningKey::from_bytes(&[seed; 32].into()).unwrap(), cred_id: vec![seed; 16], count: 0 }
+            Authenticator {
+                key: SigningKey::from_bytes(&[seed; 32].into()).unwrap(),
+                cred_id: vec![seed; 16],
+                count: 0,
+            }
         }
 
         fn auth_data(&self, rp: &str, flags: u8, attested: bool) -> Vec<u8> {
@@ -263,16 +331,32 @@ pub(crate) mod tests {
         }
 
         /// (clientDataJSON, authenticatorData, signature); the counter goes up by one each time, as a real one does.
-        pub fn assert(&mut self, rp: &str, origin: &str, challenge: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        pub fn assert(
+            &mut self,
+            rp: &str,
+            origin: &str,
+            challenge: &[u8],
+        ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             self.assert_flags(FLAG_UP, rp, origin, challenge)
         }
 
         /// Like `assert`, but the user was verified too (PIN or biometric).
-        pub fn assert_uv(&mut self, rp: &str, origin: &str, challenge: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        pub fn assert_uv(
+            &mut self,
+            rp: &str,
+            origin: &str,
+            challenge: &[u8],
+        ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             self.assert_flags(FLAG_UP | FLAG_UV, rp, origin, challenge)
         }
 
-        fn assert_flags(&mut self, flags: u8, rp: &str, origin: &str, challenge: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        fn assert_flags(
+            &mut self,
+            flags: u8,
+            rp: &str,
+            origin: &str,
+            challenge: &[u8],
+        ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             self.count += 1;
             let cd = Self::client_data("webauthn.get", challenge, origin);
             let ad = self.auth_data(rp, flags, false);
@@ -287,8 +371,24 @@ pub(crate) mod tests {
     fn cbor_reads_the_shapes_webauthn_uses_and_refuses_the_rest() {
         let mut p = 0;
         let v = decode(&[0xa2, 0x01, 0x02, 0x26, 0x41, 0xff], &mut p, 0).unwrap();
-        assert_eq!((p, v), (6, Cbor::Map(vec![(Cbor::Int(1), Cbor::Int(2)), (Cbor::Int(-7), Cbor::Bytes(vec![0xff]))])));
-        for bad in [&[0x5f][..], &[0x58][..], &[0xc1, 0x01][..], &[0x9f][..], &[0x19, 0x01][..], &[0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..]] {
+        assert_eq!(
+            (p, v),
+            (
+                6,
+                Cbor::Map(vec![
+                    (Cbor::Int(1), Cbor::Int(2)),
+                    (Cbor::Int(-7), Cbor::Bytes(vec![0xff]))
+                ])
+            )
+        );
+        for bad in [
+            &[0x5f][..],
+            &[0x58][..],
+            &[0xc1, 0x01][..],
+            &[0x9f][..],
+            &[0x19, 0x01][..],
+            &[0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff][..],
+        ] {
             assert!(decode(bad, &mut 0, 0).is_err(), "{bad:?}");
         }
         // a huge declared length must not allocate or overrun
@@ -308,36 +408,100 @@ pub(crate) mod tests {
         let ch = b"0123456789abcdef0123456789abcdef";
         let (cd, att) = a.register(RP, ORIGIN, ch);
         let cred = verify_registration(RP, ORIGIN, ch, &cd, &att).unwrap();
-        assert_eq!((cred.id.clone(), cred.public_key.len(), cred.sign_count), (a.cred_id.clone(), 65, 0));
-        let bad_reg = |rp: &str, origin: &str, challenge: &[u8]| verify_registration(rp, origin, challenge, &cd, &att).unwrap_err();
+        assert_eq!(
+            (cred.id.clone(), cred.public_key.len(), cred.sign_count),
+            (a.cred_id.clone(), 65, 0)
+        );
+        let bad_reg = |rp: &str, origin: &str, challenge: &[u8]| {
+            verify_registration(rp, origin, challenge, &cd, &att).unwrap_err()
+        };
         assert_eq!(bad_reg("evil.test", ORIGIN, ch), "wrong relying party");
         assert_eq!(bad_reg(RP, "https://evil.test", ch), "wrong origin");
         assert_eq!(bad_reg(RP, ORIGIN, b"another challenge"), "wrong challenge");
-        assert!(verify_registration(RP, ORIGIN, ch, &Authenticator::client_data("webauthn.get", ch, ORIGIN), &att).is_err()); // wrong ceremony
+        assert!(
+            verify_registration(
+                RP,
+                ORIGIN,
+                ch,
+                &Authenticator::client_data("webauthn.get", ch, ORIGIN),
+                &att
+            )
+            .is_err()
+        ); // wrong ceremony
         assert!(verify_registration(RP, ORIGIN, ch, &cd, &att[..att.len() - 5]).is_err());
 
         let sign = b"fedcba9876543210fedcba9876543210";
         let (cd, ad, sig) = a.assert(RP, ORIGIN, sign);
-        assert_eq!(verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad, &sig, false).unwrap(), 1);
-        assert_eq!(verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad, &sig, true).unwrap_err(), "user verification missing"); // presence alone is not enough to sign in alone
-        let check = |rp: &str, origin: &str, challenge: &[u8], count: u32, cd: &[u8], ad: &[u8], sig: &[u8]| verify_assertion(rp, origin, challenge, &cred.public_key, count, cd, ad, sig, false).unwrap_err();
-        assert_eq!(check("evil.test", ORIGIN, sign, 0, &cd, &ad, &sig), "wrong relying party");
-        assert_eq!(check(RP, "https://evil.test", sign, 0, &cd, &ad, &sig), "wrong origin");
+        assert_eq!(
+            verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad, &sig, false).unwrap(),
+            1
+        );
+        assert_eq!(
+            verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad, &sig, true)
+                .unwrap_err(),
+            "user verification missing"
+        ); // presence alone is not enough to sign in alone
+        let check = |rp: &str,
+                     origin: &str,
+                     challenge: &[u8],
+                     count: u32,
+                     cd: &[u8],
+                     ad: &[u8],
+                     sig: &[u8]| {
+            verify_assertion(
+                rp,
+                origin,
+                challenge,
+                &cred.public_key,
+                count,
+                cd,
+                ad,
+                sig,
+                false,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            check("evil.test", ORIGIN, sign, 0, &cd, &ad, &sig),
+            "wrong relying party"
+        );
+        assert_eq!(
+            check(RP, "https://evil.test", sign, 0, &cd, &ad, &sig),
+            "wrong origin"
+        );
         assert_eq!(check(RP, ORIGIN, ch, 0, &cd, &ad, &sig), "wrong challenge");
-        assert_eq!(check(RP, ORIGIN, sign, 1, &cd, &ad, &sig), "signature counter went backwards"); // a replay of count 1 after 1 was seen
-        assert_eq!(check(RP, ORIGIN, sign, 5, &cd, &ad, &sig), "signature counter went backwards");
+        assert_eq!(
+            check(RP, ORIGIN, sign, 1, &cd, &ad, &sig),
+            "signature counter went backwards"
+        ); // a replay of count 1 after 1 was seen
+        assert_eq!(
+            check(RP, ORIGIN, sign, 5, &cd, &ad, &sig),
+            "signature counter went backwards"
+        );
         let mut tampered = ad.clone();
         tampered[32] |= 0x04; // flip a flag: the signature no longer covers it
-        assert_eq!(check(RP, ORIGIN, sign, 0, &cd, &tampered, &sig), "signature does not verify");
+        assert_eq!(
+            check(RP, ORIGIN, sign, 0, &cd, &tampered, &sig),
+            "signature does not verify"
+        );
         let mut other_client = cd.clone();
         other_client.push(b' ');
-        assert_eq!(check(RP, ORIGIN, sign, 0, &other_client, &ad, &sig), "signature does not verify");
+        assert_eq!(
+            check(RP, ORIGIN, sign, 0, &other_client, &ad, &sig),
+            "signature does not verify"
+        );
         // another authenticator's signature
         let mut b = Authenticator::new(9);
         b.count = 1;
         let (cd2, ad2, sig2) = b.assert(RP, ORIGIN, sign);
-        assert_eq!(check(RP, ORIGIN, sign, 0, &cd2, &ad2, &sig2), "signature does not verify");
-        assert_eq!(check(RP, ORIGIN, sign, 0, &cd, &ad, &sig[..sig.len() - 2]), "bad signature encoding");
+        assert_eq!(
+            check(RP, ORIGIN, sign, 0, &cd2, &ad2, &sig2),
+            "signature does not verify"
+        );
+        assert_eq!(
+            check(RP, ORIGIN, sign, 0, &cd, &ad, &sig[..sig.len() - 2]),
+            "bad signature encoding"
+        );
         // no user presence
         let mut a3 = Authenticator::new(7);
         a3.count = 1;
@@ -345,7 +509,10 @@ pub(crate) mod tests {
         let mut signed = no_up.clone();
         signed.extend_from_slice(&Sha256::digest(&cd));
         let s: Signature = a3.key.sign(&signed);
-        assert_eq!(check(RP, ORIGIN, sign, 0, &cd, &no_up, s.to_der().as_bytes()), "user presence missing");
+        assert_eq!(
+            check(RP, ORIGIN, sign, 0, &cd, &no_up, s.to_der().as_bytes()),
+            "user presence missing"
+        );
         // authenticators without a counter (always 0) are fine
         let mut a4 = Authenticator::new(7);
         a4.count = 0;
@@ -353,6 +520,20 @@ pub(crate) mod tests {
         let mut signed = ad0.clone();
         signed.extend_from_slice(&Sha256::digest(&cd));
         let s: Signature = a4.key.sign(&signed);
-        assert_eq!(verify_assertion(RP, ORIGIN, sign, &cred.public_key, 0, &cd, &ad0, s.to_der().as_bytes(), false).unwrap(), 0);
+        assert_eq!(
+            verify_assertion(
+                RP,
+                ORIGIN,
+                sign,
+                &cred.public_key,
+                0,
+                &cd,
+                &ad0,
+                s.to_der().as_bytes(),
+                false
+            )
+            .unwrap(),
+            0
+        );
     }
 }

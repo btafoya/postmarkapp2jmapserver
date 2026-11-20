@@ -27,7 +27,9 @@ pub struct Passkey {
 }
 
 fn dec(v: &Value, k: &str) -> Option<Vec<u8>> {
-    B64.decode(v[k].as_str()?).ok().filter(|b| b.len() <= webauthn::MAX_INPUT)
+    B64.decode(v[k].as_str()?)
+        .ok()
+        .filter(|b| b.len() <= webauthn::MAX_INPUT)
 }
 
 impl Store {
@@ -40,13 +42,23 @@ impl Store {
     }
 
     pub fn has_passkey(&self, acct: u32) -> Result<bool> {
-        self.read(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM passkeys WHERE account_id=?)", [acct], |r| r.get(0))?))
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM passkeys WHERE account_id=?)",
+                [acct],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     /// A fresh one-time challenge for this account and kind ("reg" or "auth"): (id to hand back with the answer, the challenge bytes).
     fn new_challenge(&self, acct: u32, kind: &str) -> Result<(String, Vec<u8>)> {
         let (id, challenge) = (crate::store::random_hex(16)?, random_bytes(32)?);
-        let keep = if acct == ANONYMOUS { MAX_ANONYMOUS_CHALLENGES } else { MAX_CHALLENGES };
+        let keep = if acct == ANONYMOUS {
+            MAX_ANONYMOUS_CHALLENGES
+        } else {
+            MAX_CHALLENGES
+        };
         self.txn(|t| {
             t.tx.execute("DELETE FROM webauthn_challenges WHERE expires<=?", [now()])?;
             t.tx.execute("INSERT INTO webauthn_challenges VALUES (?,?,?,?,?)", params![id, acct, kind, challenge, now() + CHALLENGE_TTL])?;
@@ -67,7 +79,9 @@ impl Store {
         let (cid, challenge) = self.new_challenge(acct, "reg")?;
         let exclude: Vec<Value> = self.read(|c| {
             let mut st = c.prepare("SELECT cred_id FROM passkeys WHERE account_id=?")?;
-            let rows = st.query_map([acct], |r| Ok(json!({"type": "public-key", "id": B64.encode(r.get::<_, Vec<u8>>(0)?)})))?;
+            let rows = st.query_map([acct], |r| {
+                Ok(json!({"type": "public-key", "id": B64.encode(r.get::<_, Vec<u8>>(0)?)}))
+            })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
         let handle = Sha256::digest(format!("p2j-user:{acct}"));
@@ -82,23 +96,62 @@ impl Store {
     }
 
     /// Store the passkey the browser made. Err carries a message fit to show the user.
-    pub fn passkey_register_finish(&self, acct: u32, name: &str, answer: &Value) -> std::result::Result<(), String> {
+    pub fn passkey_register_finish(
+        &self,
+        acct: u32,
+        name: &str,
+        answer: &Value,
+    ) -> std::result::Result<(), String> {
         let (rp, origin) = self.passkey_site().ok_or("the public URL is not set")?;
-        let internal = |e: Box<dyn std::error::Error + Send + Sync>| { tracing::error!("passkey: {e}"); "internal error".to_string() };
-        let challenge = self.claim_challenge(acct, answer["cid"].as_str().unwrap_or(""), "reg").map_err(internal)?.ok_or("The request expired; try again.")?;
-        let (Some(cd), Some(att)) = (dec(answer, "clientDataJSON"), dec(answer, "attestationObject")) else { return Err("The browser's answer was not understood.".into()) };
-        let cred = webauthn::verify_registration(&rp, &origin, &challenge, &cd, &att).map_err(|e| format!("The passkey was not accepted: {e}."))?;
-        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
-        let name = if name.is_empty() { "Passkey".to_string() } else { name };
+        let internal = |e: Box<dyn std::error::Error + Send + Sync>| {
+            tracing::error!("passkey: {e}");
+            "internal error".to_string()
+        };
+        let challenge = self
+            .claim_challenge(acct, answer["cid"].as_str().unwrap_or(""), "reg")
+            .map_err(internal)?
+            .ok_or("The request expired; try again.")?;
+        let (Some(cd), Some(att)) = (
+            dec(answer, "clientDataJSON"),
+            dec(answer, "attestationObject"),
+        ) else {
+            return Err("The browser's answer was not understood.".into());
+        };
+        let cred = webauthn::verify_registration(&rp, &origin, &challenge, &cd, &att)
+            .map_err(|e| format!("The passkey was not accepted: {e}."))?;
+        let name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NAME)
+            .collect();
+        let name = if name.is_empty() {
+            "Passkey".to_string()
+        } else {
+            name
+        };
         let added = self
             .txn(|t| {
-                let n: i64 = t.tx.query_row("SELECT COUNT(*) FROM passkeys WHERE account_id=?", [acct], |r| r.get(0))?;
+                let n: i64 = t.tx.query_row(
+                    "SELECT COUNT(*) FROM passkeys WHERE account_id=?",
+                    [acct],
+                    |r| r.get(0),
+                )?;
                 if n >= MAX_PASSKEYS {
-                    return Ok(Err("There are too many passkeys on this account; remove one first."));
+                    return Ok(Err(
+                        "There are too many passkeys on this account; remove one first.",
+                    ));
                 }
                 // The credential id is unique across accounts: one authenticator credential belongs to one account.
-                let k = t.tx.execute("INSERT OR IGNORE INTO passkeys VALUES (?,?,?,?,?,?)", params![acct, cred.id, cred.public_key, cred.sign_count, name, now()])?;
-                Ok(if k == 1 { Ok(()) } else { Err("That passkey is already registered.") })
+                let k = t.tx.execute(
+                    "INSERT OR IGNORE INTO passkeys VALUES (?,?,?,?,?,?)",
+                    params![acct, cred.id, cred.public_key, cred.sign_count, name, now()],
+                )?;
+                Ok(if k == 1 {
+                    Ok(())
+                } else {
+                    Err("That passkey is already registered.")
+                })
             })
             .map_err(internal)?;
         added.map_err(String::from)
@@ -106,8 +159,15 @@ impl Store {
 
     /// Remove one passkey (its id as listed). Returns whether there was one.
     pub fn passkey_delete(&self, acct: u32, id: &str) -> Result<bool> {
-        let Ok(cred) = B64.decode(id) else { return Ok(false) };
-        self.read(|c| Ok(c.execute("DELETE FROM passkeys WHERE account_id=? AND cred_id=?", params![acct, cred])? == 1))
+        let Ok(cred) = B64.decode(id) else {
+            return Ok(false);
+        };
+        self.read(|c| {
+            Ok(c.execute(
+                "DELETE FROM passkeys WHERE account_id=? AND cred_id=?",
+                params![acct, cred],
+            )? == 1)
+        })
     }
 
     /// Options for `navigator.credentials.get`, or None when the account has no passkey.
@@ -115,14 +175,18 @@ impl Store {
         let (rp, _) = self.passkey_site().ok_or("the public URL is not set")?;
         let allow: Vec<Value> = self.read(|c| {
             let mut st = c.prepare("SELECT cred_id FROM passkeys WHERE account_id=?")?;
-            let rows = st.query_map([acct], |r| Ok(json!({"type": "public-key", "id": B64.encode(r.get::<_, Vec<u8>>(0)?)})))?;
+            let rows = st.query_map([acct], |r| {
+                Ok(json!({"type": "public-key", "id": B64.encode(r.get::<_, Vec<u8>>(0)?)}))
+            })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
         if allow.is_empty() {
             return Ok(None);
         }
         let (cid, challenge) = self.new_challenge(acct, "auth")?;
-        Ok(Some(json!({"cid": cid, "publicKey": {"rpId": rp, "challenge": B64.encode(challenge), "allowCredentials": allow, "userVerification": "preferred", "timeout": 120_000}})))
+        Ok(Some(
+            json!({"cid": cid, "publicKey": {"rpId": rp, "challenge": B64.encode(challenge), "allowCredentials": allow, "userVerification": "preferred", "timeout": 120_000}}),
+        ))
     }
 
     /// Does this assertion (the JSON the page sends in place of a code) prove the account's own passkey for a challenge we issued?
@@ -130,14 +194,50 @@ impl Store {
         if payload.len() > 4 * webauthn::MAX_INPUT {
             return Ok(false);
         }
-        let Ok(v) = serde_json::from_str::<Value>(payload) else { return Ok(false) };
-        let Some((rp, origin)) = self.passkey_site() else { return Ok(false) };
+        let Ok(v) = serde_json::from_str::<Value>(payload) else {
+            return Ok(false);
+        };
+        let Some((rp, origin)) = self.passkey_site() else {
+            return Ok(false);
+        };
         // The challenge is used up first, so a wrong answer cannot be retried with the same one.
-        let Some(challenge) = self.claim_challenge(acct, v["cid"].as_str().unwrap_or(""), "auth")? else { return Ok(false) };
-        let (Some(cred), Some(cd), Some(ad), Some(sig)) = (dec(&v, "id"), dec(&v, "clientDataJSON"), dec(&v, "authenticatorData"), dec(&v, "signature")) else { return Ok(false) };
-        let row: Option<(Vec<u8>, i64)> = self.read(|c| Ok(c.query_row("SELECT public_key, sign_count FROM passkeys WHERE account_id=? AND cred_id=?", params![acct, cred], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
-        let Some((key, stored)) = row else { return Ok(false) };
-        let Ok(count) = webauthn::verify_assertion(&rp, &origin, &challenge, &key, stored as u32, &cd, &ad, &sig, false) else { return Ok(false) };
+        let Some(challenge) =
+            self.claim_challenge(acct, v["cid"].as_str().unwrap_or(""), "auth")?
+        else {
+            return Ok(false);
+        };
+        let (Some(cred), Some(cd), Some(ad), Some(sig)) = (
+            dec(&v, "id"),
+            dec(&v, "clientDataJSON"),
+            dec(&v, "authenticatorData"),
+            dec(&v, "signature"),
+        ) else {
+            return Ok(false);
+        };
+        let row: Option<(Vec<u8>, i64)> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT public_key, sign_count FROM passkeys WHERE account_id=? AND cred_id=?",
+                params![acct, cred],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        let Some((key, stored)) = row else {
+            return Ok(false);
+        };
+        let Ok(count) = webauthn::verify_assertion(
+            &rp,
+            &origin,
+            &challenge,
+            &key,
+            stored as u32,
+            &cd,
+            &ad,
+            &sig,
+            false,
+        ) else {
+            return Ok(false);
+        };
         // Only one of two racing uses of the same assertion can move the counter from the value it read.
         Ok(self.read(|c| Ok(c.execute("UPDATE passkeys SET sign_count=? WHERE account_id=? AND cred_id=? AND sign_count=?", params![count, acct, cred, stored])?))? == 1)
     }
@@ -146,31 +246,75 @@ impl Store {
     pub fn passkey_login_options(&self) -> Result<Value> {
         let (rp, _) = self.passkey_site().ok_or("the public URL is not set")?;
         let (cid, challenge) = self.new_challenge(ANONYMOUS, "login")?;
-        Ok(json!({"cid": cid, "publicKey": {"rpId": rp, "challenge": B64.encode(challenge), "allowCredentials": [], "userVerification": "required", "timeout": 120_000}}))
+        Ok(
+            json!({"cid": cid, "publicKey": {"rpId": rp, "challenge": B64.encode(challenge), "allowCredentials": [], "userVerification": "required", "timeout": 120_000}}),
+        )
     }
 
     /// The enabled account that owns the credential an assertion names (the JSON the page sends), if any.
     pub fn passkey_account(&self, payload: &str) -> Result<Option<u32>> {
-        let Some(cred) = serde_json::from_str::<Value>(payload).ok().and_then(|v| dec(&v, "id")) else { return Ok(None) };
+        let Some(cred) = serde_json::from_str::<Value>(payload)
+            .ok()
+            .and_then(|v| dec(&v, "id"))
+        else {
+            return Ok(None);
+        };
         self.read(|c| Ok(c.query_row("SELECT p.account_id FROM passkeys p JOIN accounts a ON a.id=p.account_id WHERE p.cred_id=? AND a.enabled=1", [cred], |r| r.get(0)).optional()?))
     }
 
     /// Does this assertion prove the passkey of `acct` (from `passkey_account`) for a sign-in challenge we issued? The authenticator must have verified the user:
     /// a passkey that replaces the password is only as good as its PIN or biometric.
     pub fn passkey_login(&self, acct: u32, payload: &str) -> Result<bool> {
-        let Ok(v) = serde_json::from_str::<Value>(payload) else { return Ok(false) };
-        let Some((rp, origin)) = self.passkey_site() else { return Ok(false) };
-        let Some(challenge) = self.claim_challenge(ANONYMOUS, v["cid"].as_str().unwrap_or(""), "login")? else { return Ok(false) };
-        let (Some(cred), Some(cd), Some(ad), Some(sig)) = (dec(&v, "id"), dec(&v, "clientDataJSON"), dec(&v, "authenticatorData"), dec(&v, "signature")) else { return Ok(false) };
-        let row: Option<(Vec<u8>, i64)> = self.read(|c| Ok(c.query_row("SELECT public_key, sign_count FROM passkeys WHERE account_id=? AND cred_id=?", params![acct, cred], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
-        let Some((key, stored)) = row else { return Ok(false) };
-        let Ok(count) = webauthn::verify_assertion(&rp, &origin, &challenge, &key, stored as u32, &cd, &ad, &sig, true) else { return Ok(false) };
+        let Ok(v) = serde_json::from_str::<Value>(payload) else {
+            return Ok(false);
+        };
+        let Some((rp, origin)) = self.passkey_site() else {
+            return Ok(false);
+        };
+        let Some(challenge) =
+            self.claim_challenge(ANONYMOUS, v["cid"].as_str().unwrap_or(""), "login")?
+        else {
+            return Ok(false);
+        };
+        let (Some(cred), Some(cd), Some(ad), Some(sig)) = (
+            dec(&v, "id"),
+            dec(&v, "clientDataJSON"),
+            dec(&v, "authenticatorData"),
+            dec(&v, "signature"),
+        ) else {
+            return Ok(false);
+        };
+        let row: Option<(Vec<u8>, i64)> = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT public_key, sign_count FROM passkeys WHERE account_id=? AND cred_id=?",
+                params![acct, cred],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })?;
+        let Some((key, stored)) = row else {
+            return Ok(false);
+        };
+        let Ok(count) = webauthn::verify_assertion(
+            &rp,
+            &origin,
+            &challenge,
+            &key,
+            stored as u32,
+            &cd,
+            &ad,
+            &sig,
+            true,
+        ) else {
+            return Ok(false);
+        };
         Ok(self.read(|c| Ok(c.execute("UPDATE passkeys SET sign_count=? WHERE account_id=? AND cred_id=? AND sign_count=?", params![count, acct, cred, stored])?))? == 1)
     }
 
     /// Lost authenticators: turn off every second factor of the account (operator action).
     pub fn two_factor_reset(&self, acct: u32) -> Result<()> {
         self.totp_disable(acct)?;
-        self.read(|c| Ok(c.execute("DELETE FROM passkeys WHERE account_id=?", [acct])?)).map(|_| ())
+        self.read(|c| Ok(c.execute("DELETE FROM passkeys WHERE account_id=?", [acct])?))
+            .map(|_| ())
     }
 }

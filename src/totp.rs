@@ -40,7 +40,11 @@ pub fn base32(b: &[u8]) -> String {
 
 /// `otpauth://` URI for the manual-entry page (ponytail: no QR image; add a QR crate if typing 32 characters annoys).
 pub fn uri(email: &str, secret: &[u8]) -> String {
-    format!("otpauth://totp/postmark2jmap:{}?secret={}&issuer=postmark2jmap", crate::oauth::pct(email), base32(secret))
+    format!(
+        "otpauth://totp/postmark2jmap:{}?secret={}&issuer=postmark2jmap",
+        crate::oauth::pct(email),
+        base32(secret)
+    )
 }
 
 fn normalize(code: &str) -> String {
@@ -50,25 +54,51 @@ fn normalize(code: &str) -> String {
 impl Store {
     /// (secret, enabled). A secret that is not enabled is a pending enrolment.
     pub fn totp_state(&self, acct: u32) -> Result<(Option<Vec<u8>>, bool)> {
-        self.read(|c| Ok(c.query_row("SELECT totp_secret, totp_on FROM accounts WHERE id=?", [acct], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or((None, false))))
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT totp_secret, totp_on FROM accounts WHERE id=?",
+                [acct],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, false)))
+        })
     }
 
     /// Start (or restart) an enrolment. Does nothing to an account that already has 2FA on.
     pub fn totp_begin(&self, acct: u32) -> Result<()> {
         let secret = random_bytes(20)?;
-        self.read(|c| Ok(c.execute("UPDATE accounts SET totp_secret=?, totp_last=0 WHERE id=? AND totp_on=0", params![secret, acct])?)).map(|_| ())
+        self.read(|c| {
+            Ok(c.execute(
+                "UPDATE accounts SET totp_secret=?, totp_last=0 WHERE id=? AND totp_on=0",
+                params![secret, acct],
+            )?)
+        })
+        .map(|_| ())
     }
 
     /// Turn 2FA on if `code` matches the pending secret; returns the 8 recovery codes, shown once.
     pub fn totp_confirm(&self, acct: u32, code: &str, t: i64) -> Result<Option<Vec<String>>> {
-        let (Some(secret), false) = self.totp_state(acct)? else { return Ok(None) };
-        let Some(step) = matching_step(&secret, t, code.trim()) else { return Ok(None) };
-        let codes = (0..8).map(|_| random_hex(5).map(|h| format!("{}-{}", &h[..5], &h[5..]))).collect::<Result<Vec<_>>>()?;
+        let (Some(secret), false) = self.totp_state(acct)? else {
+            return Ok(None);
+        };
+        let Some(step) = matching_step(&secret, t, code.trim()) else {
+            return Ok(None);
+        };
+        let codes = (0..8)
+            .map(|_| random_hex(5).map(|h| format!("{}-{}", &h[..5], &h[5..])))
+            .collect::<Result<Vec<_>>>()?;
         self.txn(|c| {
-            c.tx.execute("UPDATE accounts SET totp_on=1, totp_last=? WHERE id=?", params![step, acct])?;
+            c.tx.execute(
+                "UPDATE accounts SET totp_on=1, totp_last=? WHERE id=?",
+                params![step, acct],
+            )?;
             c.tx.execute("DELETE FROM recovery_codes WHERE account_id=?", [acct])?;
             for k in &codes {
-                c.tx.execute("INSERT INTO recovery_codes VALUES (?,?)", params![hash(&[&normalize(k)]), acct])?;
+                c.tx.execute(
+                    "INSERT INTO recovery_codes VALUES (?,?)",
+                    params![hash(&[&normalize(k)]), acct],
+                )?;
             }
             Ok(())
         })?;
@@ -77,7 +107,10 @@ impl Store {
 
     pub fn totp_disable(&self, acct: u32) -> Result<()> {
         self.txn(|c| {
-            c.tx.execute("UPDATE accounts SET totp_secret=NULL, totp_on=0, totp_last=0 WHERE id=?", [acct])?;
+            c.tx.execute(
+                "UPDATE accounts SET totp_secret=NULL, totp_on=0, totp_last=0 WHERE id=?",
+                [acct],
+            )?;
             c.tx.execute("DELETE FROM recovery_codes WHERE account_id=?", [acct])?;
             Ok(())
         })
@@ -85,14 +118,28 @@ impl Store {
 
     /// An authenticator code (each step usable once) or an unused recovery code (burned on use).
     pub fn totp_check(&self, acct: u32, code: &str, t: i64) -> Result<bool> {
-        let (Some(secret), true) = self.totp_state(acct)? else { return Ok(false) };
+        let (Some(secret), true) = self.totp_state(acct)? else {
+            return Ok(false);
+        };
         let code = code.trim();
         if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
-            let Some(step) = matching_step(&secret, t, code) else { return Ok(false) };
+            let Some(step) = matching_step(&secret, t, code) else {
+                return Ok(false);
+            };
             // Only a newer step wins the update, so a replayed code (or a race) fails.
-            return self.read(|c| Ok(c.execute("UPDATE accounts SET totp_last=? WHERE id=? AND totp_last<?", params![step, acct, step])? == 1));
+            return self.read(|c| {
+                Ok(c.execute(
+                    "UPDATE accounts SET totp_last=? WHERE id=? AND totp_last<?",
+                    params![step, acct, step],
+                )? == 1)
+            });
         }
-        self.read(|c| Ok(c.execute("DELETE FROM recovery_codes WHERE hash=? AND account_id=?", params![hash(&[&normalize(code)]), acct])? == 1))
+        self.read(|c| {
+            Ok(c.execute(
+                "DELETE FROM recovery_codes WHERE hash=? AND account_id=?",
+                params![hash(&[&normalize(code)]), acct],
+            )? == 1)
+        })
     }
 
     /// Superadmins must enrol before the UI or an OAuth sign-in lets them do anything.

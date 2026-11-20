@@ -45,7 +45,12 @@ pub struct Delivery<'a> {
 fn addrs(a: Option<mail_parser::AddressList>) -> Vec<Addr> {
     a.map(|a| {
         a.mailboxes()
-            .filter_map(|x| Some(Addr { name: x.name().map(Into::into), email: x.address()?.into() }))
+            .filter_map(|x| {
+                Some(Addr {
+                    name: x.name().map(Into::into),
+                    email: x.address()?.into(),
+                })
+            })
             .collect()
     })
     .unwrap_or_default()
@@ -64,13 +69,21 @@ pub fn search_fields(msg: &mail_parser::Message) -> (String, String) {
         }
         body.truncate(end);
     }
-    let people = [msg.from(), msg.to(), msg.cc()].into_iter().flat_map(addrs).map(|a| format!("{} {}", a.name.unwrap_or_default(), a.email)).collect::<Vec<_>>().join(" ");
+    let people = [msg.from(), msg.to(), msg.cc()]
+        .into_iter()
+        .flat_map(addrs)
+        .map(|a| format!("{} {}", a.name.unwrap_or_default(), a.email))
+        .collect::<Vec<_>>()
+        .join(" ");
     (body, people)
 }
 
 /// The searchable body text of a stored message.
 pub fn body_text(raw: &[u8]) -> String {
-    MessageParser::default().parse(raw).map(|m| search_fields(&m).0).unwrap_or_default()
+    MessageParser::default()
+        .parse(raw)
+        .map(|m| search_fields(&m).0)
+        .unwrap_or_default()
 }
 
 fn j(v: &[Addr]) -> String {
@@ -79,7 +92,9 @@ fn j(v: &[Addr]) -> String {
 
 /// Store one message. Returns None when `dedupe` was already seen.
 pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
-    let msg = MessageParser::default().parse(d.raw).ok_or("unparseable message")?;
+    let msg = MessageParser::default()
+        .parse(d.raw)
+        .ok_or("unparseable message")?;
     let blob_id = store.put_blob(d.raw)?; // durable before any row names it
 
     // Thread: first known Message-ID among our own, In-Reply-To and References.
@@ -93,22 +108,32 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
     let from = j(&addrs(msg.from()));
     let to = j(&addrs(msg.to()));
     let cc = j(&addrs(msg.cc()));
-    let preview = msg.body_preview(256).map(|p| p.trim().to_string()).unwrap_or_default();
+    let preview = msg
+        .body_preview(256)
+        .map(|p| p.trim().to_string())
+        .unwrap_or_default();
     let has_attachment = msg.attachments().len() > 0;
     let (body, people) = search_fields(&msg);
 
     store.txn(|t| {
         if let Some(k) = &d.dedupe {
-            if t.tx.execute("INSERT OR IGNORE INTO dedupe VALUES (?,?)", params![k, d.received_at])? == 0 {
+            if t.tx.execute(
+                "INSERT OR IGNORE INTO dedupe VALUES (?,?)",
+                params![k, d.received_at],
+            )? == 0
+            {
                 return Ok(None);
             }
         }
         let id = t.next_id(d.acct, TY_EMAIL)?;
         let mut thread = None;
         for h in &ref_hashes {
-            thread = t
-                .tx
-                .query_row("SELECT thread_id FROM msgids WHERE account_id=? AND hash=?", params![d.acct, h], |r| r.get::<_, i64>(0))
+            thread =
+                t.tx.query_row(
+                    "SELECT thread_id FROM msgids WHERE account_id=? AND hash=?",
+                    params![d.acct, h],
+                    |r| r.get::<_, i64>(0),
+                )
                 .optional()?;
             if thread.is_some() {
                 break;
@@ -119,32 +144,75 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
             None => (t.next_id(d.acct, TY_THREAD)?, true),
         };
         for h in &ref_hashes {
-            t.tx.execute("INSERT OR IGNORE INTO msgids VALUES (?,?,?)", params![d.acct, h, thread_id as i64])?;
+            t.tx.execute(
+                "INSERT OR IGNORE INTO msgids VALUES (?,?,?)",
+                params![d.acct, h, thread_id as i64],
+            )?;
         }
-        t.change(d.acct, TY_THREAD, thread_id, if new_thread { Kind::Created } else { Kind::Updated });
+        t.change(
+            d.acct,
+            TY_THREAD,
+            thread_id,
+            if new_thread {
+                Kind::Created
+            } else {
+                Kind::Updated
+            },
+        );
 
         t.tx.execute(
             "INSERT INTO emails VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
-                d.acct, id as i64, blob_id, thread_id as i64, d.received_at, d.raw.len() as i64, msg.message_id(),
-                msg.subject().unwrap_or_default(), from, to, cc, preview, has_attachment, d.spam_score
+                d.acct,
+                id as i64,
+                blob_id,
+                thread_id as i64,
+                d.received_at,
+                d.raw.len() as i64,
+                msg.message_id(),
+                msg.subject().unwrap_or_default(),
+                from,
+                to,
+                cc,
+                preview,
+                has_attachment,
+                d.spam_score
             ],
         )?;
         let rowid = t.tx.last_insert_rowid();
-        t.tx.execute("INSERT INTO email_fts(rowid, acct, subject, body, addrs) VALUES (?,?,?,?,?)", params![rowid, format!("a{}", d.acct), msg.subject().unwrap_or_default(), body, people])?;
+        t.tx.execute(
+            "INSERT INTO email_fts(rowid, acct, subject, body, addrs) VALUES (?,?,?,?,?)",
+            params![
+                rowid,
+                format!("a{}", d.acct),
+                msg.subject().unwrap_or_default(),
+                body,
+                people
+            ],
+        )?;
         let mut notify = false;
         for m in &d.mailbox_ids {
-            t.tx.execute("INSERT OR IGNORE INTO email_mailboxes VALUES (?,?,?,?)", params![d.acct, *m as i64, d.received_at, id as i64])?;
+            t.tx.execute(
+                "INSERT OR IGNORE INTO email_mailboxes VALUES (?,?,?,?)",
+                params![d.acct, *m as i64, d.received_at, id as i64],
+            )?;
             t.change(d.acct, TY_MAILBOX, *m, Kind::Updated); // counts changed
             // The inbox and the user's own folders announce new mail; Junk, Quarantine, Trash, Drafts and Sent never do.
-            let role: Option<String> = t.tx.query_row("SELECT role FROM mailboxes WHERE account_id=? AND id=?", params![d.acct, *m as i64], |r| r.get(0))?;
+            let role: Option<String> = t.tx.query_row(
+                "SELECT role FROM mailboxes WHERE account_id=? AND id=?",
+                params![d.acct, *m as i64],
+                |r| r.get(0),
+            )?;
             notify |= role.is_none() || role.as_deref() == Some("inbox");
         }
         if d.new_mail && notify {
             t.change(d.acct, TY_DELIVERY, id, Kind::Created);
         }
         for k in &d.keywords {
-            t.tx.execute("INSERT OR IGNORE INTO email_keywords VALUES (?,?,?)", params![d.acct, id as i64, k])?;
+            t.tx.execute(
+                "INSERT OR IGNORE INTO email_keywords VALUES (?,?,?)",
+                params![d.acct, id as i64, k],
+            )?;
         }
         t.change(d.acct, TY_EMAIL, id, Kind::Created);
         Ok(Some(id))
@@ -155,17 +223,25 @@ impl Store {
     /// Rebuild the full-text index from the stored messages (after an upgrade from before it existed, or if it is lost).
     /// Returns how many messages were indexed. Safe to run while the server is up: it works in small transactions.
     pub fn reindex_search(&self) -> Result<usize> {
-        self.txn(|t| Ok(t.tx.execute("INSERT INTO email_fts(email_fts) VALUES('delete-all')", [])?))?;
+        self.txn(|t| {
+            Ok(t.tx.execute("INSERT INTO email_fts(email_fts) VALUES('delete-all')", [])?)
+        })?;
         let (mut last, mut n) = (0i64, 0);
         loop {
             let batch: Vec<(i64, u32, String)> = self.read(|c| {
                 let mut s = c.prepare("SELECT rowid, account_id, blob_id FROM emails WHERE rowid>? ORDER BY rowid LIMIT 200")?;
                 Ok(s.query_map([last], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?)
             })?;
-            let Some(&(end, _, _)) = batch.last() else { return Ok(n) };
+            let Some(&(end, _, _)) = batch.last() else {
+                return Ok(n);
+            };
             for (rowid, acct, blob) in batch {
-                let Some(bytes) = self.blob(&blob)? else { continue };
-                let Some(msg) = MessageParser::default().parse(&bytes) else { continue };
+                let Some(bytes) = self.blob(&blob)? else {
+                    continue;
+                };
+                let Some(msg) = MessageParser::default().parse(&bytes) else {
+                    continue;
+                };
                 let (body, people) = search_fields(&msg);
                 self.txn(|t| {
                     // A delivery that raced us may have indexed this row already.
@@ -181,11 +257,23 @@ impl Store {
 
     /// Was a message with this dedupe key already stored?
     pub fn delivered(&self, key: &[u8]) -> Result<bool> {
-        self.read(|c| Ok(c.query_row("SELECT 1 FROM dedupe WHERE key=?", [key], |_| Ok(())).optional()?.is_some()))
+        self.read(|c| {
+            Ok(
+                c.query_row("SELECT 1 FROM dedupe WHERE key=?", [key], |_| Ok(()))
+                    .optional()?
+                    .is_some(),
+            )
+        })
     }
 
     /// Per-domain thresholds on X-Spam-Score; None turns a tier off. Quarantined mail is purged after `days`.
-    pub fn set_spam(&self, domain: &str, junk: Option<f64>, discard: Option<f64>, days: i64) -> Result<()> {
+    pub fn set_spam(
+        &self,
+        domain: &str,
+        junk: Option<f64>,
+        discard: Option<f64>,
+        days: i64,
+    ) -> Result<()> {
         let id = self.domain_id(domain)?.ok_or("no such domain")?;
         self.read(|c| {
             Ok(c.execute(
@@ -198,8 +286,14 @@ impl Store {
     }
 
     /// Mailbox (role, name) a message with `score` belongs in: score >= discard is quarantined, >= junk is junk.
-    pub fn spam_target(&self, acct: u32, score: Option<f64>) -> Result<(&'static str, &'static str)> {
-        let Some(s) = score else { return Ok(("inbox", "Inbox")) };
+    pub fn spam_target(
+        &self,
+        acct: u32,
+        score: Option<f64>,
+    ) -> Result<(&'static str, &'static str)> {
+        let Some(s) = score else {
+            return Ok(("inbox", "Inbox"));
+        };
         let (junk, discard): (Option<f64>, Option<f64>) = self.read(|c| {
             Ok(c.query_row(
                 "SELECT junk, discard FROM spam_settings WHERE domain_id=(SELECT domain_id FROM accounts WHERE id=?)",
@@ -221,11 +315,21 @@ impl Store {
     /// Id of the account's mailbox with `role`, created on first use (Quarantine is not made with the account).
     pub fn mailbox_id_or_create(&self, acct: u32, role: &str, name: &str) -> Result<u64> {
         self.txn(|t| {
-            if let Some(id) = t.tx.query_row("SELECT id FROM mailboxes WHERE account_id=? AND role=?", params![acct, role], |r| r.get::<_, i64>(0)).optional()? {
+            if let Some(id) =
+                t.tx.query_row(
+                    "SELECT id FROM mailboxes WHERE account_id=? AND role=?",
+                    params![acct, role],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
                 return Ok(id as u64);
             }
             let id = t.next_id(acct, TY_MAILBOX)?;
-            t.tx.execute("INSERT INTO mailboxes VALUES (?,?,?,?)", params![acct, id as i64, name, role])?;
+            t.tx.execute(
+                "INSERT INTO mailboxes VALUES (?,?,?,?)",
+                params![acct, id as i64, name, role],
+            )?;
             t.change(acct, TY_MAILBOX, id, Kind::Created);
             Ok(id)
         })
@@ -301,10 +405,16 @@ pub fn email_tx(c: &rusqlite::Connection, acct: u32, id: u64) -> Result<Option<E
             )
             .optional()?;
         let Some(mut m) = row else { return Ok(None) };
-        let mut s = c.prepare("SELECT mailbox_id FROM email_mailboxes WHERE account_id=? AND email_id=?")?;
-        m.mailbox_ids = s.query_map(params![acct, id as i64], |r| Ok(r.get::<_, i64>(0)? as u64))?.collect::<std::result::Result<_, _>>()?;
-        let mut s = c.prepare("SELECT keyword FROM email_keywords WHERE account_id=? AND email_id=?")?;
-        m.keywords = s.query_map(params![acct, id as i64], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        let mut s =
+            c.prepare("SELECT mailbox_id FROM email_mailboxes WHERE account_id=? AND email_id=?")?;
+        m.mailbox_ids = s
+            .query_map(params![acct, id as i64], |r| Ok(r.get::<_, i64>(0)? as u64))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut s =
+            c.prepare("SELECT keyword FROM email_keywords WHERE account_id=? AND email_id=?")?;
+        m.keywords = s
+            .query_map(params![acct, id as i64], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
         Ok(Some(m))
     }
 }

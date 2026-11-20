@@ -6,27 +6,27 @@ mod directory;
 mod doctor;
 mod filenode;
 mod filter;
-mod itip;
 mod icsparse;
 mod init;
 mod install;
+mod itip;
 mod jmap;
-mod jmap_events;
 mod jmap_account;
-mod jmap_sieve;
+mod jmap_events;
 mod jmap_mail;
 mod jmap_mailbox;
+mod jmap_sieve;
 mod mail;
+mod mbox;
 mod oauth;
+mod outbound;
+mod passkeys;
 mod pm_admin;
 mod push;
-mod passkeys;
 mod recovery;
-mod mbox;
-mod sharing;
 mod reminders;
-mod outbound;
 mod secrets;
+mod sharing;
 mod store;
 mod totp;
 mod ui;
@@ -61,19 +61,30 @@ async fn run() -> store::Result<()> {
     if args.first().map(String::as_str) == Some("doctor") {
         std::process::exit(doctor::cli(&args[1..]).await?);
     }
-    let store = Arc::new(store::Store::open(Path::new(&env::var("P2J_DATA").unwrap_or_else(|_| "data".into())))?);
+    let store = Arc::new(store::Store::open(Path::new(
+        &env::var("P2J_DATA").unwrap_or_else(|_| "data".into()),
+    ))?);
     // Calendar replies, updates and cancellations that arrive by mail change events only if the sender's own domain signed the message (DKIM).
     // "off" accepts them from any sender, which lets anyone forge an attendee's answer or an organizer's change: use it only if your senders cannot sign.
     if env::var("P2J_IMIP_AUTH").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
-        tracing::warn!("P2J_IMIP_AUTH=off: scheduling mail is accepted without checking who sent it");
+        tracing::warn!(
+            "P2J_IMIP_AUTH=off: scheduling mail is accepted without checking who sent it"
+        );
         store.set_imip_auth(false);
     }
     // How long a message the user deleted can still be restored (days; 0 = deleted is deleted).
     if let Ok(d) = env::var("P2J_RECOVERY_DAYS") {
-        store.set_recovery_days(d.parse::<u64>().map_err(|_| "P2J_RECOVERY_DAYS must be a whole number of days")?);
+        store.set_recovery_days(
+            d.parse::<u64>()
+                .map_err(|_| "P2J_RECOVERY_DAYS must be a whole number of days")?,
+        );
     }
     if let Ok(mb) = env::var("P2J_MIN_FREE_MB") {
-        store.set_min_free(mb.parse::<u64>().map_err(|_| "P2J_MIN_FREE_MB must be a whole number")? << 20);
+        store.set_min_free(
+            mb.parse::<u64>()
+                .map_err(|_| "P2J_MIN_FREE_MB must be a whole number")?
+                << 20,
+        );
     }
     match (args.first().map(String::as_str), args.get(1)) {
         (Some("account"), Some(email)) => println!("created account {} (id {})", email, store.create_account(email)?),
@@ -252,14 +263,20 @@ async fn run() -> store::Result<()> {
 /// Ctrl-C, or SIGTERM which is what systemd sends on stop.
 // ponytail: the WAL is not checkpointed on exit; SQLite replays it at the next open, so nothing acknowledged is lost.
 async fn shutdown_signal() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
     tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
 }
 
 /// Tell systemd (`Type=notify`) the listener is up. A no-op outside systemd.
 fn notify_ready() {
-    use std::os::{linux::net::SocketAddrExt, unix::net::{SocketAddr, UnixDatagram}};
-    let Ok(path) = env::var("NOTIFY_SOCKET") else { return };
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixDatagram},
+    };
+    let Ok(path) = env::var("NOTIFY_SOCKET") else {
+        return;
+    };
     let addr = match path.strip_prefix('@') {
         Some(name) => SocketAddr::from_abstract_name(name),
         None => SocketAddr::from_pathname(&path),
@@ -275,10 +292,21 @@ fn notify_ready() {
 }
 
 /// One line per request: method, path (no query: it can carry OAuth codes), status, milliseconds.
-async fn access_log(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let (m, p, t) = (req.method().clone(), req.uri().path().to_string(), std::time::Instant::now());
+async fn access_log(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let (m, p, t) = (
+        req.method().clone(),
+        req.uri().path().to_string(),
+        std::time::Instant::now(),
+    );
     let res = next.run(req).await;
-    tracing::info!("{m} {p} {} {}ms", res.status().as_u16(), t.elapsed().as_millis());
+    tracing::info!(
+        "{m} {p} {} {}ms",
+        res.status().as_u16(),
+        t.elapsed().as_millis()
+    );
     res
 }
 

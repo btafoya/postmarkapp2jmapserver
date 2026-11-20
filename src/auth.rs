@@ -13,12 +13,16 @@ use std::{
 
 pub fn hash_password(pw: &str) -> Result<String> {
     let salt = random_bytes(16)?;
-    let h: PasswordHash = Argon2::default().hash_password_with_salt(pw.as_bytes(), &salt).map_err(|e| e.to_string())?;
+    let h: PasswordHash = Argon2::default()
+        .hash_password_with_salt(pw.as_bytes(), &salt)
+        .map_err(|e| e.to_string())?;
     Ok(h.to_string())
 }
 
 pub fn verify_password(pw: &str, stored: &str) -> bool {
-    stored.parse::<PasswordHash>().is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+    stored
+        .parse::<PasswordHash>()
+        .is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
 }
 
 /// A real hash to verify against when the account does not exist, so unknown and known emails cost the same.
@@ -30,8 +34,17 @@ fn dummy_hash() -> &'static str {
 impl Store {
     pub fn set_password(&self, email: &str, pw: &str) -> Result<()> {
         let h = hash_password(pw)?;
-        let n = self.read(|c| Ok(c.execute("UPDATE accounts SET password_hash=? WHERE email=?", params![h, email.to_lowercase()])?))?;
-        if n == 0 { Err("no such account".into()) } else { Ok(()) }
+        let n = self.read(|c| {
+            Ok(c.execute(
+                "UPDATE accounts SET password_hash=? WHERE email=?",
+                params![h, email.to_lowercase()],
+            )?)
+        })?;
+        if n == 0 {
+            Err("no such account".into())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -57,7 +70,12 @@ pub struct Limiter {
 
 impl Default for Limiter {
     fn default() -> Self {
-        Limiter { tries: Default::default(), hashing: Default::default(), secret: random_bytes(32).expect("os randomness"), verified: Default::default() }
+        Limiter {
+            tries: Default::default(),
+            hashing: Default::default(),
+            secret: random_bytes(32).expect("os randomness"),
+            verified: Default::default(),
+        }
     }
 }
 
@@ -89,23 +107,45 @@ impl Limiter {
     /// Forget every remembered login. Called when a password changes or an account is disabled, so the old
     /// credentials stop working at once instead of after the cache expires.
     pub fn forget_verified(&self) {
-        self.verified.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     pub fn clear(&self, key: &str) {
-        self.tries.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.tries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
     /// Give back a reserved attempt that was never evaluated (server busy).
     fn refund(&self, key: &str) {
-        if let Some(e) = self.tries.lock().unwrap_or_else(|e| e.into_inner()).get_mut(key) {
+        if let Some(e) = self
+            .tries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
             e.0 = e.0.saturating_sub(1);
         }
     }
     fn cache_key(&self, email: &str, pw: &str) -> Vec<u8> {
         use sha2::{Digest, Sha256};
-        Sha256::new().chain_update(&self.secret).chain_update((email.len() as u64).to_be_bytes()).chain_update(email).chain_update(pw).finalize().to_vec()
+        Sha256::new()
+            .chain_update(&self.secret)
+            .chain_update((email.len() as u64).to_be_bytes())
+            .chain_update(email)
+            .chain_update(pw)
+            .finalize()
+            .to_vec()
     }
     fn cached(&self, k: &[u8], t: i64) -> Option<u32> {
-        self.verified.lock().unwrap_or_else(|e| e.into_inner()).get(k).filter(|(_, exp)| *exp > t).map(|(id, _)| *id)
+        self.verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(k)
+            .filter(|(_, exp)| *exp > t)
+            .map(|(id, _)| *id)
     }
     fn remember(&self, k: Vec<u8>, id: u32, t: i64) {
         let mut m = self.verified.lock().unwrap_or_else(|e| e.into_inner());
@@ -145,7 +185,14 @@ pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Logi
         lim.refund(&key);
         return Ok(Login::Busy);
     };
-    let row: Option<(u32, Option<String>)> = store.read(|c| Ok(c.query_row("SELECT id, password_hash FROM accounts WHERE email=? AND enabled=1", [&key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
+    let row: Option<(u32, Option<String>)> = store.read(|c| {
+        Ok(c.query_row(
+            "SELECT id, password_hash FROM accounts WHERE email=? AND enabled=1",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+    })?;
     let (id, stored) = match &row {
         Some((id, Some(h))) => (Some(*id), h.as_str()),
         _ => (None, dummy_hash()),
@@ -186,7 +233,9 @@ pub fn login_2fa(store: &Store, lim: &Limiter, email: &str, pw: &str, code: &str
 
 /// Sign in with a passkey alone (user-verified, discoverable): the credential names the account. Attempts are counted per account, like authenticator codes.
 pub fn login_with_passkey(store: &Store, lim: &Limiter, payload: &str) -> Result<Login> {
-    let Some(acct) = store.passkey_account(payload)? else { return Ok(Login::Invalid) };
+    let Some(acct) = store.passkey_account(payload)? else {
+        return Ok(Login::Invalid);
+    };
     let (key, t) = (format!("2fa:{acct}"), now());
     if let Err(wait) = lim.begin(&key, t) {
         return Ok(Login::Locked(wait));
@@ -226,7 +275,12 @@ fn scope_allows(scope: &str, need: Need) -> bool {
 
 /// Account for an `Authorization` header: Bearer (api or OAuth access token) or Basic (email and password).
 /// A console account (username login, web UI only) is refused here, so no token or password of it reaches JMAP or userinfo.
-pub fn authenticate_header(store: &Store, lim: &Limiter, header: Option<&str>, need: Need) -> std::result::Result<u32, AuthFail> {
+pub fn authenticate_header(
+    store: &Store,
+    lim: &Limiter,
+    header: Option<&str>,
+    need: Need,
+) -> std::result::Result<u32, AuthFail> {
     let acct = authenticate_credentials(store, lim, header, need)?;
     if store.is_console(acct).map_err(|_| AuthFail::Internal)? {
         return Err(AuthFail::No);
@@ -234,7 +288,12 @@ pub fn authenticate_header(store: &Store, lim: &Limiter, header: Option<&str>, n
     Ok(acct)
 }
 
-fn authenticate_credentials(store: &Store, lim: &Limiter, header: Option<&str>, need: Need) -> std::result::Result<u32, AuthFail> {
+fn authenticate_credentials(
+    store: &Store,
+    lim: &Limiter,
+    header: Option<&str>,
+    need: Need,
+) -> std::result::Result<u32, AuthFail> {
     let (scheme, cred) = header.and_then(|h| h.split_once(' ')).ok_or(AuthFail::No)?;
     let cred = cred.trim();
     if scheme.eq_ignore_ascii_case("bearer") {
@@ -250,15 +309,26 @@ fn authenticate_credentials(store: &Store, lim: &Limiter, header: Option<&str>, 
             .map_err(|_| AuthFail::Internal)?;
         return match row {
             None => Err(AuthFail::No),
-            Some((acct, kind, scope)) if kind == "api" || scope_allows(scope.as_deref().unwrap_or(""), need) => Ok(acct),
+            Some((acct, kind, scope))
+                if kind == "api" || scope_allows(scope.as_deref().unwrap_or(""), need) =>
+            {
+                Ok(acct)
+            }
             Some(_) => Err(AuthFail::Scope),
         };
     }
     if scheme.eq_ignore_ascii_case("basic") {
-        let raw = String::from_utf8(B64.decode(cred).map_err(|_| AuthFail::No)?).map_err(|_| AuthFail::No)?;
+        let raw = String::from_utf8(B64.decode(cred).map_err(|_| AuthFail::No)?)
+            .map_err(|_| AuthFail::No)?;
         let (user, pw) = raw.split_once(':').ok_or(AuthFail::No)?;
         return match login(store, lim, user, pw).map_err(|_| AuthFail::Internal)? {
-            Login::Ok(id) => if store.basic_refused(id).map_err(|_| AuthFail::Internal)? { Err(AuthFail::No) } else { Ok(id) },
+            Login::Ok(id) => {
+                if store.basic_refused(id).map_err(|_| AuthFail::Internal)? {
+                    Err(AuthFail::No)
+                } else {
+                    Ok(id)
+                }
+            }
             Login::Invalid => Err(AuthFail::No),
             Login::Locked(w) => Err(AuthFail::Locked(w)),
             Login::Busy => Err(AuthFail::Busy),
@@ -277,30 +347,58 @@ mod tests {
         let s = Store::open(dir.path()).unwrap();
         let a = s.create_account("Ann@Example.com").unwrap();
         let lim = Limiter::default();
-        assert_eq!(login(&s, &lim, "ann@example.com", "x").unwrap(), Login::Invalid); // no password set yet
+        assert_eq!(
+            login(&s, &lim, "ann@example.com", "x").unwrap(),
+            Login::Invalid
+        ); // no password set yet
         s.set_password("ann@example.com", "correct horse").unwrap();
         assert!(s.set_password("nobody@example.com", "x").is_err());
-        let h: String = s.read(|c| Ok(c.query_row("SELECT password_hash FROM accounts WHERE id=?", [a], |r| r.get(0))?)).unwrap();
+        let h: String = s
+            .read(|c| {
+                Ok(
+                    c.query_row("SELECT password_hash FROM accounts WHERE id=?", [a], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
         assert!(h.starts_with("$argon2id$") && !h.contains("correct horse"));
-        assert_eq!(login(&s, &lim, " ANN@example.com ", "correct horse").unwrap(), Login::Ok(a));
-        assert_eq!(login(&s, &lim, "ann@example.com", "wrong").unwrap(), Login::Invalid);
-        assert_eq!(login(&s, &lim, "ghost@example.com", "wrong").unwrap(), Login::Invalid);
+        assert_eq!(
+            login(&s, &lim, " ANN@example.com ", "correct horse").unwrap(),
+            Login::Ok(a)
+        );
+        assert_eq!(
+            login(&s, &lim, "ann@example.com", "wrong").unwrap(),
+            Login::Invalid
+        );
+        assert_eq!(
+            login(&s, &lim, "ghost@example.com", "wrong").unwrap(),
+            Login::Invalid
+        );
         // ten failures lock an account with no verified login: even the right password is refused until the window passes
         s.create_account("cat@example.com").unwrap();
         s.set_password("cat@example.com", "tr0ub4dor&3").unwrap();
         for _ in 0..MAX_FAILS {
             login(&s, &lim, "cat@example.com", "wrong").unwrap();
         }
-        assert!(matches!(login(&s, &lim, "cat@example.com", "tr0ub4dor&3").unwrap(), Login::Locked(w) if w > 0 && w <= WINDOW));
+        assert!(
+            matches!(login(&s, &lim, "cat@example.com", "tr0ub4dor&3").unwrap(), Login::Locked(w) if w > 0 && w <= WINDOW)
+        );
         // ...but a login already verified in the last minute keeps working while guesses pile up against it
         for _ in 0..MAX_FAILS {
             login(&s, &lim, "ann@example.com", "wrong").unwrap();
         }
-        assert_eq!(login(&s, &lim, "ann@example.com", "correct horse").unwrap(), Login::Ok(a));
+        assert_eq!(
+            login(&s, &lim, "ann@example.com", "correct horse").unwrap(),
+            Login::Ok(a)
+        );
         assert_eq!(lim.begin("ann@example.com", now() + WINDOW), Ok(())); // the window passes
         // attempts are reserved before verification, so a burst cannot exceed the limit
         let burst = Limiter::default();
-        assert_eq!((0..50).filter(|_| burst.begin("x", 1000).is_ok()).count(), MAX_FAILS as usize);
+        assert_eq!(
+            (0..50).filter(|_| burst.begin("x", 1000).is_ok()).count(),
+            MAX_FAILS as usize
+        );
         burst.clear("x");
         assert!(burst.begin("x", 1000).is_ok());
     }
@@ -316,16 +414,25 @@ mod tests {
         assert!(lim.try_enter().is_none());
         // a saturated server answers Busy at once, and the account is not penalised for it
         for _ in 0..(MAX_FAILS * 3) {
-            assert_eq!(login(&s, &lim, "ann@example.com", "correct horse").unwrap(), Login::Busy);
+            assert_eq!(
+                login(&s, &lim, "ann@example.com", "correct horse").unwrap(),
+                Login::Busy
+            );
         }
         drop(held);
-        assert!(matches!(login(&s, &lim, "ann@example.com", "correct horse").unwrap(), Login::Ok(_)));
+        assert!(matches!(
+            login(&s, &lim, "ann@example.com", "correct horse").unwrap(),
+            Login::Ok(_)
+        ));
         // locked accounts are refused before any slot is taken
         let held: Vec<_> = (0..MAX_HASHING).map(|_| lim.try_enter().unwrap()).collect();
         for _ in 0..MAX_FAILS {
             lim.begin("bob@example.com", now()).unwrap();
         }
-        assert!(matches!(login(&s, &lim, "bob@example.com", "x").unwrap(), Login::Locked(_)));
+        assert!(matches!(
+            login(&s, &lim, "bob@example.com", "x").unwrap(),
+            Login::Locked(_)
+        ));
         drop(held);
     }
 
@@ -336,34 +443,91 @@ mod tests {
         let a = s.create_account("ann@example.com").unwrap();
         let lim = Limiter::default();
         let basic = format!("Basic {}", B64.encode("bob@example.com:pw"));
-        assert_eq!(authenticate_header(&s, &lim, Some(&basic), Need::Jmap), Err(AuthFail::No));
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&basic), Need::Jmap),
+            Err(AuthFail::No)
+        );
         let api = s.create_token(a).unwrap();
-        assert_eq!(authenticate_header(&s, &lim, Some(&format!("bearer {api}")), Need::Jmap), Ok(a)); // api tokens: full access
-        assert_eq!(authenticate_header(&s, &lim, Some("Bearer nope"), Need::Jmap), Err(AuthFail::No));
-        assert_eq!(authenticate_header(&s, &lim, None, Need::Jmap), Err(AuthFail::No));
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&format!("bearer {api}")), Need::Jmap),
+            Ok(a)
+        ); // api tokens: full access
+        assert_eq!(
+            authenticate_header(&s, &lim, Some("Bearer nope"), Need::Jmap),
+            Err(AuthFail::No)
+        );
+        assert_eq!(
+            authenticate_header(&s, &lim, None, Need::Jmap),
+            Err(AuthFail::No)
+        );
         // OAuth access tokens are limited by the scopes they were granted
-        let tok = |scope: &str| format!("Bearer {}", s.issue_token(a, "access", 3600, Some("c"), Some(scope)).unwrap());
-        let (identity, jmap, mail) = (tok("openid email"), tok("openid urn:ietf:params:jmap:core"), tok("mail"));
-        assert_eq!(authenticate_header(&s, &lim, Some(&identity), Need::Jmap), Err(AuthFail::Scope));
-        assert_eq!(authenticate_header(&s, &lim, Some(&identity), Need::Userinfo), Ok(a));
-        assert_eq!(authenticate_header(&s, &lim, Some(&jmap), Need::Jmap), Ok(a));
-        assert_eq!(authenticate_header(&s, &lim, Some(&mail), Need::Jmap), Ok(a));
-        assert_eq!(authenticate_header(&s, &lim, Some(&mail), Need::Userinfo), Err(AuthFail::Scope));
+        let tok = |scope: &str| {
+            format!(
+                "Bearer {}",
+                s.issue_token(a, "access", 3600, Some("c"), Some(scope))
+                    .unwrap()
+            )
+        };
+        let (identity, jmap, mail) = (
+            tok("openid email"),
+            tok("openid urn:ietf:params:jmap:core"),
+            tok("mail"),
+        );
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&identity), Need::Jmap),
+            Err(AuthFail::Scope)
+        );
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&identity), Need::Userinfo),
+            Ok(a)
+        );
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&jmap), Need::Jmap),
+            Ok(a)
+        );
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&mail), Need::Jmap),
+            Ok(a)
+        );
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&mail), Need::Userinfo),
+            Err(AuthFail::Scope)
+        );
         // expired and refresh tokens never authenticate
-        let old = s.issue_token(a, "access", -10, Some("c"), Some("mail")).unwrap();
-        assert_eq!(authenticate_header(&s, &lim, Some(&format!("Bearer {old}")), Need::Jmap), Err(AuthFail::No));
-        let refresh = s.issue_token(a, "refresh", 3600, Some("c"), Some("mail")).unwrap();
-        assert_eq!(authenticate_header(&s, &lim, Some(&format!("Bearer {refresh}")), Need::Jmap), Err(AuthFail::No));
+        let old = s
+            .issue_token(a, "access", -10, Some("c"), Some("mail"))
+            .unwrap();
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&format!("Bearer {old}")), Need::Jmap),
+            Err(AuthFail::No)
+        );
+        let refresh = s
+            .issue_token(a, "refresh", 3600, Some("c"), Some("mail"))
+            .unwrap();
+        assert_eq!(
+            authenticate_header(&s, &lim, Some(&format!("Bearer {refresh}")), Need::Jmap),
+            Err(AuthFail::No)
+        );
         // a disabled account is locked out everywhere: password, api token and OAuth token
         s.set_password("ann@example.com", "correct horse").unwrap();
         let basic = format!("Basic {}", B64.encode("ann@example.com:correct horse"));
-        assert_eq!(authenticate_header(&s, &Limiter::default(), Some(&basic), Need::Jmap), Ok(a));
+        assert_eq!(
+            authenticate_header(&s, &Limiter::default(), Some(&basic), Need::Jmap),
+            Ok(a)
+        );
         s.set_enabled("ann@example.com", false).unwrap();
         for h in [basic.clone(), format!("Bearer {api}"), jmap.clone()] {
-            assert_eq!(authenticate_header(&s, &Limiter::default(), Some(&h), Need::Jmap), Err(AuthFail::No), "{h}");
+            assert_eq!(
+                authenticate_header(&s, &Limiter::default(), Some(&h), Need::Jmap),
+                Err(AuthFail::No),
+                "{h}"
+            );
         }
         s.set_enabled("ann@example.com", true).unwrap();
-        assert_eq!(authenticate_header(&s, &Limiter::default(), Some(&basic), Need::Jmap), Ok(a));
+        assert_eq!(
+            authenticate_header(&s, &Limiter::default(), Some(&basic), Need::Jmap),
+            Ok(a)
+        );
     }
 
     #[test]
@@ -372,17 +536,31 @@ mod tests {
         let s = Store::open(dir.path()).unwrap();
         let c = s.create_console_admin("Root.Admin").unwrap();
         s.set_password("root.admin", "correct horse").unwrap();
-        assert!(s.is_console(c).unwrap() && !s.is_console(s.create_account("ann@example.com").unwrap()).unwrap());
+        assert!(
+            s.is_console(c).unwrap()
+                && !s
+                    .is_console(s.create_account("ann@example.com").unwrap())
+                    .unwrap()
+        );
         // the web UI sign-in works (that is what the account is for) ...
-        assert_eq!(login(&s, &Limiter::default(), "root.admin", "correct horse").unwrap(), Login::Ok(c));
+        assert_eq!(
+            login(&s, &Limiter::default(), "root.admin", "correct horse").unwrap(),
+            Login::Ok(c)
+        );
         // ... but no credential of it is accepted where mail or JMAP is reached
         let lim = Limiter::default();
         let basic = format!("Basic {}", B64.encode("root.admin:correct horse"));
         let api = s.create_token(c).unwrap();
-        let oauth = s.issue_token(c, "access", 3600, Some("c"), Some("mail openid")).unwrap();
+        let oauth = s
+            .issue_token(c, "access", 3600, Some("c"), Some("mail openid"))
+            .unwrap();
         for h in [basic, format!("Bearer {api}"), format!("Bearer {oauth}")] {
             for need in [Need::Jmap, Need::Userinfo] {
-                assert_eq!(authenticate_header(&s, &lim, Some(&h), need), Err(AuthFail::No), "{h}");
+                assert_eq!(
+                    authenticate_header(&s, &lim, Some(&h), need),
+                    Err(AuthFail::No),
+                    "{h}"
+                );
             }
         }
         // nothing to send as, and a username cannot be made into a mailbox by the address commands

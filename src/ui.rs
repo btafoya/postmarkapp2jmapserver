@@ -202,21 +202,47 @@ impl Actor {
         self.is_super || self.domains.contains(&domain)
     }
     fn ctx(&self) -> Ctx {
-        Ctx { email: self.email.clone(), csrf: self.csrf.clone(), is_super: self.is_super, ok: self.flash.clone().filter(|f| f.0).map(|f| f.1), err: self.flash.clone().filter(|f| !f.0).map(|f| f.1) }
+        Ctx {
+            email: self.email.clone(),
+            csrf: self.csrf.clone(),
+            is_super: self.is_super,
+            ok: self.flash.clone().filter(|f| f.0).map(|f| f.1),
+            err: self.flash.clone().filter(|f| !f.0).map(|f| f.1),
+        }
     }
 }
 
 fn cookie_name(j: &Jmap) -> &'static str {
-    if j.base.starts_with("https://") { "__Host-p2j" } else { "p2j" }
+    if j.base.starts_with("https://") {
+        "__Host-p2j"
+    } else {
+        "p2j"
+    }
 }
 
 fn cookie_value(h: &HeaderMap, name: &str) -> Option<String> {
-    h.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| kv.trim().strip_prefix(&format!("{name}=")).map(String::from))
+    h.get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|kv| {
+            kv.trim()
+                .strip_prefix(&format!("{name}="))
+                .map(String::from)
+        })
 }
 
 fn set_cookie(j: &Jmap, value: &str, max_age: i64) -> HeaderValue {
-    let secure = if j.base.starts_with("https://") { "; Secure" } else { "" };
-    HeaderValue::from_str(&format!("{}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}", cookie_name(j))).expect("cookie")
+    let secure = if j.base.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!(
+        "{}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}",
+        cookie_name(j)
+    ))
+    .expect("cookie")
 }
 
 fn load_actor(store: &Store, token: &str, take_flash: bool) -> StoreResult<Option<Actor>> {
@@ -229,7 +255,9 @@ fn load_actor(store: &Store, token: &str, take_flash: bool) -> StoreResult<Optio
         )
         .optional()?)
     })?;
-    let Some((acct, csrf, flash, email, role, totp)) = row else { return Ok(None) };
+    let Some((acct, csrf, flash, email, role, totp)) = row else {
+        return Ok(None);
+    };
     if take_flash && flash.is_some() {
         store.read(|c| Ok(c.execute("UPDATE ui_sessions SET flash=NULL WHERE hash=?", [&th])?))?;
     }
@@ -240,20 +268,38 @@ fn load_actor(store: &Store, token: &str, take_flash: bool) -> StoreResult<Optio
         csrf,
         domains: store.admin_domains(acct)?,
         token_hash: th,
-        flash: if take_flash { flash.and_then(|f| f.split_once(':').map(|(k, m)| (k == "ok", m.to_string()))) } else { None },
+        flash: if take_flash {
+            flash.and_then(|f| f.split_once(':').map(|(k, m)| (k == "ok", m.to_string())))
+        } else {
+            None
+        },
         totp,
     }))
 }
 
 fn set_flash(store: &Store, a: &Actor, ok: bool, msg: &str) {
-    let _ = store.read(|c| Ok(c.execute("UPDATE ui_sessions SET flash=? WHERE hash=?", params![format!("{}:{msg}", if ok { "ok" } else { "err" }), a.token_hash])?));
+    let _ = store.read(|c| {
+        Ok(c.execute(
+            "UPDATE ui_sessions SET flash=? WHERE hash=?",
+            params![
+                format!("{}:{msg}", if ok { "ok" } else { "err" }),
+                a.token_hash
+            ],
+        )?)
+    });
 }
 
 /// End every web session of the account (except `keep`) and its OAuth tokens: after a password change or disable.
 fn revoke_sessions(store: &Store, acct: u32, keep: Option<&[u8]>) -> StoreResult<()> {
     store.read(|c| {
-        c.execute("DELETE FROM ui_sessions WHERE account_id=? AND hash<>?", params![acct, keep.unwrap_or(&[])])?;
-        c.execute("DELETE FROM tokens WHERE account_id=? AND kind IN ('access','refresh')", [acct])?;
+        c.execute(
+            "DELETE FROM ui_sessions WHERE account_id=? AND hash<>?",
+            params![acct, keep.unwrap_or(&[])],
+        )?;
+        c.execute(
+            "DELETE FROM tokens WHERE account_id=? AND kind IN ('access','refresh')",
+            [acct],
+        )?;
         // Devices registered through those tokens must sign in again, so their push subscriptions go with them.
         c.execute("DELETE FROM push_subscriptions WHERE account_id=?", [acct])?;
         Ok(())
@@ -284,7 +330,9 @@ fn same_origin(j: &Jmap, h: &HeaderMap) -> bool {
     if let Some(o) = h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         return o == j.base.as_ref();
     }
-    h.get("sec-fetch-site").and_then(|v| v.to_str().ok()).is_none_or(|v| v == "same-origin" || v == "none")
+    h.get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|v| v == "same-origin" || v == "none")
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -292,31 +340,61 @@ fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 /// Session, origin and CSRF checks, then the handler on a blocking thread. `form` is Some for POSTs.
-async fn gated(j: Jmap, h: HeaderMap, form: Option<Form_>, f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static) -> Response {
+async fn gated(
+    j: Jmap,
+    h: HeaderMap,
+    form: Option<Form_>,
+    f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static,
+) -> Response {
     gate(j, h, form, false, f).await
 }
 
 /// Like `gated`, but also for a superadmin who has not turned on 2FA yet (the account page, to enrol; sign-out).
-async fn gated_open(j: Jmap, h: HeaderMap, form: Option<Form_>, f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static) -> Response {
+async fn gated_open(
+    j: Jmap,
+    h: HeaderMap,
+    form: Option<Form_>,
+    f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static,
+) -> Response {
     gate(j, h, form, true, f).await
 }
 
-async fn gate(j: Jmap, h: HeaderMap, form: Option<Form_>, open: bool, f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static) -> Response {
+async fn gate(
+    j: Jmap,
+    h: HeaderMap,
+    form: Option<Form_>,
+    open: bool,
+    f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static,
+) -> Response {
     let post = form.is_some();
     if post && !same_origin(&j, &h) {
         return deny(StatusCode::FORBIDDEN, "cross-origin request refused");
     }
-    let Some(token) = cookie_value(&h, cookie_name(&j)) else { return Redirect::to("/ui/login").into_response() };
-    let csrf_header = h.get("x-csrf-token").and_then(|v| v.to_str().ok()).map(String::from);
+    let Some(token) = cookie_value(&h, cookie_name(&j)) else {
+        return Redirect::to("/ui/login").into_response();
+    };
+    let csrf_header = h
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
     let jj = j.clone();
     let res = blocking(move || -> StoreResult<Result<Out, ()>> {
-        let Some(a) = load_actor(&jj.store, &token, !post)? else { return Ok(Err(())) };
+        let Some(a) = load_actor(&jj.store, &token, !post)? else {
+            return Ok(Err(()));
+        };
         let empty = Form_::new();
         let form_ref = form.as_ref().unwrap_or(&empty);
         if post {
-            let sent = form_ref.get("_csrf").cloned().or(csrf_header).unwrap_or_default();
+            let sent = form_ref
+                .get("_csrf")
+                .cloned()
+                .or(csrf_header)
+                .unwrap_or_default();
             if !ct_eq(&sent, &a.csrf) {
-                return Ok(Ok(Out::Deny(StatusCode::FORBIDDEN, "missing or invalid CSRF token")));
+                return Ok(Ok(Out::Deny(
+                    StatusCode::FORBIDDEN,
+                    "missing or invalid CSRF token",
+                )));
             }
         }
         if !open && a.is_super && !a.totp {
@@ -324,7 +402,9 @@ async fn gate(j: Jmap, h: HeaderMap, form: Option<Form_>, open: bool, f: impl Fn
         }
         let out = f(&jj, &a, form_ref)?;
         if let Out::Logout = out {
-            jj.store.read(|c| Ok(c.execute("DELETE FROM ui_sessions WHERE hash=?", [&a.token_hash])?))?;
+            jj.store.read(|c| {
+                Ok(c.execute("DELETE FROM ui_sessions WHERE hash=?", [&a.token_hash])?)
+            })?;
         }
         Ok(Ok(out))
     })
@@ -336,12 +416,14 @@ async fn gate(j: Jmap, h: HeaderMap, form: Option<Form_>, open: bool, f: impl Fn
         Ok(Ok(Out::Json(st, v))) => json_response(st, v),
         Ok(Ok(Out::Logout)) => {
             let mut r = Redirect::to("/ui/login").into_response();
-            r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, "", 0));
+            r.headers_mut()
+                .insert(header::SET_COOKIE, set_cookie(&j, "", 0));
             r
         }
         Ok(Err(())) => {
             let mut r = Redirect::to("/ui/login").into_response();
-            r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, "", 0));
+            r.headers_mut()
+                .insert(header::SET_COOKIE, set_cookie(&j, "", 0));
             r
         }
         Err(e) => {
@@ -371,13 +453,22 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/domains", get(domains_page).post(domain_create))
         .route("/ui/domains/{id}", get(domain_page))
         .route("/ui/domains/{id}/accounts", post(account_create))
-        .route("/ui/domains/{id}/accounts/{aid}/password", post(account_password))
-        .route("/ui/domains/{id}/accounts/{aid}/enabled", post(account_enabled))
+        .route(
+            "/ui/domains/{id}/accounts/{aid}/password",
+            post(account_password),
+        )
+        .route(
+            "/ui/domains/{id}/accounts/{aid}/enabled",
+            post(account_enabled),
+        )
         .route("/ui/domains/{id}/admins", post(domain_admin))
         .route("/ui/domains/{id}/aliases", post(alias_save))
         .route("/ui/domains/{id}/aliases/delete", post(alias_delete))
         .route("/ui/domains/{id}/setup/run", post(setup_run))
-        .route("/ui/domains/{id}/setup/inbound-name", post(setup_inbound_name))
+        .route(
+            "/ui/domains/{id}/setup/inbound-name",
+            post(setup_inbound_name),
+        )
         .route("/ui/domains/{id}/drift", get(drift_page))
         .route("/ui/integrations", get(integrations_page))
         .route("/ui/integrations/secret", post(secret_save))
@@ -401,32 +492,61 @@ async fn security_headers(req: axum::extract::Request, next: Next) -> Response {
     let mut r = next.run(req).await;
     let h = r.headers_mut();
     for (k, v) in [
-        ("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
         ("x-frame-options", "DENY"),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
     ] {
         h.insert(k, HeaderValue::from_static(v));
     }
-    h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    h.entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     r
 }
 
 async fn asset(Path(name): Path<String>) -> Response {
     let (bytes, ty): (&'static [u8], &str) = match name.as_str() {
-        "bootstrap.min.css" => (include_bytes!("../assets/bootstrap.min.css"), "text/css; charset=utf-8"),
-        "bootstrap.bundle.min.js" => (include_bytes!("../assets/bootstrap.bundle.min.js"), "text/javascript; charset=utf-8"),
-        "htmx.min.js" => (include_bytes!("../assets/htmx.min.js"), "text/javascript; charset=utf-8"),
-        "passkey.js" => (include_bytes!("../assets/passkey.js"), "text/javascript; charset=utf-8"),
+        "bootstrap.min.css" => (
+            include_bytes!("../assets/bootstrap.min.css"),
+            "text/css; charset=utf-8",
+        ),
+        "bootstrap.bundle.min.js" => (
+            include_bytes!("../assets/bootstrap.bundle.min.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "htmx.min.js" => (
+            include_bytes!("../assets/htmx.min.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "passkey.js" => (
+            include_bytes!("../assets/passkey.js"),
+            "text/javascript; charset=utf-8",
+        ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    ([(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, ty),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 // ---- login / logout ----
 
 fn login_html(msg: Option<&str>) -> Response {
-    let ctx = Ctx { email: String::new(), csrf: String::new(), is_super: false, ok: None, err: msg.map(String::from) };
+    let ctx = Ctx {
+        email: String::new(),
+        csrf: String::new(),
+        is_super: false,
+        ok: None,
+        err: msg.map(String::from),
+    };
     match (LoginPage { ctx }).render() {
         Ok(h) => Html(h).into_response(),
         Err(_) => deny(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
@@ -447,22 +567,39 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
     if !same_origin(&j, &h) {
         return deny(StatusCode::FORBIDDEN, "cross-origin request refused");
     }
-    let (email, pw) = (f.get("email").cloned().unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
+    let (email, pw) = (
+        f.get("email").cloned().unwrap_or_default(),
+        f.get("password").cloned().unwrap_or_default(),
+    );
     let jj = j.clone();
     let code = f.get("code").cloned().unwrap_or_default();
-    let res = blocking(move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
-        Ok(match login_2fa(&jj.store, &jj.limiter, &email, &pw, &code)? {
-            Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
-            Login::Invalid => Err((StatusCode::UNAUTHORIZED, "Incorrect email, password or authentication code.")),
-            Login::Locked(_) => Err((StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again later.")),
-            Login::Busy => Err((StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Please try again.")),
-        })
-    })
+    let res = blocking(
+        move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
+            Ok(
+                match login_2fa(&jj.store, &jj.limiter, &email, &pw, &code)? {
+                    Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
+                    Login::Invalid => Err((
+                        StatusCode::UNAUTHORIZED,
+                        "Incorrect email, password or authentication code.",
+                    )),
+                    Login::Locked(_) => Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many attempts. Try again later.",
+                    )),
+                    Login::Busy => Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The server is busy. Please try again.",
+                    )),
+                },
+            )
+        },
+    )
     .await;
     match res {
         Ok(Ok(token)) => {
             let mut r = Redirect::to("/ui/domains").into_response();
-            r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, &token, SESSION_TTL));
+            r.headers_mut()
+                .insert(header::SET_COOKIE, set_cookie(&j, &token, SESSION_TTL));
             r
         }
         Ok(Err((st, m))) => {
@@ -477,70 +614,125 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
 /// A new signed-in session for the account; returns the cookie token.
 fn new_session(store: &Store, acct: u32) -> StoreResult<String> {
     let (token, csrf) = (random_hex(32)?, random_hex(16)?);
-    store.read(|c| Ok(c.execute("INSERT INTO ui_sessions (hash, account_id, csrf, expires_at) VALUES (?,?,?,?)", params![hash(&[&token]), acct, csrf, now() + SESSION_TTL])?))?;
+    store.read(|c| {
+        Ok(c.execute(
+            "INSERT INTO ui_sessions (hash, account_id, csrf, expires_at) VALUES (?,?,?,?)",
+            params![hash(&[&token]), acct, csrf, now() + SESSION_TTL],
+        )?)
+    })?;
     Ok(token)
 }
 
 /// Sign in with a passkey alone, step 1: a challenge, asking for no account (the browser offers its passkeys for this site).
 async fn login_passkey_options(State(j): State<Jmap>, h: HeaderMap) -> Response {
     if !same_origin(&j, &h) {
-        return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": "cross-origin request refused"}));
+        return json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "cross-origin request refused"}),
+        );
     }
     match blocking(move || j.store.passkey_login_options()).await {
         Ok(o) => json_response(StatusCode::OK, o),
-        Err(_) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": "internal error"})),
+        Err(_) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "internal error"}),
+        ),
     }
 }
 
 /// Step 2: the signed challenge. The passkey names the account; no email, password or code is asked for.
-async fn login_passkey_finish(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+async fn login_passkey_finish(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Form(f): Form<Form_>,
+) -> Response {
     if !same_origin(&j, &h) {
-        return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": "cross-origin request refused"}));
+        return json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "cross-origin request refused"}),
+        );
     }
     let get = |k: &str| f.get(k).cloned().unwrap_or_default();
     let payload = serde_json::json!({"cid": get("cid"), "id": get("id"), "clientDataJSON": get("clientDataJSON"), "authenticatorData": get("authenticatorData"), "signature": get("signature")}).to_string();
     let jj = j.clone();
-    let res = blocking(move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
-        Ok(match login_with_passkey(&jj.store, &jj.limiter, &payload)? {
-            Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
-            Login::Invalid => Err((StatusCode::UNAUTHORIZED, "That passkey was not accepted.")),
-            Login::Locked(_) => Err((StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again later.")),
-            Login::Busy => Err((StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Please try again.")),
-        })
-    })
+    let res = blocking(
+        move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
+            Ok(
+                match login_with_passkey(&jj.store, &jj.limiter, &payload)? {
+                    Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
+                    Login::Invalid => {
+                        Err((StatusCode::UNAUTHORIZED, "That passkey was not accepted."))
+                    }
+                    Login::Locked(_) => Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many attempts. Try again later.",
+                    )),
+                    Login::Busy => Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The server is busy. Please try again.",
+                    )),
+                },
+            )
+        },
+    )
     .await;
     match res {
         Ok(Ok(token)) => {
             let mut r = json_response(StatusCode::OK, serde_json::json!({"ok": true}));
-            r.headers_mut().insert(header::SET_COOKIE, set_cookie(&j, &token, SESSION_TTL));
+            r.headers_mut()
+                .insert(header::SET_COOKIE, set_cookie(&j, &token, SESSION_TTL));
             r
         }
         Ok(Err((st, m))) => json_response(st, serde_json::json!({"error": m})),
-        Err(_) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": "internal error"})),
+        Err(_) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "internal error"}),
+        ),
     }
 }
 
 /// First step of a passkey sign-in: the password is checked (and counted like any sign-in), then the challenge for the account's passkeys is handed out.
 async fn login_passkey(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     if !same_origin(&j, &h) {
-        return json_response(StatusCode::FORBIDDEN, serde_json::json!({"error": "cross-origin request refused"}));
+        return json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "cross-origin request refused"}),
+        );
     }
-    let (email, pw) = (f.get("email").cloned().unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
+    let (email, pw) = (
+        f.get("email").cloned().unwrap_or_default(),
+        f.get("password").cloned().unwrap_or_default(),
+    );
     let res = blocking(move || -> StoreResult<(StatusCode, serde_json::Value)> {
         Ok(match login(&j.store, &j.limiter, &email, &pw)? {
             Login::Ok(acct) => match j.store.passkey_auth_options(acct)? {
                 Some(o) => (StatusCode::OK, o),
-                None => (StatusCode::BAD_REQUEST, serde_json::json!({"error": "This account has no passkey."})),
+                None => (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": "This account has no passkey."}),
+                ),
             },
-            Login::Invalid => (StatusCode::UNAUTHORIZED, serde_json::json!({"error": "Incorrect email or password."})),
-            Login::Locked(_) => (StatusCode::TOO_MANY_REQUESTS, serde_json::json!({"error": "Too many attempts. Try again later."})),
-            Login::Busy => (StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({"error": "The server is busy. Please try again."})),
+            Login::Invalid => (
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({"error": "Incorrect email or password."}),
+            ),
+            Login::Locked(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({"error": "Too many attempts. Try again later."}),
+            ),
+            Login::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error": "The server is busy. Please try again."}),
+            ),
         })
     })
     .await;
     match res {
         Ok((st, v)) => json_response(st, v),
-        Err(_) => json_response(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"error": "internal error"})),
+        Err(_) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "internal error"}),
+        ),
     }
 }
 
@@ -555,8 +747,23 @@ async fn domains_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
         if !a.is_super && a.domains.is_empty() {
             return Ok(Out::Go("/ui/me".into()));
         }
-        let domains = j.store.domains()?.into_iter().filter(|d| a.administers(d.id)).map(|d| Ok(DomainRow { accounts: j.store.accounts_in_domain(d.id)?.len(), id: d.id, name: d.name })).collect::<StoreResult<Vec<_>>>()?;
-        render(DomainsPage { ctx: a.ctx(), domains })
+        let domains = j
+            .store
+            .domains()?
+            .into_iter()
+            .filter(|d| a.administers(d.id))
+            .map(|d| {
+                Ok(DomainRow {
+                    accounts: j.store.accounts_in_domain(d.id)?.len(),
+                    id: d.id,
+                    name: d.name,
+                })
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+        render(DomainsPage {
+            ctx: a.ctx(),
+            domains,
+        })
     })
     .await
 }
@@ -564,9 +771,15 @@ async fn domains_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
 async fn domain_create(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated(j, h, Some(f), |j, a, f| {
         if !a.is_super {
-            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can add domains"));
+            return Ok(Out::Deny(
+                StatusCode::FORBIDDEN,
+                "only a superadmin can add domains",
+            ));
         }
-        match j.store.create_domain(f.get("name").map(String::as_str).unwrap_or("")) {
+        match j
+            .store
+            .create_domain(f.get("name").map(String::as_str).unwrap_or(""))
+        {
             Ok(id) => Ok(Out::Go(format!("/ui/domains/{id}"))),
             Err(e) => {
                 set_flash(&j.store, a, false, &e.to_string());
@@ -577,8 +790,14 @@ async fn domain_create(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>
     .await
 }
 
-fn domain_view(j: &Jmap, a: &Actor, id: u32) -> StoreResult<Result<(String, Vec<AccountRow>), Out>> {
-    let Some(name) = j.store.domain_name(id)?.filter(|_| a.administers(id)) else { return Ok(Err(Out::Deny(StatusCode::NOT_FOUND, "not found"))) };
+fn domain_view(
+    j: &Jmap,
+    a: &Actor,
+    id: u32,
+) -> StoreResult<Result<(String, Vec<AccountRow>), Out>> {
+    let Some(name) = j.store.domain_name(id)?.filter(|_| a.administers(id)) else {
+        return Ok(Err(Out::Deny(StatusCode::NOT_FOUND, "not found")));
+    };
     Ok(Ok((name, j.store.accounts_in_domain(id)?)))
 }
 
@@ -589,17 +808,63 @@ async fn domain_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) -
             Err(o) => return Ok(o),
         };
         let admins = j.store.domain_admin_emails(id)?;
-        let accounts = rows.into_iter().map(|r| AcctView { id: r.id, is_super: r.role == "superadmin", is_admin: admins.contains(&r.email), enabled: r.enabled, email: r.email }).collect();
-        let aliases = j.store.aliases(id)?.into_iter().map(|al| AliasView { catch_all: al.address.starts_with("*@"), targets: al.targets.join(", "), address: al.address }).collect();
+        let accounts = rows
+            .into_iter()
+            .map(|r| AcctView {
+                id: r.id,
+                is_super: r.role == "superadmin",
+                is_admin: admins.contains(&r.email),
+                enabled: r.enabled,
+                email: r.email,
+            })
+            .collect();
+        let aliases = j
+            .store
+            .aliases(id)?
+            .into_iter()
+            .map(|al| AliasView {
+                catch_all: al.address.starts_with("*@"),
+                targets: al.targets.join(", "),
+                address: al.address,
+            })
+            .collect();
         let report = crate::wizard::last_report(&j.store, id)?;
-        let steps = report.iter().flat_map(|r| r.steps.iter()).map(|s| {
-            use crate::wizard::Status::*;
-            let (badge, label) = match s.status { Done => ("success", "done"), Waiting => ("warning", "waiting"), Blocked => ("danger", "needs you"), Failed => ("danger", "failed") };
-            StepView { step: s.step.clone(), message: s.message.clone(), badge, label }
-        }).collect();
+        let steps = report
+            .iter()
+            .flat_map(|r| r.steps.iter())
+            .map(|s| {
+                use crate::wizard::Status::*;
+                let (badge, label) = match s.status {
+                    Done => ("success", "done"),
+                    Waiting => ("warning", "waiting"),
+                    Blocked => ("danger", "needs you"),
+                    Failed => ("danger", "failed"),
+                };
+                StepView {
+                    step: s.step.clone(),
+                    message: s.message.clone(),
+                    badge,
+                    label,
+                }
+            })
+            .collect();
         let inbound_name = crate::wizard::inbound_name(&j.store, id)?;
-        let missing_tokens = SECRET_INFO.iter().filter(|(n, ..)| !crate::secrets::is_set(&j.store, n).unwrap_or(true)).map(|(_, label, _)| *label).collect();
-        render(DomainPage { ctx: a.ctx(), id, name, accounts, aliases, steps, ready: report.is_some_and(|r| r.ready()), inbound_name, missing_tokens })
+        let missing_tokens = SECRET_INFO
+            .iter()
+            .filter(|(n, ..)| !crate::secrets::is_set(&j.store, n).unwrap_or(true))
+            .map(|(_, label, _)| *label)
+            .collect();
+        render(DomainPage {
+            ctx: a.ctx(),
+            id,
+            name,
+            accounts,
+            aliases,
+            steps,
+            ready: report.is_some_and(|r| r.ready()),
+            inbound_name,
+            missing_tokens,
+        })
     })
     .await
 }
@@ -612,18 +877,35 @@ fn password_ok(pw: &str) -> Result<(), &'static str> {
     }
 }
 
-async fn account_create(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+async fn account_create(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
     gated(j, h, Some(f), move |j, a, f| {
         let (name, _) = match domain_view(j, a, id)? {
             Ok(v) => v,
             Err(o) => return Ok(o),
         };
-        let (local, pw) = (f.get("local").map(|s| s.trim().to_lowercase()).unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
+        let (local, pw) = (
+            f.get("local")
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_default(),
+            f.get("password").cloned().unwrap_or_default(),
+        );
         let email = format!("{local}@{name}");
-        let result = password_ok(&pw).map_err(String::from).and_then(|_| split_email(&email).map(|_| ()).ok_or("That is not a valid address.".to_string())).and_then(|_| {
-            j.store.create_account(&email).map_err(|e| e.to_string())?;
-            j.store.set_password(&email, &pw).map_err(|e| e.to_string())
-        });
+        let result = password_ok(&pw)
+            .map_err(String::from)
+            .and_then(|_| {
+                split_email(&email)
+                    .map(|_| ())
+                    .ok_or("That is not a valid address.".to_string())
+            })
+            .and_then(|_| {
+                j.store.create_account(&email).map_err(|e| e.to_string())?;
+                j.store.set_password(&email, &pw).map_err(|e| e.to_string())
+            });
         match result {
             Ok(()) => set_flash(&j.store, a, true, &format!("Created {email}.")),
             Err(e) => set_flash(&j.store, a, false, &e),
@@ -634,23 +916,46 @@ async fn account_create(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>
 }
 
 /// An account of this domain that the actor may manage. A domain admin never manages a superadmin.
-fn managed_account(j: &Jmap, a: &Actor, did: u32, aid: u32) -> StoreResult<Result<AccountRow, Out>> {
+fn managed_account(
+    j: &Jmap,
+    a: &Actor,
+    did: u32,
+    aid: u32,
+) -> StoreResult<Result<AccountRow, Out>> {
     if domain_view(j, a, did)?.is_err() {
         return Ok(Err(Out::Deny(StatusCode::NOT_FOUND, "not found")));
     }
     // The account must live in the domain named in the URL, or the path could be used to reach other domains.
-    let Some(row) = j.store.account_row(aid)?.filter(|r| r.domain_id == did) else { return Ok(Err(Out::Deny(StatusCode::NOT_FOUND, "not found"))) };
+    let Some(row) = j.store.account_row(aid)?.filter(|r| r.domain_id == did) else {
+        return Ok(Err(Out::Deny(StatusCode::NOT_FOUND, "not found")));
+    };
     if row.role == "superadmin" && !a.is_super {
-        return Ok(Err(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can change a superadmin")));
+        return Ok(Err(Out::Deny(
+            StatusCode::FORBIDDEN,
+            "only a superadmin can change a superadmin",
+        )));
     }
     // Resetting or disabling an account that administers a domain the actor does not would be a way into that domain.
-    if !a.is_super && j.store.admin_domains(row.id)?.iter().any(|d| !a.administers(*d)) {
-        return Ok(Err(Out::Deny(StatusCode::FORBIDDEN, "that account administers a domain you do not")));
+    if !a.is_super
+        && j.store
+            .admin_domains(row.id)?
+            .iter()
+            .any(|d| !a.administers(*d))
+    {
+        return Ok(Err(Out::Deny(
+            StatusCode::FORBIDDEN,
+            "that account administers a domain you do not",
+        )));
     }
     Ok(Ok(row))
 }
 
-async fn account_password(State(j): State<Jmap>, h: HeaderMap, Path((id, aid)): Path<(u32, u32)>, Form(f): Form<Form_>) -> Response {
+async fn account_password(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path((id, aid)): Path<(u32, u32)>,
+    Form(f): Form<Form_>,
+) -> Response {
     gated(j, h, Some(f), move |j, a, f| {
         let row = match managed_account(j, a, id, aid)? {
             Ok(r) => r,
@@ -662,8 +967,19 @@ async fn account_password(State(j): State<Jmap>, h: HeaderMap, Path((id, aid)): 
             Ok(()) => {
                 j.store.set_password(&row.email, &pw)?;
                 j.limiter.forget_verified();
-                revoke_sessions(&j.store, row.id, Some(&a.token_hash).filter(|_| row.id == a.acct).map(|v| v.as_slice()))?;
-                set_flash(&j.store, a, true, &format!("Password changed for {}.", row.email));
+                revoke_sessions(
+                    &j.store,
+                    row.id,
+                    Some(&a.token_hash)
+                        .filter(|_| row.id == a.acct)
+                        .map(|v| v.as_slice()),
+                )?;
+                set_flash(
+                    &j.store,
+                    a,
+                    true,
+                    &format!("Password changed for {}.", row.email),
+                );
             }
         }
         Ok(Out::Go(format!("/ui/domains/{id}")))
@@ -671,7 +987,12 @@ async fn account_password(State(j): State<Jmap>, h: HeaderMap, Path((id, aid)): 
     .await
 }
 
-async fn account_enabled(State(j): State<Jmap>, h: HeaderMap, Path((id, aid)): Path<(u32, u32)>, Form(f): Form<Form_>) -> Response {
+async fn account_enabled(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path((id, aid)): Path<(u32, u32)>,
+    Form(f): Form<Form_>,
+) -> Response {
     gated(j, h, Some(f), move |j, a, f| {
         let row = match managed_account(j, a, id, aid)? {
             Ok(r) => r,
@@ -686,47 +1007,97 @@ async fn account_enabled(State(j): State<Jmap>, h: HeaderMap, Path((id, aid)): P
                 j.limiter.forget_verified();
                 revoke_sessions(&j.store, row.id, None)?;
             }
-            set_flash(&j.store, a, true, &format!("{} {}.", row.email, if on { "enabled" } else { "disabled" }));
+            set_flash(
+                &j.store,
+                a,
+                true,
+                &format!("{} {}.", row.email, if on { "enabled" } else { "disabled" }),
+            );
         }
         Ok(Out::Go(format!("/ui/domains/{id}")))
     })
     .await
 }
 
-async fn domain_admin(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+async fn domain_admin(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
     gated(j, h, Some(f), move |j, a, f| {
         if !a.is_super {
-            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can change domain admins"));
+            return Ok(Out::Deny(
+                StatusCode::FORBIDDEN,
+                "only a superadmin can change domain admins",
+            ));
         }
         let (name, rows) = match domain_view(j, a, id)? {
             Ok(v) => v,
             Err(o) => return Ok(o),
         };
-        let email = f.get("email").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let email = f
+            .get("email")
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
         if !rows.iter().any(|r| r.email == email) {
             return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found")); // admins are chosen from the domain's own accounts
         }
         let on = f.get("on").map(String::as_str) == Some("1");
         j.store.set_domain_admin(&email, &name, on)?;
-        set_flash(&j.store, a, true, &format!("{email} is {} a domain admin.", if on { "now" } else { "no longer" }));
+        set_flash(
+            &j.store,
+            a,
+            true,
+            &format!(
+                "{email} is {} a domain admin.",
+                if on { "now" } else { "no longer" }
+            ),
+        );
         Ok(Out::Go(format!("/ui/domains/{id}")))
     })
     .await
 }
 
-async fn alias_save(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+async fn alias_save(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
     gated(j, h, Some(f), move |j, a, f| {
         let (name, _) = match domain_view(j, a, id)? {
             Ok(v) => v,
             Err(o) => return Ok(o),
         };
-        let local = f.get("local").map(|s| s.trim().to_lowercase()).unwrap_or_default();
-        let targets: Vec<String> = f.get("targets").map(|t| t.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).map(|s| s.to_lowercase()).collect()).unwrap_or_default();
+        let local = f
+            .get("local")
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+        let targets: Vec<String> = f
+            .get("targets")
+            .map(|t| {
+                t.split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
         // A domain admin may only point an alias at accounts of domains they administer.
-        let outside = targets.iter().find(|t| j.store.account_by_email(t).ok().flatten().and_then(|i| j.store.account_row(i).ok().flatten()).is_none_or(|r| !a.administers(r.domain_id)));
+        let outside = targets.iter().find(|t| {
+            j.store
+                .account_by_email(t)
+                .ok()
+                .flatten()
+                .and_then(|i| j.store.account_row(i).ok().flatten())
+                .is_none_or(|r| !a.administers(r.domain_id))
+        });
         let result = match outside {
             Some(t) => Err(format!("{t} is not an account you manage.")),
-            None => j.store.set_alias(&format!("{local}@{name}"), &targets).map_err(|e| e.to_string()),
+            None => j
+                .store
+                .set_alias(&format!("{local}@{name}"), &targets)
+                .map_err(|e| e.to_string()),
         };
         match result {
             Ok(()) => set_flash(&j.store, a, true, &format!("Saved {local}@{name}.")),
@@ -737,12 +1108,20 @@ async fn alias_save(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Fo
     .await
 }
 
-async fn alias_delete(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+async fn alias_delete(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
     gated(j, h, Some(f), move |j, a, f| {
         if domain_view(j, a, id)?.is_err() {
             return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found"));
         }
-        let address = f.get("address").map(|s| s.to_lowercase()).unwrap_or_default();
+        let address = f
+            .get("address")
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
         // Only aliases of this domain can be deleted through this domain's URL.
         if j.store.aliases(id)?.iter().any(|al| al.address == address) {
             j.store.delete_alias(&address)?;
@@ -760,18 +1139,34 @@ fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Handle::current().block_on(f)
 }
 
-async fn setup_run(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+async fn setup_run(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
     gated(j, h, Some(f), move |j, a, _| {
         if !a.is_super {
-            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can run the setup"));
+            return Ok(Out::Deny(
+                StatusCode::FORBIDDEN,
+                "only a superadmin can run the setup",
+            ));
         }
         let (name, _) = match domain_view(j, a, id)? {
             Ok(v) => v,
             Err(o) => return Ok(o),
         };
-        let env = crate::wizard::Env { store: &j.store, vault: &j.vault, cfg: &j.integrations, public_base: &j.base };
+        let env = crate::wizard::Env {
+            store: &j.store,
+            vault: &j.vault,
+            cfg: &j.integrations,
+            public_base: &j.base,
+        };
         let rep = block_on(crate::wizard::run(&env, id))?;
-        j.store.audit(&a.email, &format!("ran the Cloudflare and Postmark setup for {name}"));
+        j.store.audit(
+            &a.email,
+            &format!("ran the Cloudflare and Postmark setup for {name}"),
+        );
         match rep.steps.last() {
             Some(_) if rep.ready() => set_flash(&j.store, a, true, "Setup is complete."),
             Some(s) => set_flash(&j.store, a, false, &format!("{}: {}", s.step, s.message)),
@@ -782,18 +1177,35 @@ async fn setup_run(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, For
     .await
 }
 
-async fn setup_inbound_name(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>, Form(f): Form<Form_>) -> Response {
+async fn setup_inbound_name(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
     gated(j, h, Some(f), move |j, a, f| {
         if !a.is_super {
-            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can change the inbound address"));
+            return Ok(Out::Deny(
+                StatusCode::FORBIDDEN,
+                "only a superadmin can change the inbound address",
+            ));
         }
         if domain_view(j, a, id)?.is_err() {
             return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found"));
         }
-        match crate::wizard::set_inbound_name(&j.store, id, f.get("name").map(String::as_str).unwrap_or("")) {
+        match crate::wizard::set_inbound_name(
+            &j.store,
+            id,
+            f.get("name").map(String::as_str).unwrap_or(""),
+        ) {
             Ok(()) => {
                 j.store.audit(&a.email, "changed the inbound mail name");
-                set_flash(&j.store, a, true, "Inbound name saved. Run the setup again to apply it.");
+                set_flash(
+                    &j.store,
+                    a,
+                    true,
+                    "Inbound name saved. Run the setup again to apply it.",
+                );
             }
             Err(e) => set_flash(&j.store, a, false, &e.to_string()),
         }
@@ -805,15 +1217,28 @@ async fn setup_inbound_name(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<
 async fn drift_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) -> Response {
     gated(j, h, None, move |j, a, _| {
         if !a.is_super {
-            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can check the setup"));
+            return Ok(Out::Deny(
+                StatusCode::FORBIDDEN,
+                "only a superadmin can check the setup",
+            ));
         }
         let (name, _) = match domain_view(j, a, id)? {
             Ok(v) => v,
             Err(o) => return Ok(o),
         };
-        let env = crate::wizard::Env { store: &j.store, vault: &j.vault, cfg: &j.integrations, public_base: &j.base };
+        let env = crate::wizard::Env {
+            store: &j.store,
+            vault: &j.vault,
+            cfg: &j.integrations,
+            public_base: &j.base,
+        };
         let rows = block_on(crate::wizard::drift(&env, id))?;
-        render(DriftPage { ctx: a.ctx(), id, name, rows })
+        render(DriftPage {
+            ctx: a.ctx(),
+            id,
+            name,
+            rows,
+        })
     })
     .await
 }
@@ -821,18 +1246,56 @@ async fn drift_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) ->
 // ---- integrations (superadmin) ----
 
 const SECRET_INFO: [(&str, &str, &str); 2] = [
-    ("postmark_account_token", "Postmark Account API token", "Creates servers and verifies domains. Found under API Tokens in your Postmark account."),
-    ("cloudflare_token", "Cloudflare API token", "Needs Zone:DNS:Edit on the zones you manage."),
+    (
+        "postmark_account_token",
+        "Postmark Account API token",
+        "Creates servers and verifies domains. Found under API Tokens in your Postmark account.",
+    ),
+    (
+        "cloudflare_token",
+        "Cloudflare API token",
+        "Needs Zone:DNS:Edit on the zones you manage.",
+    ),
 ];
 
 async fn integrations_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
     gated(j, h, None, |j, a, _| {
         if !a.is_super {
-            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can manage integrations"));
+            return Ok(Out::Deny(
+                StatusCode::FORBIDDEN,
+                "only a superadmin can manage integrations",
+            ));
         }
-        let secrets = SECRET_INFO.iter().map(|(name, label, help)| Ok(SecretView { name, label, help, set: crate::secrets::is_set(&j.store, name)? })).collect::<StoreResult<Vec<_>>>()?;
-        let audit = j.store.recent_audit(50)?.into_iter().map(|(t, actor, event)| AuditView { when: crate::jmap_mail::rfc3339(t).replace('T', " ").trim_end_matches('Z').to_string(), actor, event }).collect();
-        render(IntegrationsPage { ctx: a.ctx(), available: j.vault.available(), secrets, audit })
+        let secrets = SECRET_INFO
+            .iter()
+            .map(|(name, label, help)| {
+                Ok(SecretView {
+                    name,
+                    label,
+                    help,
+                    set: crate::secrets::is_set(&j.store, name)?,
+                })
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+        let audit = j
+            .store
+            .recent_audit(50)?
+            .into_iter()
+            .map(|(t, actor, event)| AuditView {
+                when: crate::jmap_mail::rfc3339(t)
+                    .replace('T', " ")
+                    .trim_end_matches('Z')
+                    .to_string(),
+                actor,
+                event,
+            })
+            .collect();
+        render(IntegrationsPage {
+            ctx: a.ctx(),
+            available: j.vault.available(),
+            secrets,
+            audit,
+        })
     })
     .await
 }
@@ -840,17 +1303,34 @@ async fn integrations_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
 async fn secret_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated(j, h, Some(f), |j, a, f| {
         if !a.is_super {
-            return Ok(Out::Deny(StatusCode::FORBIDDEN, "only a superadmin can manage integrations"));
+            return Ok(Out::Deny(
+                StatusCode::FORBIDDEN,
+                "only a superadmin can manage integrations",
+            ));
         }
         let name = f.get("name").map(String::as_str).unwrap_or("");
-        let Some((_, label, _)) = SECRET_INFO.iter().find(|(n, _, _)| *n == name) else { return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found")) };
+        let Some((_, label, _)) = SECRET_INFO.iter().find(|(n, _, _)| *n == name) else {
+            return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found"));
+        };
         if f.get("action").map(String::as_str) == Some("remove") {
             crate::secrets::remove(&j.store, name)?;
             j.store.audit(&a.email, &format!("removed {label}"));
             set_flash(&j.store, a, true, &format!("{label} removed."));
         } else {
-            let value = f.get("value").map(|v| v.trim().to_string()).unwrap_or_default();
-            let problem = if !j.vault.available() { Some("No encryption key is configured.") } else if value.is_empty() || value.len() > 512 || value.chars().any(|c| c.is_whitespace() || c.is_control()) { Some("That does not look like an API token.") } else { None };
+            let value = f
+                .get("value")
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default();
+            let problem = if !j.vault.available() {
+                Some("No encryption key is configured.")
+            } else if value.is_empty()
+                || value.len() > 512
+                || value.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                Some("That does not look like an API token.")
+            } else {
+                None
+            };
             match problem {
                 Some(p) => set_flash(&j.store, a, false, p),
                 None => {
@@ -870,9 +1350,28 @@ async fn secret_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) 
 async fn me_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
     gated_open(j, h, None, |j, a, _| {
         let (secret, on) = j.store.totp_state(a.acct)?;
-        let pending = secret.filter(|_| !on).map(|s| (crate::totp::base32(&s), crate::totp::uri(&a.email, &s)));
-        let passkeys: Vec<PasskeyRow> = j.store.passkeys(a.acct)?.into_iter().map(|p| PasskeyRow { id: p.id, name: p.name, created: crate::jmap_mail::rfc3339(p.created)[..10].to_string() }).collect();
-        render(MePage { ctx: a.ctx(), sending: j.store.sendable(a.acct)?.join(", "), totp: on, must: a.is_super && !on && passkeys.is_empty(), second_factor: on || !passkeys.is_empty(), passkeys, pending })
+        let pending = secret
+            .filter(|_| !on)
+            .map(|s| (crate::totp::base32(&s), crate::totp::uri(&a.email, &s)));
+        let passkeys: Vec<PasskeyRow> = j
+            .store
+            .passkeys(a.acct)?
+            .into_iter()
+            .map(|p| PasskeyRow {
+                id: p.id,
+                name: p.name,
+                created: crate::jmap_mail::rfc3339(p.created)[..10].to_string(),
+            })
+            .collect();
+        render(MePage {
+            ctx: a.ctx(),
+            sending: j.store.sendable(a.acct)?.join(", "),
+            totp: on,
+            must: a.is_super && !on && passkeys.is_empty(),
+            second_factor: on || !passkeys.is_empty(),
+            passkeys,
+            pending,
+        })
     })
     .await
 }
@@ -898,10 +1397,18 @@ async fn totp_confirm(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
             Some(codes) => {
                 revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
                 j.limiter.forget_verified();
-                render(RecoveryPage { ctx: a.ctx(), codes })
+                render(RecoveryPage {
+                    ctx: a.ctx(),
+                    codes,
+                })
             }
             None => {
-                set_flash(&j.store, a, false, "That code is not right. Check the clock on your phone and try again.");
+                set_flash(
+                    &j.store,
+                    a,
+                    false,
+                    "That code is not right. Check the clock on your phone and try again.",
+                );
                 Ok(Out::Go("/ui/me".into()))
             }
         }
@@ -946,12 +1453,29 @@ async fn passkey_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_
     gated_open(j, h, Some(f), |j, a, f| {
         let get = |k: &str| f.get(k).cloned().unwrap_or_default();
         // Removing one can leave the account with weaker sign-in, so it takes the second factor as well (as turning the authenticator off does).
-        if login_2fa(&j.store, &j.limiter, &a.email, &get("password"), &get("code"))? != Login::Ok(a.acct) {
-            set_flash(&j.store, a, false, "The password or authentication code is not correct.");
+        if login_2fa(
+            &j.store,
+            &j.limiter,
+            &a.email,
+            &get("password"),
+            &get("code"),
+        )? != Login::Ok(a.acct)
+        {
+            set_flash(
+                &j.store,
+                a,
+                false,
+                "The password or authentication code is not correct.",
+            );
         } else if j.store.passkey_delete(a.acct, &get("id"))? {
             revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
             j.limiter.forget_verified();
-            set_flash(&j.store, a, true, "Passkey removed. Other sessions were signed out.");
+            set_flash(
+                &j.store,
+                a,
+                true,
+                "Passkey removed. Other sessions were signed out.",
+            );
         } else {
             set_flash(&j.store, a, false, "That passkey no longer exists.");
         }
@@ -963,12 +1487,24 @@ async fn passkey_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_
 async fn totp_disable(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated_open(j, h, Some(f), |j, a, f| {
         let get = |k: &str| f.get(k).cloned().unwrap_or_default();
-        if login_2fa(&j.store, &j.limiter, &a.email, &get("password"), &get("code"))? != Login::Ok(a.acct) {
+        if login_2fa(
+            &j.store,
+            &j.limiter,
+            &a.email,
+            &get("password"),
+            &get("code"),
+        )? != Login::Ok(a.acct)
+        {
             set_flash(&j.store, a, false, "Password or code is not correct.");
         } else {
             j.store.totp_disable(a.acct)?;
             revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
-            set_flash(&j.store, a, true, "Two-factor authentication is off. Other sessions were signed out.");
+            set_flash(
+                &j.store,
+                a,
+                true,
+                "Two-factor authentication is off. Other sessions were signed out.",
+            );
         }
         Ok(Out::Go("/ui/me".into()))
     })
@@ -978,13 +1514,22 @@ async fn totp_disable(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
 // ---- mail filter (Sieve) ----
 
 /// The editor for script `id` (None: a new one). `typed` is what the user submitted when a save was refused, so it is not lost.
-fn sieve_render(j: &Jmap, a: &Actor, id: Option<u64>, typed: Option<(String, String)>, err: Option<&str>) -> StoreResult<Out> {
+fn sieve_render(
+    j: &Jmap,
+    a: &Actor,
+    id: Option<u64>,
+    typed: Option<(String, String)>,
+    err: Option<&str>,
+) -> StoreResult<Out> {
     let list = j.store.scripts(a.acct)?;
     let found = id.and_then(|i| list.iter().find(|s| s.id == i));
     let current = found.map(|s| s.id);
     let (name, content) = match (typed, found) {
         (Some(t), _) => t,
-        (None, Some(s)) => (s.name.clone(), j.store.script_text(a.acct, s.id)?.unwrap_or_default()),
+        (None, Some(s)) => (
+            s.name.clone(),
+            j.store.script_text(a.acct, s.id)?.unwrap_or_default(),
+        ),
         (None, None) => (String::new(), String::new()),
     };
     let is_active = found.is_some_and(|s| s.active);
@@ -993,15 +1538,58 @@ fn sieve_render(j: &Jmap, a: &Actor, id: Option<u64>, typed: Option<(String, Str
         ctx.err = Some(e.to_string());
         ctx.ok = None;
     }
-    let scripts = list.into_iter().map(|s| SieveItem { current: Some(s.id) == current, id: s.id, name: s.name, active: s.active }).collect();
-    render(SievePage { ctx, scripts, current, name, content, is_active, extensions: crate::jmap_sieve::EXTENSIONS.join(", ") })
+    let scripts = list
+        .into_iter()
+        .map(|s| SieveItem {
+            current: Some(s.id) == current,
+            id: s.id,
+            name: s.name,
+            active: s.active,
+        })
+        .collect();
+    render(SievePage {
+        ctx,
+        scripts,
+        current,
+        name,
+        content,
+        is_active,
+        extensions: crate::jmap_sieve::EXTENSIONS.join(", "),
+    })
 }
 
 fn recover_render(j: &Jmap, a: &Actor) -> StoreResult<Out> {
-    let size = |n: i64| if n >= 1 << 20 { format!("{:.1} MB", n as f64 / (1 << 20) as f64) } else { format!("{} KB", (n + 1023) / 1024) };
-    let day = |t: i64| crate::jmap_mail::rfc3339(t).replace('T', " ").trim_end_matches('Z').to_string();
-    let items = j.store.deleted_list(a.acct)?.into_iter().map(|d| RecoverItem { id: d.id, subject: d.subject, sender: d.sender, received: day(d.received_at), deleted: day(d.deleted_at), size: size(d.size) }).collect();
-    render(RecoverPage { ctx: a.ctx(), items, days: j.store.recovery_days() })
+    let size = |n: i64| {
+        if n >= 1 << 20 {
+            format!("{:.1} MB", n as f64 / (1 << 20) as f64)
+        } else {
+            format!("{} KB", (n + 1023) / 1024)
+        }
+    };
+    let day = |t: i64| {
+        crate::jmap_mail::rfc3339(t)
+            .replace('T', " ")
+            .trim_end_matches('Z')
+            .to_string()
+    };
+    let items = j
+        .store
+        .deleted_list(a.acct)?
+        .into_iter()
+        .map(|d| RecoverItem {
+            id: d.id,
+            subject: d.subject,
+            sender: d.sender,
+            received: day(d.received_at),
+            deleted: day(d.deleted_at),
+            size: size(d.size),
+        })
+        .collect();
+    render(RecoverPage {
+        ctx: a.ctx(),
+        items,
+        days: j.store.recovery_days(),
+    })
 }
 
 async fn recover_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
@@ -1024,17 +1612,33 @@ async fn recover_restore(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form
     .await
 }
 
-async fn sieve_page(State(j): State<Jmap>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn sieve_page(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let id = q.get("id").and_then(|i| i.parse().ok());
-    gated(j, h, None, move |j, a, _| sieve_render(j, a, id, None, None)).await
+    gated(j, h, None, move |j, a, _| {
+        sieve_render(j, a, id, None, None)
+    })
+    .await
 }
 
 async fn sieve_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated(j, h, Some(f), |j, a, f| {
-        let name = f.get("name").map(|n| n.trim().to_string()).unwrap_or_default();
+        let name = f
+            .get("name")
+            .map(|n| n.trim().to_string())
+            .unwrap_or_default();
         let content = f.get("content").cloned().unwrap_or_default();
-        let id = j.store.scripts(a.acct)?.into_iter().find(|s| s.name == name).map(|s| s.id);
-        let refuse = |m: &str| sieve_render(j, a, id, Some((name.clone(), content.clone())), Some(m));
+        let id = j
+            .store
+            .scripts(a.acct)?
+            .into_iter()
+            .find(|s| s.name == name)
+            .map(|s| s.id);
+        let refuse =
+            |m: &str| sieve_render(j, a, id, Some((name.clone(), content.clone())), Some(m));
         if name.is_empty() || name.len() > crate::jmap_sieve::MAX_NAME {
             return refuse("Give the script a name of up to 255 characters.");
         }
@@ -1048,12 +1652,27 @@ async fn sieve_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -
             return refuse(&format!("The script is not valid: {e}"));
         }
         j.store.put_script(a.acct, &name, &content)?;
-        let saved = j.store.scripts(a.acct)?.into_iter().find(|s| s.name == name).map(|s| s.id).ok_or("saved script vanished")?;
+        let saved = j
+            .store
+            .scripts(a.acct)?
+            .into_iter()
+            .find(|s| s.name == name)
+            .map(|s| s.id)
+            .ok_or("saved script vanished")?;
         let activate = f.contains_key("activate");
         if activate {
             j.store.activate_script(a.acct, Some(&name))?;
         }
-        set_flash(&j.store, a, true, if activate { "Script saved and active." } else { "Script saved." });
+        set_flash(
+            &j.store,
+            a,
+            true,
+            if activate {
+                "Script saved and active."
+            } else {
+                "Script saved."
+            },
+        );
         Ok(Out::Go(format!("/ui/me/sieve?id={saved}")))
     })
     .await
@@ -1062,7 +1681,12 @@ async fn sieve_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -
 async fn sieve_active(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated(j, h, Some(f), |j, a, f| {
         let id: Option<u64> = f.get("id").and_then(|i| i.parse().ok());
-        let name = j.store.scripts(a.acct)?.into_iter().find(|s| Some(s.id) == id).map(|s| s.name);
+        let name = j
+            .store
+            .scripts(a.acct)?
+            .into_iter()
+            .find(|s| Some(s.id) == id)
+            .map(|s| s.name);
         match (name, f.get("on").map(String::as_str)) {
             (Some(n), Some("1")) => {
                 j.store.activate_script(a.acct, Some(&n))?;
@@ -1070,11 +1694,19 @@ async fn sieve_active(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
             }
             (Some(_), _) => {
                 j.store.activate_script(a.acct, None)?;
-                set_flash(&j.store, a, true, "Filtering is off. Mail goes straight to your inbox.");
+                set_flash(
+                    &j.store,
+                    a,
+                    true,
+                    "Filtering is off. Mail goes straight to your inbox.",
+                );
             }
             _ => set_flash(&j.store, a, false, "No such script."),
         }
-        Ok(Out::Go(format!("/ui/me/sieve{}", id.map(|i| format!("?id={i}")).unwrap_or_default())))
+        Ok(Out::Go(format!(
+            "/ui/me/sieve{}",
+            id.map(|i| format!("?id={i}")).unwrap_or_default()
+        )))
     })
     .await
 }
@@ -1086,7 +1718,12 @@ async fn sieve_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
             set_flash(&j.store, a, true, "Script deleted.");
             Ok(Out::Go("/ui/me/sieve".into()))
         } else {
-            set_flash(&j.store, a, false, "That script is active or does not exist. Turn filtering off before deleting it.");
+            set_flash(
+                &j.store,
+                a,
+                false,
+                "That script is active or does not exist. Turn filtering off before deleting it.",
+            );
             Ok(Out::Go("/ui/me/sieve".into()))
         }
     })
@@ -1095,7 +1732,10 @@ async fn sieve_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
 
 async fn me_password(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
     gated(j, h, Some(f), |j, a, f| {
-        let (current, new) = (f.get("current").cloned().unwrap_or_default(), f.get("new").cloned().unwrap_or_default());
+        let (current, new) = (
+            f.get("current").cloned().unwrap_or_default(),
+            f.get("new").cloned().unwrap_or_default(),
+        );
         if let Err(m) = password_ok(&new) {
             set_flash(&j.store, a, false, m);
         } else if login(&j.store, &j.limiter, &a.email, &current)? != Login::Ok(a.acct) {
@@ -1104,7 +1744,12 @@ async fn me_password(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) 
             j.store.set_password(&a.email, &new)?;
             j.limiter.forget_verified();
             revoke_sessions(&j.store, a.acct, Some(&a.token_hash))?;
-            set_flash(&j.store, a, true, "Password changed. Other sessions were signed out.");
+            set_flash(
+                &j.store,
+                a,
+                true,
+                "Password changed. Other sessions were signed out.",
+            );
         }
         Ok(Out::Go("/ui/me".into()))
     })
@@ -1131,7 +1776,14 @@ mod tests {
         let acct = store.account_by_email(email).unwrap().unwrap();
         store.totp_begin(acct).unwrap();
         let key = store.totp_state(acct).unwrap().0.unwrap();
-        store.totp_confirm(acct, &crate::totp::code_at(&key, (now() / 30) as u64), now()).unwrap().unwrap();
+        store
+            .totp_confirm(
+                acct,
+                &crate::totp::code_at(&key, (now() / 30) as u64),
+                now(),
+            )
+            .unwrap()
+            .unwrap();
     }
 
     fn setup() -> Env {
@@ -1140,17 +1792,28 @@ mod tests {
         for d in ["d1.org", "d2.org"] {
             store.create_domain(d).unwrap();
         }
-        for (e, pw) in [("root@d1.org", "root-password"), ("dan@d1.org", "dan-password"), ("uma@d1.org", "uma-password"), ("sam@d2.org", "sam-password")] {
+        for (e, pw) in [
+            ("root@d1.org", "root-password"),
+            ("dan@d1.org", "dan-password"),
+            ("uma@d1.org", "uma-password"),
+            ("sam@d2.org", "sam-password"),
+        ] {
             store.create_account(e).unwrap();
             store.set_password(e, pw).unwrap();
         }
         store.set_role("root@d1.org", "superadmin").unwrap();
         enrol(&store, "root@d1.org");
-        store.set_domain_admin("dan@d1.org", "d1.org", true).unwrap();
+        store
+            .set_domain_admin("dan@d1.org", "d1.org", true)
+            .unwrap();
         let keyfile = dir.join("key");
         crate::secrets::generate_key_file(&keyfile).unwrap();
-        let j = Jmap::new(store.clone(), ORIGIN, Default::default()).with_vault(crate::secrets::Vault::from_file(&keyfile).unwrap());
-        Env { app: router(j.clone()).merge(crate::jmap::router(j)), store }
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default())
+            .with_vault(crate::secrets::Vault::from_file(&keyfile).unwrap());
+        Env {
+            app: router(j.clone()).merge(crate::jmap::router(j)),
+            store,
+        }
     }
 
     struct Resp {
@@ -1162,11 +1825,24 @@ mod tests {
     async fn send(app: &Router, req: Request<Body>) -> Resp {
         let r = app.clone().oneshot(req).await.unwrap();
         let (status, headers) = (r.status(), r.headers().clone());
-        Resp { status, headers, body: String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).into_owned() }
+        Resp {
+            status,
+            headers,
+            body: String::from_utf8_lossy(
+                &axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .into_owned(),
+        }
     }
 
     fn form_body(fields: &[(&str, &str)]) -> String {
-        fields.iter().map(|(k, v)| format!("{}={}", crate::oauth::pct(k), crate::oauth::pct(v))).collect::<Vec<_>>().join("&")
+        fields
+            .iter()
+            .map(|(k, v)| format!("{}={}", crate::oauth::pct(k), crate::oauth::pct(v)))
+            .collect::<Vec<_>>()
+            .join("&")
     }
 
     /// A signed-in browser: session cookie and the CSRF token the pages carry.
@@ -1180,7 +1856,9 @@ mod tests {
         let acct = e.store.account_by_email(email).unwrap().unwrap();
         match e.store.totp_state(acct).unwrap() {
             (Some(k), true) => {
-                e.store.read(|c| Ok(c.execute("UPDATE accounts SET totp_last=0 WHERE id=?", [acct])?)).unwrap();
+                e.store
+                    .read(|c| Ok(c.execute("UPDATE accounts SET totp_last=0 WHERE id=?", [acct])?))
+                    .unwrap();
                 crate::totp::code_at(&k, (now() / 30) as u64)
             }
             _ => String::new(),
@@ -1188,18 +1866,52 @@ mod tests {
     }
 
     async fn sign_in(e: &Env, email: &str, pw: &str) -> Browser {
-        let r = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw), ("code", &otp(e, email))]))).unwrap()).await;
+        let r = send(
+            &e.app,
+            Request::post("/ui/login")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body(&[
+                    ("email", email),
+                    ("password", pw),
+                    ("code", &otp(e, email)),
+                ])))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{email}: {}", r.body);
-        let cookie = r.headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
-        let mut b = Browser { cookie, csrf: String::new() };
+        let cookie = r.headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let mut b = Browser {
+            cookie,
+            csrf: String::new(),
+        };
         let page = b.get(e, "/ui/me").await;
-        b.csrf = page.body.split("\"X-CSRF-Token\": \"").nth(1).and_then(|s| s.split('"').next()).unwrap().to_string();
+        b.csrf = page
+            .body
+            .split("\"X-CSRF-Token\": \"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .unwrap()
+            .to_string();
         b
     }
 
     impl Browser {
         async fn get(&self, e: &Env, path: &str) -> Resp {
-            send(&e.app, Request::get(path).header("cookie", &self.cookie).body(Body::empty()).unwrap()).await
+            send(
+                &e.app,
+                Request::get(path)
+                    .header("cookie", &self.cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
         }
         async fn post(&self, e: &Env, path: &str, fields: &[(&str, &str)]) -> Resp {
             let mut f = fields.to_vec();
@@ -1207,7 +1919,9 @@ mod tests {
             self.post_raw(e, path, &form_body(&f), Some(ORIGIN)).await
         }
         async fn post_raw(&self, e: &Env, path: &str, body: &str, origin: Option<&str>) -> Resp {
-            let mut r = Request::post(path).header("cookie", &self.cookie).header("content-type", "application/x-www-form-urlencoded");
+            let mut r = Request::post(path)
+                .header("cookie", &self.cookie)
+                .header("content-type", "application/x-www-form-urlencoded");
             if let Some(o) = origin {
                 r = r.header("origin", o);
             }
@@ -1216,45 +1930,169 @@ mod tests {
         /// Follow a POST/redirect/GET and return the page that shows the flash message.
         async fn follow(&self, e: &Env, r: &Resp) -> Resp {
             assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-            self.get(e, r.headers[header::LOCATION].to_str().unwrap()).await
+            self.get(e, r.headers[header::LOCATION].to_str().unwrap())
+                .await
         }
     }
 
     fn basic(e: &Env, user: &str, pw: &str) -> impl std::future::Future<Output = StatusCode> {
         let app = e.app.clone();
         let h = format!("Basic {}", B64.encode(format!("{user}:{pw}")));
-        async move { send(&app, Request::get("/jmap/session").header("authorization", h).body(Body::empty()).unwrap()).await.status }
+        async move {
+            send(
+                &app,
+                Request::get("/jmap/session")
+                    .header("authorization", h)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .status
+        }
     }
 
     #[tokio::test]
     async fn sessions_cookies_csrf_and_origin() {
         let e = setup();
-        let anon = send(&e.app, Request::get("/ui/domains").body(Body::empty()).unwrap()).await;
-        assert_eq!((anon.status, anon.headers[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/ui/login"));
-        let page = send(&e.app, Request::get("/ui/login").body(Body::empty()).unwrap()).await;
-        assert!(page.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap().contains("script-src 'self'") && page.headers["x-frame-options"] == "DENY" && page.headers[header::CACHE_CONTROL] == "no-store");
+        let anon = send(
+            &e.app,
+            Request::get("/ui/domains").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (
+                anon.status,
+                anon.headers[header::LOCATION].to_str().unwrap()
+            ),
+            (StatusCode::SEE_OTHER, "/ui/login")
+        );
+        let page = send(
+            &e.app,
+            Request::get("/ui/login").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert!(
+            page.headers[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("script-src 'self'")
+                && page.headers["x-frame-options"] == "DENY"
+                && page.headers[header::CACHE_CONTROL] == "no-store"
+        );
 
         // wrong password: no cookie; cross-origin login refused
-        let bad = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "nope")]))).unwrap()).await;
-        assert_eq!((bad.status, bad.headers.contains_key(header::SET_COOKIE), bad.body.contains("Incorrect email, password or authentication code")), (StatusCode::UNAUTHORIZED, false, true));
-        let evil = send(&e.app, Request::post("/ui/login").header("origin", "https://evil.test").header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "root-password")]))).unwrap()).await;
-        assert_eq!((evil.status, evil.headers.contains_key(header::SET_COOKIE)), (StatusCode::FORBIDDEN, false));
+        let bad = send(
+            &e.app,
+            Request::post("/ui/login")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body(&[
+                    ("email", "root@d1.org"),
+                    ("password", "nope"),
+                ])))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (
+                bad.status,
+                bad.headers.contains_key(header::SET_COOKIE),
+                bad.body
+                    .contains("Incorrect email, password or authentication code")
+            ),
+            (StatusCode::UNAUTHORIZED, false, true)
+        );
+        let evil = send(
+            &e.app,
+            Request::post("/ui/login")
+                .header("origin", "https://evil.test")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body(&[
+                    ("email", "root@d1.org"),
+                    ("password", "root-password"),
+                ])))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (evil.status, evil.headers.contains_key(header::SET_COOKIE)),
+            (StatusCode::FORBIDDEN, false)
+        );
 
         // the session cookie is host-locked, HttpOnly, SameSite and Secure behind https
-        let r = send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", "root@d1.org"), ("password", "root-password"), ("code", &otp(&e, "root@d1.org"))]))).unwrap()).await;
+        let r = send(
+            &e.app,
+            Request::post("/ui/login")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body(&[
+                    ("email", "root@d1.org"),
+                    ("password", "root-password"),
+                    ("code", &otp(&e, "root@d1.org")),
+                ])))
+                .unwrap(),
+        )
+        .await;
         let c = r.headers[header::SET_COOKIE].to_str().unwrap();
-        assert!(c.starts_with("__Host-p2j=") && c.contains("HttpOnly") && c.contains("SameSite=Lax") && c.contains("Secure") && c.contains("Path=/"), "{c}");
+        assert!(
+            c.starts_with("__Host-p2j=")
+                && c.contains("HttpOnly")
+                && c.contains("SameSite=Lax")
+                && c.contains("Secure")
+                && c.contains("Path=/"),
+            "{c}"
+        );
 
         let root = sign_in(&e, "root@d1.org", "root-password").await;
         // a POST needs the CSRF token and our own origin
-        assert_eq!(root.post_raw(&e, "/ui/domains", "name=new.org", Some(ORIGIN)).await.status, StatusCode::FORBIDDEN); // no token
-        assert_eq!(root.post_raw(&e, "/ui/domains", &format!("name=new.org&_csrf={}x", root.csrf), Some(ORIGIN)).await.status, StatusCode::FORBIDDEN); // wrong token
-        assert_eq!(root.post_raw(&e, "/ui/domains", &format!("name=new.org&_csrf={}", root.csrf), Some("https://evil.test")).await.status, StatusCode::FORBIDDEN); // right token, wrong origin
+        assert_eq!(
+            root.post_raw(&e, "/ui/domains", "name=new.org", Some(ORIGIN))
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        ); // no token
+        assert_eq!(
+            root.post_raw(
+                &e,
+                "/ui/domains",
+                &format!("name=new.org&_csrf={}x", root.csrf),
+                Some(ORIGIN)
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        ); // wrong token
+        assert_eq!(
+            root.post_raw(
+                &e,
+                "/ui/domains",
+                &format!("name=new.org&_csrf={}", root.csrf),
+                Some("https://evil.test")
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        ); // right token, wrong origin
         assert_eq!(e.store.domain_id("new.org").unwrap(), None);
-        assert_eq!(root.post(&e, "/ui/domains", &[("name", "new.org")]).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            root.post(&e, "/ui/domains", &[("name", "new.org")])
+                .await
+                .status,
+            StatusCode::SEE_OTHER
+        );
         assert!(e.store.domain_id("new.org").unwrap().is_some());
         // htmx sends the token as a header instead of a form field
-        let hx = send(&e.app, Request::post("/ui/domains").header("cookie", &root.cookie).header("origin", ORIGIN).header("x-csrf-token", &root.csrf).header("content-type", "application/x-www-form-urlencoded").body(Body::from("name=htmx.org")).unwrap()).await;
+        let hx = send(
+            &e.app,
+            Request::post("/ui/domains")
+                .header("cookie", &root.cookie)
+                .header("origin", ORIGIN)
+                .header("x-csrf-token", &root.csrf)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("name=htmx.org"))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(hx.status, StatusCode::SEE_OTHER);
 
         // an expired session is refused; logout ends the session server-side
@@ -1263,73 +2101,290 @@ mod tests {
         assert_eq!(me.get(&e, "/ui/me").await.status, StatusCode::SEE_OTHER);
         let me = sign_in(&e, "uma@d1.org", "uma-password").await;
         let out = me.post(&e, "/ui/logout", &[]).await;
-        assert!(out.headers[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
-        assert_eq!(me.get(&e, "/ui/me").await.headers[header::LOCATION], "/ui/login"); // the old cookie is dead
+        assert!(
+            out.headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(
+            me.get(&e, "/ui/me").await.headers[header::LOCATION],
+            "/ui/login"
+        ); // the old cookie is dead
 
         // static assets need no session and are never executable user content
-        let js = send(&e.app, Request::get("/ui/assets/htmx.min.js").body(Body::empty()).unwrap()).await;
-        assert_eq!((js.status, js.headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/javascript"), js.body.len() > 10_000), (StatusCode::OK, true, true));
-        assert_eq!(send(&e.app, Request::get("/ui/assets/..%2fCargo.toml").body(Body::empty()).unwrap()).await.status, StatusCode::NOT_FOUND);
+        let js = send(
+            &e.app,
+            Request::get("/ui/assets/htmx.min.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (
+                js.status,
+                js.headers[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/javascript"),
+                js.body.len() > 10_000
+            ),
+            (StatusCode::OK, true, true)
+        );
+        assert_eq!(
+            send(
+                &e.app,
+                Request::get("/ui/assets/..%2fCargo.toml")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .status,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
     async fn roles_keep_domains_and_superadmins_apart() {
         let e = setup();
-        let (d1, d2) = (e.store.domain_id("d1.org").unwrap().unwrap(), e.store.domain_id("d2.org").unwrap().unwrap());
-        let (root, dan, uma) = (sign_in(&e, "root@d1.org", "root-password").await, sign_in(&e, "dan@d1.org", "dan-password").await, sign_in(&e, "uma@d1.org", "uma-password").await);
+        let (d1, d2) = (
+            e.store.domain_id("d1.org").unwrap().unwrap(),
+            e.store.domain_id("d2.org").unwrap().unwrap(),
+        );
+        let (root, dan, uma) = (
+            sign_in(&e, "root@d1.org", "root-password").await,
+            sign_in(&e, "dan@d1.org", "dan-password").await,
+            sign_in(&e, "uma@d1.org", "uma-password").await,
+        );
         let id_of = |email: &str| e.store.account_by_email(email).unwrap().unwrap();
 
         // a plain user has no admin pages
-        assert_eq!(uma.get(&e, "/ui/domains").await.headers[header::LOCATION], "/ui/me");
-        assert_eq!(uma.get(&e, &format!("/ui/domains/{d1}")).await.status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            uma.get(&e, "/ui/domains").await.headers[header::LOCATION],
+            "/ui/me"
+        );
+        assert_eq!(
+            uma.get(&e, &format!("/ui/domains/{d1}")).await.status,
+            StatusCode::NOT_FOUND
+        );
         // a domain admin sees only their domain, and cannot add domains or admins
         let list = dan.get(&e, "/ui/domains").await.body;
         assert!(list.contains("d1.org") && !list.contains("d2.org"));
-        assert_eq!(dan.get(&e, &format!("/ui/domains/{d2}")).await.status, StatusCode::NOT_FOUND);
-        assert_eq!(dan.post(&e, "/ui/domains", &[("name", "x.org")]).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/admins"), &[("email", "uma@d1.org"), ("on", "1")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            dan.get(&e, &format!("/ui/domains/{d2}")).await.status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            dan.post(&e, "/ui/domains", &[("name", "x.org")])
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!("/ui/domains/{d1}/admins"),
+                &[("email", "uma@d1.org"), ("on", "1")]
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
         // the URL cannot be used to reach an account of another domain, or a superadmin
         let sam = id_of("sam@d2.org");
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{sam}/password"), &[("password", "hijacked-pw")]).await.status, StatusCode::NOT_FOUND);
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d2}/accounts/{sam}/password"), &[("password", "hijacked-pw")]).await.status, StatusCode::NOT_FOUND);
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{}/password", id_of("root@d1.org")), &[("password", "hijacked-pw")]).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(basic(&e, "sam@d2.org", "sam-password").await, StatusCode::OK); // nothing changed
-        assert_eq!(sign_in_status(&e, "root@d1.org", "root-password").await, StatusCode::SEE_OTHER);
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!("/ui/domains/{d1}/accounts/{sam}/password"),
+                &[("password", "hijacked-pw")]
+            )
+            .await
+            .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!("/ui/domains/{d2}/accounts/{sam}/password"),
+                &[("password", "hijacked-pw")]
+            )
+            .await
+            .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!(
+                    "/ui/domains/{d1}/accounts/{}/password",
+                    id_of("root@d1.org")
+                ),
+                &[("password", "hijacked-pw")]
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            basic(&e, "sam@d2.org", "sam-password").await,
+            StatusCode::OK
+        ); // nothing changed
+        assert_eq!(
+            sign_in_status(&e, "root@d1.org", "root-password").await,
+            StatusCode::SEE_OTHER
+        );
         // an account of d1 that also administers d2 is out of reach for the d1 admin: resetting it would be a way into d2
-        e.store.set_domain_admin("uma@d1.org", "d1.org", true).unwrap();
-        e.store.set_domain_admin("uma@d1.org", "d2.org", true).unwrap();
+        e.store
+            .set_domain_admin("uma@d1.org", "d1.org", true)
+            .unwrap();
+        e.store
+            .set_domain_admin("uma@d1.org", "d2.org", true)
+            .unwrap();
         let uma_id = id_of("uma@d1.org");
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{uma_id}/password"), &[("password", "hijacked-pw")]).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{uma_id}/enabled"), &[("enabled", "0")]).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(basic(&e, "uma@d1.org", "uma-password").await, StatusCode::OK);
-        e.store.set_domain_admin("uma@d1.org", "d2.org", false).unwrap(); // back to a plain d1 admin: now manageable (same powers as dan)
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{uma_id}/enabled"), &[("enabled", "1")]).await.status, StatusCode::SEE_OTHER);
-        e.store.set_domain_admin("uma@d1.org", "d1.org", false).unwrap();
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!("/ui/domains/{d1}/accounts/{uma_id}/password"),
+                &[("password", "hijacked-pw")]
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!("/ui/domains/{d1}/accounts/{uma_id}/enabled"),
+                &[("enabled", "0")]
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            basic(&e, "uma@d1.org", "uma-password").await,
+            StatusCode::OK
+        );
+        e.store
+            .set_domain_admin("uma@d1.org", "d2.org", false)
+            .unwrap(); // back to a plain d1 admin: now manageable (same powers as dan)
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!("/ui/domains/{d1}/accounts/{uma_id}/enabled"),
+                &[("enabled", "1")]
+            )
+            .await
+            .status,
+            StatusCode::SEE_OTHER
+        );
+        e.store
+            .set_domain_admin("uma@d1.org", "d1.org", false)
+            .unwrap();
 
         // domain admin work: add an account, an alias to it, and reject bad input with a flash message
-        let r = dan.post(&e, &format!("/ui/domains/{d1}/accounts"), &[("local", "zed"), ("password", "short")]).await;
-        assert!(dan.follow(&e, &r).await.body.contains("at least 8 characters"));
+        let r = dan
+            .post(
+                &e,
+                &format!("/ui/domains/{d1}/accounts"),
+                &[("local", "zed"), ("password", "short")],
+            )
+            .await;
+        assert!(
+            dan.follow(&e, &r)
+                .await
+                .body
+                .contains("at least 8 characters")
+        );
         assert_eq!(e.store.account_by_email("zed@d1.org").unwrap(), None);
-        let r = dan.post(&e, &format!("/ui/domains/{d1}/accounts"), &[("local", "zed"), ("password", "zed-password")]).await;
-        assert!(dan.follow(&e, &r).await.body.contains("Created zed@d1.org."));
-        assert_eq!(basic(&e, "zed@d1.org", "zed-password").await, StatusCode::OK);
-        let r = dan.post(&e, &format!("/ui/domains/{d1}/aliases"), &[("local", "sales"), ("targets", "zed@d1.org, uma@d1.org")]).await;
+        let r = dan
+            .post(
+                &e,
+                &format!("/ui/domains/{d1}/accounts"),
+                &[("local", "zed"), ("password", "zed-password")],
+            )
+            .await;
+        assert!(
+            dan.follow(&e, &r)
+                .await
+                .body
+                .contains("Created zed@d1.org.")
+        );
+        assert_eq!(
+            basic(&e, "zed@d1.org", "zed-password").await,
+            StatusCode::OK
+        );
+        let r = dan
+            .post(
+                &e,
+                &format!("/ui/domains/{d1}/aliases"),
+                &[("local", "sales"), ("targets", "zed@d1.org, uma@d1.org")],
+            )
+            .await;
         let page = dan.follow(&e, &r).await.body;
         assert!(page.contains("Saved sales@d1.org.") && page.contains("zed@d1.org, uma@d1.org"));
         assert_eq!(e.store.resolve_recipient("sales@d1.org").unwrap().len(), 2);
         // an alias may only point at accounts the admin manages; what they typed is shown escaped, never as markup
-        let r = dan.post(&e, &format!("/ui/domains/{d1}/aliases"), &[("local", "leak"), ("targets", "sam@d2.org")]).await;
-        assert!(dan.follow(&e, &r).await.body.contains("not an account you manage"));
-        let r = dan.post(&e, &format!("/ui/domains/{d1}/aliases"), &[("local", "x"), ("targets", "<img src=x onerror=alert(1)>")]).await;
+        let r = dan
+            .post(
+                &e,
+                &format!("/ui/domains/{d1}/aliases"),
+                &[("local", "leak"), ("targets", "sam@d2.org")],
+            )
+            .await;
+        assert!(
+            dan.follow(&e, &r)
+                .await
+                .body
+                .contains("not an account you manage")
+        );
+        let r = dan
+            .post(
+                &e,
+                &format!("/ui/domains/{d1}/aliases"),
+                &[("local", "x"), ("targets", "<img src=x onerror=alert(1)>")],
+            )
+            .await;
         let page = dan.follow(&e, &r).await.body;
-        assert!(page.contains("&#60;img") && !page.contains("<img"), "{page}"); // askama escapes < as &#60;
+        assert!(
+            page.contains("&#60;img") && !page.contains("<img"),
+            "{page}"
+        ); // askama escapes < as &#60;
         // deleting through another domain's URL does nothing
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/aliases/delete"), &[("address", "sales@d1.org")]).await.status, StatusCode::SEE_OTHER);
-        assert!(e.store.resolve_recipient("sales@d1.org").unwrap().is_empty());
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!("/ui/domains/{d1}/aliases/delete"),
+                &[("address", "sales@d1.org")]
+            )
+            .await
+            .status,
+            StatusCode::SEE_OTHER
+        );
+        assert!(
+            e.store
+                .resolve_recipient("sales@d1.org")
+                .unwrap()
+                .is_empty()
+        );
         // a superadmin can do what a domain admin cannot
-        assert_eq!(root.post(&e, &format!("/ui/domains/{d2}/admins"), &[("email", "sam@d2.org"), ("on", "1")]).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            root.post(
+                &e,
+                &format!("/ui/domains/{d2}/admins"),
+                &[("email", "sam@d2.org"), ("on", "1")]
+            )
+            .await
+            .status,
+            StatusCode::SEE_OTHER
+        );
         assert_eq!(e.store.admin_domains(sam).unwrap(), vec![d2]);
-        assert!(root.get(&e, &format!("/ui/domains/{d2}")).await.body.contains("sam@d2.org"));
+        assert!(
+            root.get(&e, &format!("/ui/domains/{d2}"))
+                .await
+                .body
+                .contains("sam@d2.org")
+        );
     }
 
     #[tokio::test]
@@ -1337,41 +2392,121 @@ mod tests {
         let e = setup();
         let uma = sign_in(&e, "uma@d1.org", "uma-password").await;
         let acct = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
-        assert!(uma.get(&e, "/ui/me/sieve").await.body.contains("+ New script"));
+        assert!(
+            uma.get(&e, "/ui/me/sieve")
+                .await
+                .body
+                .contains("+ New script")
+        );
 
         // a script that does not compile is refused on the same page, keeps what was typed, and stores nothing
-        let r = uma.post(&e, "/ui/me/sieve/save", &[("name", "main"), ("content", "fileinto \"x\"; garbage(")]).await;
+        let r = uma
+            .post(
+                &e,
+                "/ui/me/sieve/save",
+                &[("name", "main"), ("content", "fileinto \"x\"; garbage(")],
+            )
+            .await;
         assert_eq!(r.status, StatusCode::OK);
-        assert!(r.body.contains("The script is not valid") && r.body.contains("garbage("), "{}", r.body);
+        assert!(
+            r.body.contains("The script is not valid") && r.body.contains("garbage("),
+            "{}",
+            r.body
+        );
         assert!(e.store.scripts(acct).unwrap().is_empty());
 
         // save and activate; the text is shown back HTML-escaped
         let script = "require \"fileinto\";\n# <b>note</b>\nfileinto \"Lists\";";
-        let r = uma.post(&e, "/ui/me/sieve/save", &[("name", "main"), ("content", script), ("activate", "1")]).await;
+        let r = uma
+            .post(
+                &e,
+                "/ui/me/sieve/save",
+                &[("name", "main"), ("content", script), ("activate", "1")],
+            )
+            .await;
         let page = uma.follow(&e, &r).await;
-        assert!(page.body.contains("Script saved and active.") && page.body.contains("&#60;b&#62;note&#60;/b&#62;") && !page.body.contains("<b>note</b>"), "{}", page.body);
+        assert!(
+            page.body.contains("Script saved and active.")
+                && page.body.contains("&#60;b&#62;note&#60;/b&#62;")
+                && !page.body.contains("<b>note</b>"),
+            "{}",
+            page.body
+        );
         let list = e.store.scripts(acct).unwrap();
-        assert_eq!((list.len(), list[0].name.as_str(), list[0].active), (1, "main", true));
+        assert_eq!(
+            (list.len(), list[0].name.as_str(), list[0].active),
+            (1, "main", true)
+        );
         let id = list[0].id.to_string();
-        assert_eq!(e.store.script_text(acct, list[0].id).unwrap().as_deref(), Some(script));
+        assert_eq!(
+            e.store.script_text(acct, list[0].id).unwrap().as_deref(),
+            Some(script)
+        );
 
         // an active script cannot be deleted; turning filtering off allows it
         let r = uma.post(&e, "/ui/me/sieve/delete", &[("id", &id)]).await;
-        assert!(uma.follow(&e, &r).await.body.contains("active or does not exist"));
+        assert!(
+            uma.follow(&e, &r)
+                .await
+                .body
+                .contains("active or does not exist")
+        );
         assert_eq!(e.store.scripts(acct).unwrap().len(), 1);
-        let r = uma.post(&e, "/ui/me/sieve/active", &[("id", &id), ("on", "0")]).await;
+        let r = uma
+            .post(&e, "/ui/me/sieve/active", &[("id", &id), ("on", "0")])
+            .await;
         assert!(uma.follow(&e, &r).await.body.contains("Filtering is off"));
         assert!(!e.store.scripts(acct).unwrap()[0].active);
 
         // another account cannot read or delete it; a forged or cross-origin post is refused
         let dan = sign_in(&e, "dan@d1.org", "dan-password").await;
-        assert!(uma.get(&e, &format!("/ui/me/sieve?id={id}")).await.body.contains("note")); // the marker is visible to its owner...
-        assert!(!dan.get(&e, &format!("/ui/me/sieve?id={id}")).await.body.contains("note</b>") && !dan.get(&e, &format!("/ui/me/sieve?id={id}")).await.body.contains("note&#60;")); // ...and not to others
+        assert!(
+            uma.get(&e, &format!("/ui/me/sieve?id={id}"))
+                .await
+                .body
+                .contains("note")
+        ); // the marker is visible to its owner...
+        assert!(
+            !dan.get(&e, &format!("/ui/me/sieve?id={id}"))
+                .await
+                .body
+                .contains("note</b>")
+                && !dan
+                    .get(&e, &format!("/ui/me/sieve?id={id}"))
+                    .await
+                    .body
+                    .contains("note&#60;")
+        ); // ...and not to others
         let r = dan.post(&e, "/ui/me/sieve/delete", &[("id", &id)]).await;
-        assert!(dan.follow(&e, &r).await.body.contains("active or does not exist"));
+        assert!(
+            dan.follow(&e, &r)
+                .await
+                .body
+                .contains("active or does not exist")
+        );
         assert_eq!(e.store.scripts(acct).unwrap().len(), 1);
-        assert_eq!(uma.post_raw(&e, "/ui/me/sieve/delete", &form_body(&[("id", &id)]), Some(ORIGIN)).await.status, StatusCode::FORBIDDEN); // no CSRF token
-        assert_eq!(uma.post_raw(&e, "/ui/me/sieve/delete", &form_body(&[("id", &id), ("_csrf", &uma.csrf)]), Some("https://evil.test")).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            uma.post_raw(
+                &e,
+                "/ui/me/sieve/delete",
+                &form_body(&[("id", &id)]),
+                Some(ORIGIN)
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        ); // no CSRF token
+        assert_eq!(
+            uma.post_raw(
+                &e,
+                "/ui/me/sieve/delete",
+                &form_body(&[("id", &id), ("_csrf", &uma.csrf)]),
+                Some("https://evil.test")
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
 
         let r = uma.post(&e, "/ui/me/sieve/delete", &[("id", &id)]).await;
         assert!(uma.follow(&e, &r).await.body.contains("Script deleted."));
@@ -1382,63 +2517,224 @@ mod tests {
     async fn password_change_and_disable_take_effect_immediately() {
         let e = setup();
         let d1 = e.store.domain_id("d1.org").unwrap().unwrap();
-        let (dan, uma) = (sign_in(&e, "dan@d1.org", "dan-password").await, sign_in(&e, "uma@d1.org", "uma-password").await);
+        let (dan, uma) = (
+            sign_in(&e, "dan@d1.org", "dan-password").await,
+            sign_in(&e, "uma@d1.org", "uma-password").await,
+        );
         let uid0 = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
-        let push_rows = || e.store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM push_subscriptions WHERE account_id=?", [uid0], |r| r.get::<_, i64>(0))?)).unwrap();
+        let push_rows = || {
+            e.store
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM push_subscriptions WHERE account_id=?",
+                        [uid0],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
         e.store.read(|c| Ok(c.execute("INSERT INTO push_subscriptions (account_id, device_client_id, url, verification_code, expires_at) VALUES (?,'d','https://relay.example.com/x','c',?)", rusqlite::params![uid0, now() + 3600])?)).unwrap();
         // warm the 60 s login cache, then change the password: the old one must stop working at once
-        assert_eq!(basic(&e, "uma@d1.org", "uma-password").await, StatusCode::OK);
-        let r = uma.post(&e, "/ui/me/password", &[("current", "wrong"), ("new", "new-password-1")]).await;
-        assert!(uma.follow(&e, &r).await.body.contains("current password is not correct"));
-        let r = uma.post(&e, "/ui/me/password", &[("current", "uma-password"), ("new", "new-password-1")]).await;
+        assert_eq!(
+            basic(&e, "uma@d1.org", "uma-password").await,
+            StatusCode::OK
+        );
+        let r = uma
+            .post(
+                &e,
+                "/ui/me/password",
+                &[("current", "wrong"), ("new", "new-password-1")],
+            )
+            .await;
+        assert!(
+            uma.follow(&e, &r)
+                .await
+                .body
+                .contains("current password is not correct")
+        );
+        let r = uma
+            .post(
+                &e,
+                "/ui/me/password",
+                &[("current", "uma-password"), ("new", "new-password-1")],
+            )
+            .await;
         assert!(uma.follow(&e, &r).await.body.contains("Password changed"));
-        assert_eq!((basic(&e, "uma@d1.org", "uma-password").await, basic(&e, "uma@d1.org", "new-password-1").await), (StatusCode::UNAUTHORIZED, StatusCode::OK));
+        assert_eq!(
+            (
+                basic(&e, "uma@d1.org", "uma-password").await,
+                basic(&e, "uma@d1.org", "new-password-1").await
+            ),
+            (StatusCode::UNAUTHORIZED, StatusCode::OK)
+        );
         assert_eq!(push_rows(), 0); // the devices that were signed in must sign in (and subscribe) again
         assert_eq!(uma.get(&e, "/ui/me").await.status, StatusCode::OK); // this session survives, other ones would not
 
         // a domain admin disabling an account cuts off password, cached login and web session together
         let uma2 = sign_in(&e, "uma@d1.org", "new-password-1").await;
-        assert_eq!(basic(&e, "uma@d1.org", "new-password-1").await, StatusCode::OK);
+        assert_eq!(
+            basic(&e, "uma@d1.org", "new-password-1").await,
+            StatusCode::OK
+        );
         let uid = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
-        assert_eq!(dan.post(&e, &format!("/ui/domains/{d1}/accounts/{uid}/enabled"), &[("enabled", "0")]).await.status, StatusCode::SEE_OTHER);
-        assert_eq!(basic(&e, "uma@d1.org", "new-password-1").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            dan.post(
+                &e,
+                &format!("/ui/domains/{d1}/accounts/{uid}/enabled"),
+                &[("enabled", "0")]
+            )
+            .await
+            .status,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            basic(&e, "uma@d1.org", "new-password-1").await,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(uma2.get(&e, "/ui/me").await.status, StatusCode::SEE_OTHER);
-        assert_eq!(sign_in_status(&e, "uma@d1.org", "new-password-1").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            sign_in_status(&e, "uma@d1.org", "new-password-1").await,
+            StatusCode::UNAUTHORIZED
+        );
         // nobody can disable themselves
         let did = e.store.account_by_email("dan@d1.org").unwrap().unwrap();
-        let r = dan.post(&e, &format!("/ui/domains/{d1}/accounts/{did}/enabled"), &[("enabled", "0")]).await;
-        assert!(dan.follow(&e, &r).await.body.contains("cannot disable your own account"));
+        let r = dan
+            .post(
+                &e,
+                &format!("/ui/domains/{d1}/accounts/{did}/enabled"),
+                &[("enabled", "0")],
+            )
+            .await;
+        assert!(
+            dan.follow(&e, &r)
+                .await
+                .body
+                .contains("cannot disable your own account")
+        );
         assert_eq!(dan.get(&e, "/ui/me").await.status, StatusCode::OK);
     }
 
     #[tokio::test]
     async fn integrations_store_tokens_encrypted_for_superadmins_only() {
         let e = setup();
-        let (root, dan) = (sign_in(&e, "root@d1.org", "root-password").await, sign_in(&e, "dan@d1.org", "dan-password").await);
+        let (root, dan) = (
+            sign_in(&e, "root@d1.org", "root-password").await,
+            sign_in(&e, "dan@d1.org", "dan-password").await,
+        );
         // a domain admin cannot see or change credentials
-        assert_eq!(dan.get(&e, "/ui/integrations").await.status, StatusCode::FORBIDDEN);
-        assert_eq!(dan.post(&e, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "stolen"), ("action", "set")]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            dan.get(&e, "/ui/integrations").await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            dan.post(
+                &e,
+                "/ui/integrations/secret",
+                &[
+                    ("name", "cloudflare_token"),
+                    ("value", "stolen"),
+                    ("action", "set")
+                ]
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
         assert!(!crate::secrets::is_set(&e.store, "cloudflare_token").unwrap());
 
         let page = root.get(&e, "/ui/integrations").await.body;
-        assert!(page.contains("Cloudflare API token") && page.contains("not set"), "{page}");
-        let r = root.post(&e, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "  cf-token-1234567890  "), ("action", "set")]).await;
+        assert!(
+            page.contains("Cloudflare API token") && page.contains("not set"),
+            "{page}"
+        );
+        let r = root
+            .post(
+                &e,
+                "/ui/integrations/secret",
+                &[
+                    ("name", "cloudflare_token"),
+                    ("value", "  cf-token-1234567890  "),
+                    ("action", "set"),
+                ],
+            )
+            .await;
         let page = root.follow(&e, &r).await.body;
-        assert!(page.contains("Cloudflare API token saved.") && page.contains("badge text-bg-success"), "{page}");
+        assert!(
+            page.contains("Cloudflare API token saved.") && page.contains("badge text-bg-success"),
+            "{page}"
+        );
         // stored encrypted, never echoed back, and the change is in the audit log (without the value)
-        let raw: Vec<u8> = e.store.read(|c| Ok(c.query_row("SELECT value FROM secrets WHERE name='cloudflare_token'", [], |r| r.get(0))?)).unwrap();
+        let raw: Vec<u8> = e
+            .store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT value FROM secrets WHERE name='cloudflare_token'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("cf-token-1234567890"));
         let page = root.get(&e, "/ui/integrations").await.body;
-        assert!(!page.contains("cf-token-1234567890") && page.contains("set Cloudflare API token") && page.contains("root@d1.org"));
-        assert!(e.store.recent_audit(10).unwrap().iter().all(|(_, _, ev)| !ev.contains("cf-token")));
+        assert!(
+            !page.contains("cf-token-1234567890")
+                && page.contains("set Cloudflare API token")
+                && page.contains("root@d1.org")
+        );
+        assert!(
+            e.store
+                .recent_audit(10)
+                .unwrap()
+                .iter()
+                .all(|(_, _, ev)| !ev.contains("cf-token"))
+        );
         // junk values, unknown names and a missing key are refused
         for bad in ["", "two words", "tab\there", &"x".repeat(600)] {
-            let r = root.post(&e, "/ui/integrations/secret", &[("name", "postmark_account_token"), ("value", bad), ("action", "set")]).await;
-            assert!(root.follow(&e, &r).await.body.contains("does not look like an API token"), "{bad:?}");
+            let r = root
+                .post(
+                    &e,
+                    "/ui/integrations/secret",
+                    &[
+                        ("name", "postmark_account_token"),
+                        ("value", bad),
+                        ("action", "set"),
+                    ],
+                )
+                .await;
+            assert!(
+                root.follow(&e, &r)
+                    .await
+                    .body
+                    .contains("does not look like an API token"),
+                "{bad:?}"
+            );
         }
         assert!(!crate::secrets::is_set(&e.store, "postmark_account_token").unwrap());
-        assert_eq!(root.post(&e, "/ui/integrations/secret", &[("name", "oidc_signing_key"), ("value", "x"), ("action", "remove")]).await.status, StatusCode::NOT_FOUND);
-        let r = root.post(&e, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "-"), ("action", "remove")]).await;
+        assert_eq!(
+            root.post(
+                &e,
+                "/ui/integrations/secret",
+                &[
+                    ("name", "oidc_signing_key"),
+                    ("value", "x"),
+                    ("action", "remove")
+                ]
+            )
+            .await
+            .status,
+            StatusCode::NOT_FOUND
+        );
+        let r = root
+            .post(
+                &e,
+                "/ui/integrations/secret",
+                &[
+                    ("name", "cloudflare_token"),
+                    ("value", "-"),
+                    ("action", "remove"),
+                ],
+            )
+            .await;
         assert!(root.follow(&e, &r).await.body.contains("removed."));
         assert!(!crate::secrets::is_set(&e.store, "cloudflare_token").unwrap());
         // without a key the page says so and saving is refused
@@ -1449,11 +2745,34 @@ mod tests {
         store.set_role("a@b.org", "superadmin").unwrap();
         enrol(&store, "a@b.org");
         let j = Jmap::new(store.clone(), ORIGIN, Default::default());
-        let nokey = Env { app: router(j.clone()).merge(crate::jmap::router(j)), store };
+        let nokey = Env {
+            app: router(j.clone()).merge(crate::jmap::router(j)),
+            store,
+        };
         let b = sign_in(&nokey, "a@b.org", "password-1").await;
-        assert!(b.get(&nokey, "/ui/integrations").await.body.contains("No encryption key is configured"));
-        let r = b.post(&nokey, "/ui/integrations/secret", &[("name", "cloudflare_token"), ("value", "abc123"), ("action", "set")]).await;
-        assert!(b.follow(&nokey, &r).await.body.contains("No encryption key is configured."));
+        assert!(
+            b.get(&nokey, "/ui/integrations")
+                .await
+                .body
+                .contains("No encryption key is configured")
+        );
+        let r = b
+            .post(
+                &nokey,
+                "/ui/integrations/secret",
+                &[
+                    ("name", "cloudflare_token"),
+                    ("value", "abc123"),
+                    ("action", "set"),
+                ],
+            )
+            .await;
+        assert!(
+            b.follow(&nokey, &r)
+                .await
+                .body
+                .contains("No encryption key is configured.")
+        );
         assert!(!crate::secrets::is_set(&nokey.store, "cloudflare_token").unwrap());
     }
 
@@ -1463,38 +2782,88 @@ mod tests {
         let dir = tempfile::tempdir().unwrap().keep();
         let store = Arc::new(Store::open(&dir).unwrap());
         store.create_domain("example.com").unwrap();
-        for (e, pw) in [("root@example.com", "root-password"), ("dan@example.com", "dan-password")] {
+        for (e, pw) in [
+            ("root@example.com", "root-password"),
+            ("dan@example.com", "dan-password"),
+        ] {
             store.create_account(e).unwrap();
             store.set_password(e, pw).unwrap();
         }
         store.set_role("root@example.com", "superadmin").unwrap();
         enrol(&store, "root@example.com");
-        store.set_domain_admin("dan@example.com", "example.com", true).unwrap();
+        store
+            .set_domain_admin("dan@example.com", "example.com", true)
+            .unwrap();
         let key = dir.join("key");
         crate::secrets::generate_key_file(&key).unwrap();
         let vault = crate::secrets::Vault::from_file(&key).unwrap();
         vault.put(&store, "cloudflare_token", "good-token").unwrap();
-        vault.put(&store, "postmark_account_token", pmm::ACCOUNT).unwrap();
+        vault
+            .put(&store, "postmark_account_token", pmm::ACCOUNT)
+            .unwrap();
         let (cf, pm): (cfm::S, pmm::S) = (Default::default(), Default::default());
-        let cfg = crate::wizard::Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await };
-        let j = Jmap::new(store.clone(), ORIGIN, Default::default()).with_vault(vault).with_integrations(cfg);
-        let e = Env { app: router(j.clone()).merge(crate::jmap::router(j)), store };
-        let (root, dan) = (sign_in(&e, "root@example.com", "root-password").await, sign_in(&e, "dan@example.com", "dan-password").await);
+        let cfg = crate::wizard::Integrations {
+            cf_base: cfm::serve(cf.clone()).await.base.clone(),
+            pm_base: pmm::serve(pm.clone()).await,
+        };
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default())
+            .with_vault(vault)
+            .with_integrations(cfg);
+        let e = Env {
+            app: router(j.clone()).merge(crate::jmap::router(j)),
+            store,
+        };
+        let (root, dan) = (
+            sign_in(&e, "root@example.com", "root-password").await,
+            sign_in(&e, "dan@example.com", "dan-password").await,
+        );
 
         // the domain admin sees the status but cannot run, check or change anything
         let page = dan.get(&e, "/ui/domains/1").await.body;
-        assert!(page.contains("Not set up yet") && !page.contains("Run setup"), "{page}");
-        assert_eq!(dan.post(&e, "/ui/domains/1/setup/run", &[]).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(dan.post(&e, "/ui/domains/1/setup/inbound-name", &[("name", "in.example.com")]).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(dan.get(&e, "/ui/domains/1/drift").await.status, StatusCode::FORBIDDEN);
+        assert!(
+            page.contains("Not set up yet") && !page.contains("Run setup"),
+            "{page}"
+        );
+        assert_eq!(
+            dan.post(&e, "/ui/domains/1/setup/run", &[]).await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            dan.post(
+                &e,
+                "/ui/domains/1/setup/inbound-name",
+                &[("name", "in.example.com")]
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            dan.get(&e, "/ui/domains/1/drift").await.status,
+            StatusCode::FORBIDDEN
+        );
         assert!(cf.lock().unwrap().batches.is_empty() && pm.lock().unwrap().servers.is_empty());
 
         // a superadmin runs it: DNS is written, then it waits for Postmark to see the records
-        assert!(root.get(&e, "/ui/domains/1").await.body.contains("Run setup"));
+        assert!(
+            root.get(&e, "/ui/domains/1")
+                .await
+                .body
+                .contains("Run setup")
+        );
         let r = root.post(&e, "/ui/domains/1/setup/run", &[]).await;
         let page = root.follow(&e, &r).await.body;
-        assert!(page.contains("DKIM and Return-Path: Postmark cannot see the DNS records yet"), "{page}");
-        assert!(page.contains("Cloudflare zone") && page.contains("DNS records") && page.contains("badge text-bg-warning") && !page.contains(">ready<"), "{page}");
+        assert!(
+            page.contains("DKIM and Return-Path: Postmark cannot see the DNS records yet"),
+            "{page}"
+        );
+        assert!(
+            page.contains("Cloudflare zone")
+                && page.contains("DNS records")
+                && page.contains("badge text-bg-warning")
+                && !page.contains(">ready<"),
+            "{page}"
+        );
         assert_eq!(cf.lock().unwrap().records.len(), 3);
         // the domain admin now sees the same status, still without controls
         let seen = dan.get(&e, "/ui/domains/1").await.body;
@@ -1502,25 +2871,68 @@ mod tests {
 
         // the drift view is read-only and lists what it compared
         let drift = root.get(&e, "/ui/domains/1/drift").await.body;
-        assert!(drift.contains("DNS MX example.com") && drift.contains("Postmark inbound hook") && drift.contains("as expected"), "{drift}");
+        assert!(
+            drift.contains("DNS MX example.com")
+                && drift.contains("Postmark inbound hook")
+                && drift.contains("as expected"),
+            "{drift}"
+        );
 
         // DNS and the MX become visible; running again completes the setup
         pm.lock().unwrap().dns_visible = true;
         pm.lock().unwrap().mx_visible = true;
         let r = root.post(&e, "/ui/domains/1/setup/run", &[]).await;
         let page = root.follow(&e, &r).await.body;
-        assert!(page.contains("Setup is complete.") && page.contains(">ready<"), "{page}");
-        assert!(e.store.recent_audit(10).unwrap().iter().any(|(_, who, ev)| who == "root@example.com" && ev == "ran the Cloudflare and Postmark setup for example.com"));
+        assert!(
+            page.contains("Setup is complete.") && page.contains(">ready<"),
+            "{page}"
+        );
+        assert!(
+            e.store
+                .recent_audit(10)
+                .unwrap()
+                .iter()
+                .any(|(_, who, ev)| who == "root@example.com"
+                    && ev == "ran the Cloudflare and Postmark setup for example.com")
+        );
         // the inbound name may only be the domain or one of its subdomains
-        let r = root.post(&e, "/ui/domains/1/setup/inbound-name", &[("name", "evil.org")]).await;
-        assert!(root.follow(&e, &r).await.body.contains("must be example.com or a subdomain of it"));
-        let r = root.post(&e, "/ui/domains/1/setup/inbound-name", &[("name", "in.example.com")]).await;
-        assert!(root.follow(&e, &r).await.body.contains("Inbound name saved"));
-        assert!(root.get(&e, "/ui/domains/1").await.body.contains("value=\"in.example.com\""));
+        let r = root
+            .post(
+                &e,
+                "/ui/domains/1/setup/inbound-name",
+                &[("name", "evil.org")],
+            )
+            .await;
+        assert!(
+            root.follow(&e, &r)
+                .await
+                .body
+                .contains("must be example.com or a subdomain of it")
+        );
+        let r = root
+            .post(
+                &e,
+                "/ui/domains/1/setup/inbound-name",
+                &[("name", "in.example.com")],
+            )
+            .await;
+        assert!(
+            root.follow(&e, &r)
+                .await
+                .body
+                .contains("Inbound name saved")
+        );
+        assert!(
+            root.get(&e, "/ui/domains/1")
+                .await
+                .body
+                .contains("value=\"in.example.com\"")
+        );
     }
 
     #[tokio::test]
-    async fn a_console_admin_sets_up_tokens_a_domain_its_postmark_server_and_dns_from_the_ui_alone() {
+    async fn a_console_admin_sets_up_tokens_a_domain_its_postmark_server_and_dns_from_the_ui_alone()
+    {
         use crate::{cloudflare::tests as cfm, pm_admin::tests as pmm};
         let dir = tempfile::tempdir().unwrap().keep();
         let store = Arc::new(Store::open(&dir).unwrap());
@@ -1533,34 +2945,84 @@ mod tests {
         crate::secrets::generate_key_file(&key).unwrap();
         let vault = crate::secrets::Vault::from_file(&key).unwrap();
         let (cf, pm): (cfm::S, pmm::S) = (Default::default(), Default::default());
-        let cfg = crate::wizard::Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await };
-        let j = Jmap::new(store.clone(), ORIGIN, Default::default()).with_vault(vault.clone()).with_integrations(cfg);
-        let e = Env { app: router(j.clone()).merge(crate::jmap::router(j)), store };
+        let cfg = crate::wizard::Integrations {
+            cf_base: cfm::serve(cf.clone()).await.base.clone(),
+            pm_base: pmm::serve(pm.clone()).await,
+        };
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default())
+            .with_vault(vault.clone())
+            .with_integrations(cfg);
+        let e = Env {
+            app: router(j.clone()).merge(crate::jmap::router(j)),
+            store,
+        };
         let root = sign_in(&e, "root.admin", "root-password").await;
 
         // a domain first: its page says which tokens setup still needs, and links to where they go
-        let r = root.post(&e, "/ui/domains", &[("name", "example.com")]).await;
+        let r = root
+            .post(&e, "/ui/domains", &[("name", "example.com")])
+            .await;
         assert_eq!(r.status, StatusCode::SEE_OTHER);
         let page = root.get(&e, "/ui/domains/1").await.body;
-        assert!(page.contains("Setup needs the Postmark Account API token and the Cloudflare API token") && page.contains("href=\"/ui/integrations\""), "{page}");
+        assert!(
+            page.contains(
+                "Setup needs the Postmark Account API token and the Cloudflare API token"
+            ) && page.contains("href=\"/ui/integrations\""),
+            "{page}"
+        );
         // the two tokens, in the browser
-        for (name, value) in [("postmark_account_token", pmm::ACCOUNT), ("cloudflare_token", "good-token")] {
-            let r = root.post(&e, "/ui/integrations/secret", &[("name", name), ("value", value), ("action", "set")]).await;
+        for (name, value) in [
+            ("postmark_account_token", pmm::ACCOUNT),
+            ("cloudflare_token", "good-token"),
+        ] {
+            let r = root
+                .post(
+                    &e,
+                    "/ui/integrations/secret",
+                    &[("name", name), ("value", value), ("action", "set")],
+                )
+                .await;
             assert!(root.follow(&e, &r).await.body.contains("saved."), "{name}");
         }
-        assert!(!root.get(&e, "/ui/domains/1").await.body.contains("Setup needs"));
+        assert!(
+            !root
+                .get(&e, "/ui/domains/1")
+                .await
+                .body
+                .contains("Setup needs")
+        );
         pm.lock().unwrap().dns_visible = true;
         pm.lock().unwrap().mx_visible = true;
         let r = root.post(&e, "/ui/domains/1/setup/run", &[]).await;
         let page = root.follow(&e, &r).await.body;
-        assert!(page.contains("Setup is complete.") && page.contains(">ready<"), "{page}");
+        assert!(
+            page.contains("Setup is complete.") && page.contains(">ready<"),
+            "{page}"
+        );
 
         // the Postmark server exists, its token and this domain's own hook login are in the vault, and the hook URL carries them
-        let hook = vault.get(&e.store, "pm_hook_secret/example.com").unwrap().unwrap();
+        let hook = vault
+            .get(&e.store, "pm_hook_secret/example.com")
+            .unwrap()
+            .unwrap();
         assert_eq!(hook.len(), 32);
-        assert!(vault.get(&e.store, "pm_server_token/example.com").unwrap().is_some());
-        let url = pm.lock().unwrap().servers[0]["InboundHookUrl"].as_str().unwrap().to_string();
-        assert_eq!(url, format!("https://example.com:{hook}@{}/hooks/inbound", ORIGIN.strip_prefix("https://").unwrap()));
+        assert!(
+            vault
+                .get(&e.store, "pm_server_token/example.com")
+                .unwrap()
+                .is_some()
+        );
+        let url = pm.lock().unwrap().servers[0]["InboundHookUrl"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            url,
+            format!(
+                "https://example.com:{hook}@{}/hooks/inbound",
+                ORIGIN.strip_prefix("https://").unwrap()
+            )
+        );
         assert_eq!(cf.lock().unwrap().records.len(), 3);
         // the administrator has no address: the account page shows nothing to send as
         assert!(root.get(&e, "/ui/me").await.body.contains("root.admin"));
@@ -1571,48 +3033,143 @@ mod tests {
         let e = setup();
         let post = |fields: Vec<(&str, String)>| {
             let f: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&f))).unwrap())
+            send(
+                &e.app,
+                Request::post("/ui/login")
+                    .header("origin", ORIGIN)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form_body(&f)))
+                    .unwrap(),
+            )
         };
         // a superadmin without 2FA can sign in, but only reaches the account page
         let root = e.store.account_by_email("root@d1.org").unwrap().unwrap();
         e.store.totp_disable(root).unwrap();
         let b = sign_in(&e, "root@d1.org", "root-password").await;
         let r = b.get(&e, "/ui/domains").await;
-        assert_eq!((r.status, r.headers[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/ui/me"));
+        assert_eq!(
+            (r.status, r.headers[header::LOCATION].to_str().unwrap()),
+            (StatusCode::SEE_OTHER, "/ui/me")
+        );
         assert!(b.get(&e, "/ui/me").await.body.contains("must turn this on"));
-        assert_eq!(basic(&e, "root@d1.org", "root-password").await, StatusCode::UNAUTHORIZED); // Basic cannot carry a second factor
+        assert_eq!(
+            basic(&e, "root@d1.org", "root-password").await,
+            StatusCode::UNAUTHORIZED
+        ); // Basic cannot carry a second factor
 
         // enrol: wrong code refused, right code shows recovery codes once
-        assert_eq!(b.post(&e, "/ui/me/2fa/start", &[]).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            b.post(&e, "/ui/me/2fa/start", &[]).await.status,
+            StatusCode::SEE_OTHER
+        );
         assert!(b.get(&e, "/ui/me").await.body.contains("user-select-all"));
-        assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/confirm", &[("password", "root-password"), ("code", "000000")]).await).await.body.contains("That code is not right"));
-        assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/confirm", &[("password", "wrong"), ("code", "000000")]).await).await.body.contains("password is not correct"));
+        assert!(
+            b.follow(
+                &e,
+                &b.post(
+                    &e,
+                    "/ui/me/2fa/confirm",
+                    &[("password", "root-password"), ("code", "000000")]
+                )
+                .await
+            )
+            .await
+            .body
+            .contains("That code is not right")
+        );
+        assert!(
+            b.follow(
+                &e,
+                &b.post(
+                    &e,
+                    "/ui/me/2fa/confirm",
+                    &[("password", "wrong"), ("code", "000000")]
+                )
+                .await
+            )
+            .await
+            .body
+            .contains("password is not correct")
+        );
         let key = e.store.totp_state(root).unwrap().0.unwrap();
-        let page = b.post(&e, "/ui/me/2fa/confirm", &[("password", "root-password"), ("code", &crate::totp::code_at(&key, (now() / 30) as u64))]).await;
+        let page = b
+            .post(
+                &e,
+                "/ui/me/2fa/confirm",
+                &[
+                    ("password", "root-password"),
+                    ("code", &crate::totp::code_at(&key, (now() / 30) as u64)),
+                ],
+            )
+            .await;
         assert_eq!(page.status, StatusCode::OK);
-        let recovery: Vec<String> = page.body.split("<li>").skip(1).map(|s| s.split("</li>").next().unwrap().to_string()).collect();
+        let recovery: Vec<String> = page
+            .body
+            .split("<li>")
+            .skip(1)
+            .map(|s| s.split("</li>").next().unwrap().to_string())
+            .collect();
         assert_eq!(recovery.len(), 8);
         assert_eq!(b.get(&e, "/ui/domains").await.status, StatusCode::OK); // the admin pages are open now
 
         // sign-in now needs the code; a recovery code works once
-        let login = |code: String| post(vec![("email", "root@d1.org".into()), ("password", "root-password".into()), ("code", code)]);
+        let login = |code: String| {
+            post(vec![
+                ("email", "root@d1.org".into()),
+                ("password", "root-password".into()),
+                ("code", code),
+            ])
+        };
         assert_eq!(login(String::new()).await.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(login("000000".into()).await.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(login(recovery[0].clone()).await.status, StatusCode::SEE_OTHER);
-        assert_eq!(login(recovery[0].clone()).await.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(sign_in_status(&e, "root@d1.org", "root-password").await, StatusCode::SEE_OTHER);
+        assert_eq!(
+            login("000000".into()).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            login(recovery[0].clone()).await.status,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            login(recovery[0].clone()).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sign_in_status(&e, "root@d1.org", "root-password").await,
+            StatusCode::SEE_OTHER
+        );
 
         // ten wrong codes lock the second factor even for the right password
         for _ in 0..12 {
             login("000000".into()).await;
         }
-        assert_eq!(login(recovery[1].clone()).await.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            login(recovery[1].clone()).await.status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
         // turning it off needs the password and a code
-        let b = Browser { cookie: b.cookie.clone(), csrf: b.csrf.clone() };
-        e.store.read(|c| Ok(c.execute("UPDATE accounts SET totp_last=0", [])?)).unwrap();
+        let b = Browser {
+            cookie: b.cookie.clone(),
+            csrf: b.csrf.clone(),
+        };
+        e.store
+            .read(|c| Ok(c.execute("UPDATE accounts SET totp_last=0", [])?))
+            .unwrap();
         let code = crate::totp::code_at(&key, (now() / 30) as u64);
-        assert!(b.follow(&e, &b.post(&e, "/ui/me/2fa/disable", &[("password", "nope"), ("code", &code)]).await).await.body.contains("Password or code is not correct"));
+        assert!(
+            b.follow(
+                &e,
+                &b.post(
+                    &e,
+                    "/ui/me/2fa/disable",
+                    &[("password", "nope"), ("code", &code)]
+                )
+                .await
+            )
+            .await
+            .body
+            .contains("Password or code is not correct")
+        );
     }
 
     #[tokio::test]
@@ -1623,26 +3180,107 @@ mod tests {
         let acct = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
         let inbox = e.store.mailbox_by_role(acct, "inbox").unwrap().unwrap().id;
         let raw = b"From: <b>Bob</b> <bob@x.org>\r\nTo: uma@d1.org\r\nSubject: <script>alert(1)</script> Invoice\r\nMessage-ID: <inv@x>\r\n\r\nbody\r\n";
-        let eid = crate::mail::deliver(&e.store, crate::mail::Delivery { acct, raw, mailbox_ids: vec![inbox], received_at: 1_700_000_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap().unwrap();
-        assert!(uma.get(&e, "/ui/me/recover").await.body.contains("Nothing to restore"));
-        let r = crate::jmap_mail::email_set(&e.store, acct, &serde_json::json!({"accountId": "x", "destroy": [crate::jmap_mail::id('e', eid)]})).ok().unwrap();
+        let eid = crate::mail::deliver(
+            &e.store,
+            crate::mail::Delivery {
+                acct,
+                raw,
+                mailbox_ids: vec![inbox],
+                received_at: 1_700_000_000,
+                spam_score: None,
+                keywords: vec![],
+                new_mail: false,
+                dedupe: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            uma.get(&e, "/ui/me/recover")
+                .await
+                .body
+                .contains("Nothing to restore")
+        );
+        let r = crate::jmap_mail::email_set(
+            &e.store,
+            acct,
+            &serde_json::json!({"accountId": "x", "destroy": [crate::jmap_mail::id('e', eid)]}),
+        )
+        .ok()
+        .unwrap();
         assert_eq!(r["destroyed"].as_array().unwrap().len(), 1);
         let page = uma.get(&e, "/ui/me/recover").await.body;
-        assert!(page.contains("Invoice") && page.contains("Restore"), "{page}");
+        assert!(
+            page.contains("Invoice") && page.contains("Restore"),
+            "{page}"
+        );
         assert!(!page.contains("<script>alert"), "the subject is escaped");
         assert!(!dan.get(&e, "/ui/me/recover").await.body.contains("Invoice")); // not shown to anyone else
         let id = eid.to_string();
         // no token or a foreign origin: refused, nothing restored; another user cannot restore it
-        assert_eq!(uma.post_raw(&e, "/ui/me/recover/restore", &form_body(&[("id", &id)]), Some(ORIGIN)).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(uma.post_raw(&e, "/ui/me/recover/restore", &form_body(&[("id", &id), ("_csrf", &uma.csrf)]), Some("https://evil.test")).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(dan.post(&e, "/ui/me/recover/restore", &[("id", &id)]).await.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            uma.post_raw(
+                &e,
+                "/ui/me/recover/restore",
+                &form_body(&[("id", &id)]),
+                Some(ORIGIN)
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            uma.post_raw(
+                &e,
+                "/ui/me/recover/restore",
+                &form_body(&[("id", &id), ("_csrf", &uma.csrf)]),
+                Some("https://evil.test")
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            dan.post(&e, "/ui/me/recover/restore", &[("id", &id)])
+                .await
+                .status,
+            StatusCode::SEE_OTHER
+        );
         assert_eq!(e.store.deleted_list(acct).unwrap().len(), 1);
         let dan_acct = e.store.account_by_email("dan@d1.org").unwrap().unwrap();
-        assert_eq!(crate::mail::query_mailbox(&e.store, dan_acct, e.store.mailbox_by_role(dan_acct, "inbox").unwrap().unwrap().id).unwrap().len(), 0);
+        assert_eq!(
+            crate::mail::query_mailbox(
+                &e.store,
+                dan_acct,
+                e.store
+                    .mailbox_by_role(dan_acct, "inbox")
+                    .unwrap()
+                    .unwrap()
+                    .id
+            )
+            .unwrap()
+            .len(),
+            0
+        );
         // the owner restores it
-        assert_eq!(uma.post(&e, "/ui/me/recover/restore", &[("id", &id)]).await.status, StatusCode::SEE_OTHER);
-        assert_eq!(crate::mail::query_mailbox(&e.store, acct, inbox).unwrap().len(), 1);
-        assert!(uma.get(&e, "/ui/me/recover").await.body.contains("Nothing to restore"));
+        assert_eq!(
+            uma.post(&e, "/ui/me/recover/restore", &[("id", &id)])
+                .await
+                .status,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            crate::mail::query_mailbox(&e.store, acct, inbox)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            uma.get(&e, "/ui/me/recover")
+                .await
+                .body
+                .contains("Nothing to restore")
+        );
         assert!(uma.get(&e, "/ui/me").await.body.contains("/ui/me/recover"));
     }
 
@@ -1655,117 +3293,330 @@ mod tests {
         let acct = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
         let (rp, origin) = e.store.passkey_site().unwrap();
         assert_eq!((rp.as_str(), origin.as_str()), ("mail.test", ORIGIN));
-        let json = |r: &Resp| serde_json::from_str::<serde_json::Value>(&r.body).unwrap_or_else(|_| panic!("not json: {}", r.body));
+        let json = |r: &Resp| {
+            serde_json::from_str::<serde_json::Value>(&r.body)
+                .unwrap_or_else(|_| panic!("not json: {}", r.body))
+        };
         let mut dev = Authenticator::new(3);
 
         // adding one asks for the password again, then hands out a challenge for this site only
-        assert_eq!(uma.post(&e, "/ui/me/passkeys/begin", &[("password", "wrong")]).await.status, StatusCode::FORBIDDEN);
-        let r = uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")]).await;
+        assert_eq!(
+            uma.post(&e, "/ui/me/passkeys/begin", &[("password", "wrong")])
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        let r = uma
+            .post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")])
+            .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let opts = json(&r);
         let pk = &opts["publicKey"];
-        assert_eq!((pk["rp"]["id"].clone(), pk["attestation"].clone(), pk["pubKeyCredParams"][0]["alg"].clone()), (serde_json::json!("mail.test"), serde_json::json!("none"), serde_json::json!(-7)));
-        let (cid, challenge) = (opts["cid"].as_str().unwrap().to_string(), B64.decode(pk["challenge"].as_str().unwrap()).unwrap());
+        assert_eq!(
+            (
+                pk["rp"]["id"].clone(),
+                pk["attestation"].clone(),
+                pk["pubKeyCredParams"][0]["alg"].clone()
+            ),
+            (
+                serde_json::json!("mail.test"),
+                serde_json::json!("none"),
+                serde_json::json!(-7)
+            )
+        );
+        let (cid, challenge) = (
+            opts["cid"].as_str().unwrap().to_string(),
+            B64.decode(pk["challenge"].as_str().unwrap()).unwrap(),
+        );
         let finish = |cid: &str, name: &str, reg: (Vec<u8>, Vec<u8>)| {
             let (uma, e, cid, name) = (&uma, &e, cid.to_string(), name.to_string());
-            async move { uma.post(e, "/ui/me/passkeys/finish", &[("cid", &cid), ("name", &name), ("clientDataJSON", &B64.encode(&reg.0)), ("attestationObject", &B64.encode(&reg.1))]).await }
+            async move {
+                uma.post(
+                    e,
+                    "/ui/me/passkeys/finish",
+                    &[
+                        ("cid", &cid),
+                        ("name", &name),
+                        ("clientDataJSON", &B64.encode(&reg.0)),
+                        ("attestationObject", &B64.encode(&reg.1)),
+                    ],
+                )
+                .await
+            }
         };
         // a registration made for another site is refused, and the challenge is spent even by that try
-        let r = finish(&cid, "x", dev.register(&rp, "https://evil.test", &challenge)).await;
+        let r = finish(
+            &cid,
+            "x",
+            dev.register(&rp, "https://evil.test", &challenge),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
-        assert!(json(&r)["error"].as_str().unwrap().contains("origin"), "{}", r.body);
-        assert_eq!(finish(&cid, "x", dev.register(&rp, &origin, &challenge)).await.status, StatusCode::BAD_REQUEST);
+        assert!(
+            json(&r)["error"].as_str().unwrap().contains("origin"),
+            "{}",
+            r.body
+        );
+        assert_eq!(
+            finish(&cid, "x", dev.register(&rp, &origin, &challenge))
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
         assert!(!e.store.has_passkey(acct).unwrap());
         // the same challenge cannot be used by another account either
         let dan = sign_in(&e, "dan@d1.org", "dan-password").await;
-        let opts = json(&uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")]).await);
-        let (cid, challenge) = (opts["cid"].as_str().unwrap().to_string(), B64.decode(opts["publicKey"]["challenge"].as_str().unwrap()).unwrap());
+        let opts = json(
+            &uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")])
+                .await,
+        );
+        let (cid, challenge) = (
+            opts["cid"].as_str().unwrap().to_string(),
+            B64.decode(opts["publicKey"]["challenge"].as_str().unwrap())
+                .unwrap(),
+        );
         let reg = dev.register(&rp, &origin, &challenge);
-        let r = dan.post(&e, "/ui/me/passkeys/finish", &[("cid", &cid), ("name", "stolen"), ("clientDataJSON", &B64.encode(&reg.0)), ("attestationObject", &B64.encode(&reg.1))]).await;
+        let r = dan
+            .post(
+                &e,
+                "/ui/me/passkeys/finish",
+                &[
+                    ("cid", &cid),
+                    ("name", "stolen"),
+                    ("clientDataJSON", &B64.encode(&reg.0)),
+                    ("attestationObject", &B64.encode(&reg.1)),
+                ],
+            )
+            .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
         // the owner's first try with a fresh challenge works; the name is escaped where it is shown
-        let opts = json(&uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")]).await);
-        let (cid, challenge) = (opts["cid"].as_str().unwrap().to_string(), B64.decode(opts["publicKey"]["challenge"].as_str().unwrap()).unwrap());
-        let r = finish(&cid, "Laptop <b>x</b>", dev.register(&rp, &origin, &challenge)).await;
+        let opts = json(
+            &uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")])
+                .await,
+        );
+        let (cid, challenge) = (
+            opts["cid"].as_str().unwrap().to_string(),
+            B64.decode(opts["publicKey"]["challenge"].as_str().unwrap())
+                .unwrap(),
+        );
+        let r = finish(
+            &cid,
+            "Laptop <b>x</b>",
+            dev.register(&rp, &origin, &challenge),
+        )
+        .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
         let page = uma.get(&e, "/ui/me").await.body;
-        assert!(page.contains("Laptop") && page.contains("&#60;b&#62;x") && !page.contains("<b>x</b>"), "the name is escaped");
+        assert!(
+            page.contains("Laptop") && page.contains("&#60;b&#62;x") && !page.contains("<b>x</b>"),
+            "the name is escaped"
+        );
         assert!(e.store.has_passkey(acct).unwrap() && e.store.basic_refused(acct).unwrap()); // password-only Basic can no longer carry the account
         // one authenticator credential belongs to one account
         let dan_acct = e.store.account_by_email("dan@d1.org").unwrap().unwrap();
-        let opts = e.store.passkey_register_options(dan_acct, "dan@d1.org").unwrap();
-        let (cid, challenge) = (opts["cid"].as_str().unwrap().to_string(), B64.decode(opts["publicKey"]["challenge"].as_str().unwrap()).unwrap());
+        let opts = e
+            .store
+            .passkey_register_options(dan_acct, "dan@d1.org")
+            .unwrap();
+        let (cid, challenge) = (
+            opts["cid"].as_str().unwrap().to_string(),
+            B64.decode(opts["publicKey"]["challenge"].as_str().unwrap())
+                .unwrap(),
+        );
         let (cd, att) = dev.register(&rp, &origin, &challenge);
         let r = e.store.passkey_register_finish(dan_acct, "same key", &serde_json::json!({"cid": cid, "clientDataJSON": B64.encode(cd), "attestationObject": B64.encode(att)}));
         assert_eq!(r.unwrap_err(), "That passkey is already registered.");
 
         // signing in: password, then the passkey in place of the code
         let start = |email: &str, pw: &str, origin: Option<&str>| {
-            let mut r = Request::post("/ui/login/passkey").header("content-type", "application/x-www-form-urlencoded");
+            let mut r = Request::post("/ui/login/passkey")
+                .header("content-type", "application/x-www-form-urlencoded");
             if let Some(o) = origin {
                 r = r.header("origin", o);
             }
-            send(&e.app, r.body(Body::from(form_body(&[("email", email), ("password", pw)]))).unwrap())
+            send(
+                &e.app,
+                r.body(Body::from(form_body(&[("email", email), ("password", pw)])))
+                    .unwrap(),
+            )
         };
-        assert_eq!(start("uma@d1.org", "uma-password", Some("https://evil.test")).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(start("uma@d1.org", "wrong", Some(ORIGIN)).await.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(start("dan@d1.org", "dan-password", Some(ORIGIN)).await.status, StatusCode::BAD_REQUEST); // no passkey on that account
+        assert_eq!(
+            start("uma@d1.org", "uma-password", Some("https://evil.test"))
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            start("uma@d1.org", "wrong", Some(ORIGIN)).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            start("dan@d1.org", "dan-password", Some(ORIGIN))
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        ); // no passkey on that account
         let signin = |email: &str, pw: &str, code: &str| {
-            let r = Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw), ("code", code)]))).unwrap();
+            let r = Request::post("/ui/login")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body(&[
+                    ("email", email),
+                    ("password", pw),
+                    ("code", code),
+                ])))
+                .unwrap();
             send(&e.app, r)
         };
         let answer = |dev: &mut Authenticator, o: &serde_json::Value| {
-            let ch = B64.decode(o["publicKey"]["challenge"].as_str().unwrap()).unwrap();
+            let ch = B64
+                .decode(o["publicKey"]["challenge"].as_str().unwrap())
+                .unwrap();
             let (cd, ad, sig) = dev.assert(&rp, &origin, &ch);
-            format!("passkey:{}", serde_json::json!({"cid": o["cid"], "id": B64.encode(&dev.cred_id), "clientDataJSON": B64.encode(cd), "authenticatorData": B64.encode(ad), "signature": B64.encode(sig)}))
+            format!(
+                "passkey:{}",
+                serde_json::json!({"cid": o["cid"], "id": B64.encode(&dev.cred_id), "clientDataJSON": B64.encode(cd), "authenticatorData": B64.encode(ad), "signature": B64.encode(sig)})
+            )
         };
         let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
-        assert_eq!(o["publicKey"]["allowCredentials"][0]["id"], serde_json::json!(B64.encode(&dev.cred_id)));
+        assert_eq!(
+            o["publicKey"]["allowCredentials"][0]["id"],
+            serde_json::json!(B64.encode(&dev.cred_id))
+        );
         let code = answer(&mut dev, &o);
-        assert_eq!(signin("uma@d1.org", "uma-password", "").await.status, StatusCode::UNAUTHORIZED); // the password alone is no longer enough
-        assert_eq!(signin("uma@d1.org", "wrong", &code).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            signin("uma@d1.org", "uma-password", "").await.status,
+            StatusCode::UNAUTHORIZED
+        ); // the password alone is no longer enough
+        assert_eq!(
+            signin("uma@d1.org", "wrong", &code).await.status,
+            StatusCode::UNAUTHORIZED
+        );
         let r = signin("uma@d1.org", "uma-password", &code).await;
         assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
         assert!(r.headers.get(header::SET_COOKIE).is_some());
-        assert_eq!(signin("uma@d1.org", "uma-password", &code).await.status, StatusCode::UNAUTHORIZED); // an answer works once
+        assert_eq!(
+            signin("uma@d1.org", "uma-password", &code).await.status,
+            StatusCode::UNAUTHORIZED
+        ); // an answer works once
         // somebody else's key, a stale counter (a cloned authenticator) and another account's challenge fail
         let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
         let mut other = Authenticator::new(4);
         other.cred_id = dev.cred_id.clone();
-        assert_eq!(signin("uma@d1.org", "uma-password", &answer(&mut other, &o)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            signin("uma@d1.org", "uma-password", &answer(&mut other, &o))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
         let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
         let mut clone = Authenticator::new(3);
         clone.count = 0; // the real one is at 1
-        assert_eq!(signin("uma@d1.org", "uma-password", &answer(&mut clone, &o)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            signin("uma@d1.org", "uma-password", &answer(&mut clone, &o))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
         let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
-        assert_eq!(signin("dan@d1.org", "dan-password", &answer(&mut dev, &o)).await.status, StatusCode::SEE_OTHER); // dan has no second factor: the code field is not looked at
+        assert_eq!(
+            signin("dan@d1.org", "dan-password", &answer(&mut dev, &o))
+                .await
+                .status,
+            StatusCode::SEE_OTHER
+        ); // dan has no second factor: the code field is not looked at
         let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
         let good = answer(&mut dev, &o);
-        assert_eq!(signin("uma@d1.org", "uma-password", &good).await.status, StatusCode::SEE_OTHER); // and the genuine one still works
+        assert_eq!(
+            signin("uma@d1.org", "uma-password", &good).await.status,
+            StatusCode::SEE_OTHER
+        ); // and the genuine one still works
 
         // with a second factor on, changing passkeys needs it as well as the password: a stolen session and password are not enough
         let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
         let code_for_add = answer(&mut dev, &o);
-        assert_eq!(uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")]).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password"), ("code", "123456")]).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password"), ("code", &code_for_add)]).await.status, StatusCode::OK);
+        assert_eq!(
+            uma.post(&e, "/ui/me/passkeys/begin", &[("password", "uma-password")])
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            uma.post(
+                &e,
+                "/ui/me/passkeys/begin",
+                &[("password", "uma-password"), ("code", "123456")]
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            uma.post(
+                &e,
+                "/ui/me/passkeys/begin",
+                &[("password", "uma-password"), ("code", &code_for_add)]
+            )
+            .await
+            .status,
+            StatusCode::OK
+        );
         // removing it needs the password and the passkey; with none left the password alone signs in again
         let id = e.store.passkeys(acct).unwrap()[0].id.clone();
-        uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "wrong")]).await;
-        uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "uma-password")]).await;
-        assert!(e.store.has_passkey(acct).unwrap(), "the password alone must not remove it");
+        uma.post(
+            &e,
+            "/ui/me/passkeys/delete",
+            &[("id", &id), ("password", "wrong")],
+        )
+        .await;
+        uma.post(
+            &e,
+            "/ui/me/passkeys/delete",
+            &[("id", &id), ("password", "uma-password")],
+        )
+        .await;
+        assert!(
+            e.store.has_passkey(acct).unwrap(),
+            "the password alone must not remove it"
+        );
         let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
         let code_for_delete = answer(&mut dev, &o);
-        uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "wrong"), ("code", &code_for_delete)]).await;
+        uma.post(
+            &e,
+            "/ui/me/passkeys/delete",
+            &[
+                ("id", &id),
+                ("password", "wrong"),
+                ("code", &code_for_delete),
+            ],
+        )
+        .await;
         assert!(e.store.has_passkey(acct).unwrap());
         let o = json(&start("uma@d1.org", "uma-password", Some(ORIGIN)).await);
         let code_for_delete = answer(&mut dev, &o);
-        uma.post(&e, "/ui/me/passkeys/delete", &[("id", &id), ("password", "uma-password"), ("code", &code_for_delete)]).await;
+        uma.post(
+            &e,
+            "/ui/me/passkeys/delete",
+            &[
+                ("id", &id),
+                ("password", "uma-password"),
+                ("code", &code_for_delete),
+            ],
+        )
+        .await;
         assert!(!e.store.has_passkey(acct).unwrap());
-        assert_eq!(signin("uma@d1.org", "uma-password", "").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            signin("uma@d1.org", "uma-password", "").await.status,
+            StatusCode::SEE_OTHER
+        );
         // the operator's reset clears every second factor
-        let opts = e.store.passkey_register_options(acct, "uma@d1.org").unwrap();
-        let ch = B64.decode(opts["publicKey"]["challenge"].as_str().unwrap()).unwrap();
+        let opts = e
+            .store
+            .passkey_register_options(acct, "uma@d1.org")
+            .unwrap();
+        let ch = B64
+            .decode(opts["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
         let (cd, att) = dev.register(&rp, &origin, &ch);
         e.store.passkey_register_finish(acct, "again", &serde_json::json!({"cid": opts["cid"], "clientDataJSON": B64.encode(cd), "attestationObject": B64.encode(att)})).unwrap();
         assert!(e.store.has_passkey(acct).unwrap());
@@ -1783,70 +3634,185 @@ mod tests {
         let mut dev = Authenticator::new(3);
         let opts = e.store.passkey_register_options(uma, "uma@d1.org").unwrap();
         let pk = &opts["publicKey"];
-        assert_eq!((pk["authenticatorSelection"]["residentKey"].clone(), pk["authenticatorSelection"]["userVerification"].clone()), (serde_json::json!("required"), serde_json::json!("required"))); // the passkey must be discoverable
-        let (cd, att) = dev.register(&rp, &origin, &B64.decode(pk["challenge"].as_str().unwrap()).unwrap());
+        assert_eq!(
+            (
+                pk["authenticatorSelection"]["residentKey"].clone(),
+                pk["authenticatorSelection"]["userVerification"].clone()
+            ),
+            (serde_json::json!("required"), serde_json::json!("required"))
+        ); // the passkey must be discoverable
+        let (cd, att) = dev.register(
+            &rp,
+            &origin,
+            &B64.decode(pk["challenge"].as_str().unwrap()).unwrap(),
+        );
         e.store.passkey_register_finish(uma, "laptop", &serde_json::json!({"cid": opts["cid"], "clientDataJSON": B64.encode(cd), "attestationObject": B64.encode(att)})).unwrap();
 
         let post = |path: &str, origin: Option<&str>, fields: &[(&str, &str)]| {
-            let mut r = Request::post(path).header("content-type", "application/x-www-form-urlencoded");
+            let mut r =
+                Request::post(path).header("content-type", "application/x-www-form-urlencoded");
             if let Some(o) = origin {
                 r = r.header("origin", o);
             }
             send(&e.app, r.body(Body::from(form_body(fields))).unwrap())
         };
-        let json = |r: &Resp| serde_json::from_str::<serde_json::Value>(&r.body).unwrap_or_else(|_| panic!("not json: {}", r.body));
+        let json = |r: &Resp| {
+            serde_json::from_str::<serde_json::Value>(&r.body)
+                .unwrap_or_else(|_| panic!("not json: {}", r.body))
+        };
         let challenge = || async {
             let r = post("/ui/login/passkey/options", Some(ORIGIN), &[]).await;
             assert_eq!(r.status, StatusCode::OK, "{}", r.body);
             let o = json(&r);
-            assert!(o["publicKey"]["allowCredentials"].as_array().unwrap().is_empty(), "no account is named up front");
+            assert!(
+                o["publicKey"]["allowCredentials"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "no account is named up front"
+            );
             assert_eq!(o["publicKey"]["userVerification"], "required");
-            (o["cid"].as_str().unwrap().to_string(), B64.decode(o["publicKey"]["challenge"].as_str().unwrap()).unwrap())
+            (
+                o["cid"].as_str().unwrap().to_string(),
+                B64.decode(o["publicKey"]["challenge"].as_str().unwrap())
+                    .unwrap(),
+            )
         };
         let finish = |cid: &str, id: &[u8], (cd, ad, sig): (Vec<u8>, Vec<u8>, Vec<u8>)| {
-            let fields = [("cid", cid.to_string()), ("id", B64.encode(id)), ("clientDataJSON", B64.encode(cd)), ("authenticatorData", B64.encode(ad)), ("signature", B64.encode(sig))];
+            let fields = [
+                ("cid", cid.to_string()),
+                ("id", B64.encode(id)),
+                ("clientDataJSON", B64.encode(cd)),
+                ("authenticatorData", B64.encode(ad)),
+                ("signature", B64.encode(sig)),
+            ];
             let post = &post;
             async move {
-                let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let fields: Vec<(&str, &str)> =
+                    fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 post("/ui/login/passkey/finish", Some(ORIGIN), &fields).await
             }
         };
-        assert_eq!(post("/ui/login/passkey/options", Some("https://evil.test"), &[]).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post("/ui/login/passkey/options", Some("https://evil.test"), &[])
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
 
         // the passkey alone: a session, and the cookie opens the account page
         let (cid, ch) = challenge().await;
         let r = finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        let cookie = r.headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
-        let me = send(&e.app, Request::get("/ui/me").header("cookie", &cookie).body(Body::empty()).unwrap()).await;
-        assert!(me.status == StatusCode::OK && me.body.contains("uma@d1.org"), "{}", me.body);
+        let cookie = r.headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let me = send(
+            &e.app,
+            Request::get("/ui/me")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            me.status == StatusCode::OK && me.body.contains("uma@d1.org"),
+            "{}",
+            me.body
+        );
         // the same answer works once
-        assert_eq!(finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
         // without user verification (a stolen key, no PIN) it does not
         let (cid, ch) = challenge().await;
-        assert_eq!(finish(&cid, &dev.cred_id.clone(), dev.assert(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            finish(&cid, &dev.cred_id.clone(), dev.assert(&rp, &origin, &ch))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
         // another device's signature under uma's credential id does not
         let (cid, ch) = challenge().await;
         let mut other = Authenticator::new(4);
         other.count = 5;
-        assert_eq!(finish(&cid, &dev.cred_id.clone(), other.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            finish(
+                &cid,
+                &dev.cred_id.clone(),
+                other.assert_uv(&rp, &origin, &ch)
+            )
+            .await
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
         // a credential nobody registered
         let (cid, ch) = challenge().await;
-        assert_eq!(finish(&cid, &other.cred_id.clone(), other.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            finish(
+                &cid,
+                &other.cred_id.clone(),
+                other.assert_uv(&rp, &origin, &ch)
+            )
+            .await
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
         // a challenge made for one account's password step is not a sign-in challenge
         let r = e.store.passkey_auth_options(uma).unwrap().unwrap();
-        let ch = B64.decode(r["publicKey"]["challenge"].as_str().unwrap()).unwrap();
-        assert_eq!(finish(r["cid"].as_str().unwrap(), &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        let ch = B64
+            .decode(r["publicKey"]["challenge"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            finish(
+                r["cid"].as_str().unwrap(),
+                &dev.cred_id.clone(),
+                dev.assert_uv(&rp, &origin, &ch)
+            )
+            .await
+            .status,
+            StatusCode::UNAUTHORIZED
+        );
         // a disabled account cannot
         e.store.set_enabled("uma@d1.org", false).unwrap();
         let (cid, ch) = challenge().await;
-        assert_eq!(finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
         e.store.set_enabled("uma@d1.org", true).unwrap();
         let (cid, ch) = challenge().await;
-        assert_eq!(finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch)).await.status, StatusCode::OK); // and the genuine one still works
+        assert_eq!(
+            finish(&cid, &dev.cred_id.clone(), dev.assert_uv(&rp, &origin, &ch))
+                .await
+                .status,
+            StatusCode::OK
+        ); // and the genuine one still works
     }
 
     async fn sign_in_status(e: &Env, email: &str, pw: &str) -> StatusCode {
-        send(&e.app, Request::post("/ui/login").header("origin", ORIGIN).header("content-type", "application/x-www-form-urlencoded").body(Body::from(form_body(&[("email", email), ("password", pw), ("code", &otp(e, email))]))).unwrap()).await.status
+        send(
+            &e.app,
+            Request::post("/ui/login")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body(&[
+                    ("email", email),
+                    ("password", pw),
+                    ("code", &otp(e, email)),
+                ])))
+                .unwrap(),
+        )
+        .await
+        .status
     }
 }

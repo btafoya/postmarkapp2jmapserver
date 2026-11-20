@@ -5,7 +5,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, atomic::{AtomicU64, Ordering}},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -184,7 +187,10 @@ CREATE TABLE IF NOT EXISTS dedupe (key BLOB PRIMARY KEY, at INTEGER NOT NULL) WI
 ";
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// `n` random bytes from the OS.
@@ -196,7 +202,10 @@ pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
 
 /// `n` random bytes as lowercase hex.
 pub fn random_hex(n: usize) -> Result<String> {
-    Ok(random_bytes(n)?.iter().map(|x| format!("{x:02x}")).collect())
+    Ok(random_bytes(n)?
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect())
 }
 
 pub fn hash(parts: &[&str]) -> Vec<u8> {
@@ -239,7 +248,15 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), imip_auth: std::sync::atomic::AtomicBool::new(true), recovery_days: AtomicU64::new(30), public_origin: std::sync::OnceLock::new(), events: tokio::sync::broadcast::channel(256).0 })
+        Ok(Store {
+            conn: Mutex::new(conn),
+            blobs: dir.join("blobs"),
+            min_free: AtomicU64::new(100 << 20),
+            imip_auth: std::sync::atomic::AtomicBool::new(true),
+            recovery_days: AtomicU64::new(30),
+            public_origin: std::sync::OnceLock::new(),
+            events: tokio::sync::broadcast::channel(256).0,
+        })
     }
 
     /// Wake the push worker (account 0 stands for "look for pending work", which no real account has).
@@ -257,13 +274,20 @@ impl Store {
     }
 
     pub fn set_public_origin(&self, origin: &str) {
-        let _ = self.public_origin.set(origin.trim_end_matches('/').to_string());
+        let _ = self
+            .public_origin
+            .set(origin.trim_end_matches('/').to_string());
     }
 
     /// (relying party id, origin) for passkeys: the host name and the origin, from the public URL.
     pub fn passkey_site(&self) -> Option<(String, String)> {
         let origin = self.public_origin.get()?.clone();
-        let host = origin.split_once("://")?.1.split(['/', ':']).next()?.to_string();
+        let host = origin
+            .split_once("://")?
+            .1
+            .split(['/', ':'])
+            .next()?
+            .to_string();
         Some((host, origin))
     }
 
@@ -300,10 +324,17 @@ impl Store {
     pub fn backup(&self, dest: &Path) -> Result<()> {
         let db = dest.join("db.sqlite");
         if db.exists() {
-            return Err(format!("{} already exists; refusing to overwrite it", db.display()).into());
+            return Err(
+                format!("{} already exists; refusing to overwrite it", db.display()).into(),
+            );
         }
         fs::create_dir_all(dest.join("blobs"))?;
-        self.read(|c| Ok(c.execute("VACUUM INTO ?", [db.to_str().ok_or("backup path is not UTF-8")?])?))?;
+        self.read(|c| {
+            Ok(c.execute(
+                "VACUUM INTO ?",
+                [db.to_str().ok_or("backup path is not UTF-8")?],
+            )?)
+        })?;
         for shard in fs::read_dir(&self.blobs)? {
             let shard = shard?;
             if !shard.file_type()?.is_dir() {
@@ -329,7 +360,10 @@ impl Store {
     /// Run `f` in one SQLite transaction; changelog entries and state bumps commit with it.
     pub fn txn<T>(&self, f: impl FnOnce(&mut Txn) -> Result<T>) -> Result<T> {
         let mut c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Txn { tx: c.transaction()?, chg: HashMap::new() };
+        let mut t = Txn {
+            tx: c.transaction()?,
+            chg: HashMap::new(),
+        };
         let out = f(&mut t)?; // an Err drops the transaction: rollback
         let touched: std::collections::HashSet<u32> = t.chg.keys().map(|(a, _)| *a).collect();
         for ((acct, ty), ch) in std::mem::take(&mut t.chg) {
@@ -340,7 +374,14 @@ impl Store {
             )?;
             t.tx.execute(
                 "INSERT INTO changes VALUES (?,?,?,?,?,?)",
-                params![acct, ty, seq, json(&ch.created), json(&ch.updated), json(&ch.destroyed)],
+                params![
+                    acct,
+                    ty,
+                    seq,
+                    json(&ch.created),
+                    json(&ch.updated),
+                    json(&ch.destroyed)
+                ],
             )?;
         }
         t.tx.commit()?;
@@ -352,7 +393,11 @@ impl Store {
 
     pub fn state(&self, acct: u32, ty: u8) -> Result<u64> {
         self.read(|c| {
-            Ok(c.query_row("SELECT COALESCE(MAX(seq), 0) FROM changes WHERE account_id=? AND type=?", params![acct, ty], |r| r.get::<_, i64>(0))? as u64)
+            Ok(c.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM changes WHERE account_id=? AND type=?",
+                params![acct, ty],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
         })
     }
 
@@ -360,7 +405,13 @@ impl Store {
 
     /// Returns the blob id. fsyncs file and directory so a committed row never points at a lost file.
     pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
-        let id = format!("b{}", Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let id = format!(
+            "b{}",
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
         let path = self.blob_path(&id);
         if path.exists() {
             return Ok(id);
@@ -399,17 +450,31 @@ impl Store {
     pub fn create_console_admin(&self, username: &str) -> Result<u32> {
         let name = username.trim().to_lowercase();
         if !crate::directory::valid_username(&name) {
-            return Err("a username is 3 to 32 of a-z, 0-9, dot, underscore and hyphen (no @)".into());
+            return Err(
+                "a username is 3 to 32 of a-z, 0-9, dot, underscore and hyphen (no @)".into(),
+            );
         }
         self.txn(|t| {
             let id = t.next_id(0, K_ACCOUNT)? as u32;
-            t.tx.execute("INSERT INTO accounts (id, email, domain_id, role) VALUES (?,?,0,'superadmin')", params![id, name]).map_err(|e| format!("account {name}: {e}"))?;
+            t.tx.execute(
+                "INSERT INTO accounts (id, email, domain_id, role) VALUES (?,?,0,'superadmin')",
+                params![id, name],
+            )
+            .map_err(|e| format!("account {name}: {e}"))?;
             Ok(id)
         })
     }
 
     pub fn is_console(&self, acct: u32) -> Result<bool> {
-        self.read(|c| Ok(c.query_row("SELECT instr(email, '@')=0 FROM accounts WHERE id=?", [acct], |r| r.get(0)).optional()?.unwrap_or(false)))
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT instr(email, '@')=0 FROM accounts WHERE id=?",
+                [acct],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+        })
     }
 
     pub fn create_account(&self, email: &str) -> Result<u32> {
@@ -417,16 +482,35 @@ impl Store {
         let (_, domain) = crate::directory::split_email(&email).ok_or("invalid email address")?;
         self.txn(|t| {
             t.tx.execute("INSERT OR IGNORE INTO domains (name) VALUES (?)", [domain])?;
-            let did: i64 = t.tx.query_row("SELECT id FROM domains WHERE name=?", [domain], |r| r.get(0))?;
-            if t.tx.query_row("SELECT EXISTS(SELECT 1 FROM aliases WHERE address=?)", [&email], |r| r.get::<_, bool>(0))? {
+            let did: i64 =
+                t.tx.query_row("SELECT id FROM domains WHERE name=?", [domain], |r| {
+                    r.get(0)
+                })?;
+            if t.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM aliases WHERE address=?)",
+                [&email],
+                |r| r.get::<_, bool>(0),
+            )? {
                 return Err(format!("{email} is already an alias").into());
             }
             let id = t.next_id(0, K_ACCOUNT)? as u32;
-            t.tx.execute("INSERT INTO accounts (id, email, domain_id) VALUES (?,?,?)", params![id, email, did])
-                .map_err(|e| format!("account {email}: {e}"))?;
-            for (name, role) in [("Inbox", "inbox"), ("Drafts", "drafts"), ("Sent", "sent"), ("Junk", "junk"), ("Trash", "trash")] {
+            t.tx.execute(
+                "INSERT INTO accounts (id, email, domain_id) VALUES (?,?,?)",
+                params![id, email, did],
+            )
+            .map_err(|e| format!("account {email}: {e}"))?;
+            for (name, role) in [
+                ("Inbox", "inbox"),
+                ("Drafts", "drafts"),
+                ("Sent", "sent"),
+                ("Junk", "junk"),
+                ("Trash", "trash"),
+            ] {
                 let mid = t.next_id(id, TY_MAILBOX)?;
-                t.tx.execute("INSERT INTO mailboxes VALUES (?,?,?,?)", params![id, mid as i64, name, role])?;
+                t.tx.execute(
+                    "INSERT INTO mailboxes VALUES (?,?,?,?)",
+                    params![id, mid as i64, name, role],
+                )?;
                 t.change(id, TY_MAILBOX, mid, Kind::Created);
             }
             Ok(id)
@@ -435,13 +519,24 @@ impl Store {
 
     /// Register or update a public OAuth client. Redirect URIs are matched exactly at sign-in. `first_party` is
     /// opt-in: None keeps the existing flag (new clients are third-party), so re-registering never changes privileges.
-    pub fn register_client(&self, client_id: &str, redirect_uris: &[String], first_party: Option<bool>) -> Result<()> {
+    pub fn register_client(
+        &self,
+        client_id: &str,
+        redirect_uris: &[String],
+        first_party: Option<bool>,
+    ) -> Result<()> {
         if client_id.is_empty() || redirect_uris.is_empty() {
             return Err("a client needs an id and at least one redirect URI".into());
         }
         for u in redirect_uris {
-            let scheme = u.split_once(':').map(|(s, _)| s.to_lowercase()).unwrap_or_default();
-            if scheme.is_empty() || u.contains('#') || ["javascript", "data", "vbscript"].contains(&scheme.as_str()) {
+            let scheme = u
+                .split_once(':')
+                .map(|(s, _)| s.to_lowercase())
+                .unwrap_or_default();
+            if scheme.is_empty()
+                || u.contains('#')
+                || ["javascript", "data", "vbscript"].contains(&scheme.as_str())
+            {
                 return Err(format!("unacceptable redirect URI {u:?}").into());
             }
         }
@@ -458,19 +553,36 @@ impl Store {
     }
 
     pub fn account_by_email(&self, email: &str) -> Result<Option<u32>> {
-        self.read(|c| Ok(c.query_row("SELECT id FROM accounts WHERE email=?", [email.to_lowercase()], |r| r.get(0)).optional()?))
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM accounts WHERE email=?",
+                [email.to_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
     }
 
     pub fn mailboxes(&self, acct: u32) -> Result<Vec<Mailbox>> {
         self.read(|c| {
-            let mut s = c.prepare("SELECT id, name, role FROM mailboxes WHERE account_id=? ORDER BY id")?;
-            let rows = s.query_map([acct], |r| Ok(Mailbox { id: r.get::<_, i64>(0)? as u64, name: r.get(1)?, role: r.get(2)? }))?;
+            let mut s =
+                c.prepare("SELECT id, name, role FROM mailboxes WHERE account_id=? ORDER BY id")?;
+            let rows = s.query_map([acct], |r| {
+                Ok(Mailbox {
+                    id: r.get::<_, i64>(0)? as u64,
+                    name: r.get(1)?,
+                    role: r.get(2)?,
+                })
+            })?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
     }
 
     pub fn mailbox_by_role(&self, acct: u32, role: &str) -> Result<Option<Mailbox>> {
-        Ok(self.mailboxes(acct)?.into_iter().find(|m| m.role.as_deref() == Some(role)))
+        Ok(self
+            .mailboxes(acct)?
+            .into_iter()
+            .find(|m| m.role.as_deref() == Some(role)))
     }
 
     /// Long-lived opaque bearer token (CLI, tests); only its hash is stored.
@@ -479,10 +591,22 @@ impl Store {
     }
 
     /// Opaque token of `kind` valid for `ttl` seconds (0 = forever). Only the hash is stored.
-    pub fn issue_token(&self, acct: u32, kind: &str, ttl: i64, client: Option<&str>, scope: Option<&str>) -> Result<String> {
+    pub fn issue_token(
+        &self,
+        acct: u32,
+        kind: &str,
+        ttl: i64,
+        client: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<String> {
         let token = random_hex(32)?;
         let exp = if ttl == 0 { 0 } else { now() + ttl };
-        self.read(|c| Ok(c.execute("INSERT INTO tokens VALUES (?,?,?,?,?,?)", params![hash(&[&token]), acct, kind, exp, client, scope])?))?;
+        self.read(|c| {
+            Ok(c.execute(
+                "INSERT INTO tokens VALUES (?,?,?,?,?,?)",
+                params![hash(&[&token]), acct, kind, exp, client, scope],
+            )?)
+        })?;
         Ok(token)
     }
 }
@@ -516,15 +640,29 @@ mod tests {
     /// A rollback runs the previous binary on a database the newer one has already opened, so every schema change must be additive.
     #[test]
     fn the_schema_only_adds_things_so_an_older_binary_can_still_open_it() {
-        let code: String = SCHEMA.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+        let code: String = SCHEMA
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let up = code.to_uppercase();
         for forbidden in ["DROP ", "ALTER ", "RENAME "] {
-            assert!(!up.contains(forbidden), "the schema must not contain {forbidden:?}");
+            assert!(
+                !up.contains(forbidden),
+                "the schema must not contain {forbidden:?}"
+            );
         }
         // every statement is a CREATE ... IF NOT EXISTS (a trigger body ends in `; END`, which is the same statement)
-        for stmt in code.split(';').map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("END")) {
+        for stmt in code
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("END"))
+        {
             let head: String = stmt.chars().take(120).collect::<String>().to_uppercase();
-            assert!(head.starts_with("CREATE ") && head.contains(" IF NOT EXISTS "), "not additive: {stmt:.80}");
+            assert!(
+                head.starts_with("CREATE ") && head.contains(" IF NOT EXISTS "),
+                "not additive: {stmt:.80}"
+            );
         }
     }
 
@@ -547,7 +685,14 @@ mod tests {
         // a blob written after the first backup is copied by the next one into a fresh place
         let later = s.put_blob(b"later").unwrap();
         s.backup(&out.path().join("b2")).unwrap();
-        assert_eq!(Store::open(&out.path().join("b2")).unwrap().blob(&later).unwrap().unwrap(), b"later");
+        assert_eq!(
+            Store::open(&out.path().join("b2"))
+                .unwrap()
+                .blob(&later)
+                .unwrap()
+                .unwrap(),
+            b"later"
+        );
     }
 
     #[test]

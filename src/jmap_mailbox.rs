@@ -16,7 +16,8 @@ const MAX_IMPORT: usize = 35 * 1024 * 1024;
 
 fn valid_name(v: &Value) -> Option<String> {
     let n = v.as_str()?.trim();
-    (!n.is_empty() && n.len() <= MAX_NAME && !n.chars().any(char::is_control)).then(|| n.to_string())
+    (!n.is_empty() && n.len() <= MAX_NAME && !n.chars().any(char::is_control))
+        .then(|| n.to_string())
 }
 
 fn invalid(props: &[&str], why: &str) -> Value {
@@ -24,12 +25,19 @@ fn invalid(props: &[&str], why: &str) -> Value {
 }
 
 fn nul(m: Map<String, Value>) -> Value {
-    if m.is_empty() { Value::Null } else { Value::Object(m) }
+    if m.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(m)
+    }
 }
 
 pub fn mailbox_set(s: &Store, acct: u32, args: &Value) -> M {
     let old = s.state(acct, TY_MAILBOX)?;
-    if args["ifInState"].as_str().is_some_and(|i| i != old.to_string()) {
+    if args["ifInState"]
+        .as_str()
+        .is_some_and(|i| i != old.to_string())
+    {
         return Err(MErr("stateMismatch", "state mismatch".into()));
     }
     let remove_emails = args["onDestroyRemoveEmails"].as_bool() == Some(true);
@@ -169,15 +177,20 @@ pub fn mailbox_set(s: &Store, acct: u32, args: &Value) -> M {
         }
         Ok(())
     })?;
-    Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_MAILBOX)?.to_string(),
+    Ok(
+        json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_MAILBOX)?.to_string(),
         "created": nul(created), "updated": nul(updated), "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) },
-        "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}))
+        "notCreated": nul(not_created), "notUpdated": nul(not_updated), "notDestroyed": nul(not_destroyed)}),
+    )
 }
 
 /// RFC 8621 §4.8: file a message the client uploaded as a blob.
 pub fn email_import(s: &Store, acct: u32, args: &Value) -> M {
     let old = s.state(acct, TY_EMAIL)?;
-    if args["ifInState"].as_str().is_some_and(|i| i != old.to_string()) {
+    if args["ifInState"]
+        .as_str()
+        .is_some_and(|i| i != old.to_string())
+    {
         return Err(MErr("stateMismatch", "state mismatch".into()));
     }
     let boxes: HashSet<u64> = s.mailboxes(acct)?.into_iter().map(|m| m.id).collect();
@@ -192,33 +205,78 @@ pub fn email_import(s: &Store, acct: u32, args: &Value) -> M {
             }
         }
     }
-    Ok(json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_EMAIL)?.to_string(),
-        "created": nul(created), "notCreated": nul(not_created)}))
+    Ok(
+        json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(acct, TY_EMAIL)?.to_string(),
+        "created": nul(created), "notCreated": nul(not_created)}),
+    )
 }
 
-fn import_one(s: &Store, acct: u32, o: &Value, boxes: &HashSet<u64>) -> Result<mail::EmailMeta, Value> {
+fn import_one(
+    s: &Store,
+    acct: u32,
+    o: &Value,
+    boxes: &HashSet<u64>,
+) -> Result<mail::EmailMeta, Value> {
     let server = |_| json!({"type": "serverFail"});
-    let mailbox_ids: Vec<u64> = o["mailboxIds"].as_object().map(|m| m.iter().filter(|(_, v)| v.as_bool() == Some(true)).filter_map(|(k, _)| parse_id('m', k)).collect()).unwrap_or_default();
+    let mailbox_ids: Vec<u64> = o["mailboxIds"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| v.as_bool() == Some(true))
+                .filter_map(|(k, _)| parse_id('m', k))
+                .collect()
+        })
+        .unwrap_or_default();
     if mailbox_ids.is_empty() || mailbox_ids.iter().any(|m| !boxes.contains(m)) {
-        return Err(invalid(&["mailboxIds"], "name at least one existing mailbox"));
+        return Err(invalid(
+            &["mailboxIds"],
+            "name at least one existing mailbox",
+        ));
     }
-    let keywords: Vec<String> = o["keywords"].as_object().into_iter().flatten().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.to_lowercase()).collect();
-    if keywords.iter().any(|k| k.is_empty() || k.len() > 255 || k.chars().any(|c| c.is_whitespace() || c.is_control())) {
+    let keywords: Vec<String> = o["keywords"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.as_bool() == Some(true))
+        .map(|(k, _)| k.to_lowercase())
+        .collect();
+    if keywords.iter().any(|k| {
+        k.is_empty() || k.len() > 255 || k.chars().any(|c| c.is_whitespace() || c.is_control())
+    }) {
         return Err(invalid(&["keywords"], "invalid keyword"));
     }
     let received = match o["receivedAt"].as_str() {
         Some(r) => parse_rfc3339(r).ok_or_else(|| invalid(&["receivedAt"], "not a UTC date"))?,
         None => crate::store::now(),
     };
-    let (bytes, _) = load_blob(s, acct, o["blobId"].as_str().unwrap_or("")).map_err(server)?.ok_or_else(|| json!({"type": "blobNotFound"}))?;
+    let (bytes, _) = load_blob(s, acct, o["blobId"].as_str().unwrap_or(""))
+        .map_err(server)?
+        .ok_or_else(|| json!({"type": "blobNotFound"}))?;
     if bytes.len() > MAX_IMPORT {
         return Err(json!({"type": "invalidEmail", "description": "message exceeds 35 MB"}));
     }
-    if s.quota(acct).map_err(server)?.is_some_and(|q| s.used_bytes(acct).unwrap_or(0) + bytes.len() as u64 > q) {
+    if s.quota(acct)
+        .map_err(server)?
+        .is_some_and(|q| s.used_bytes(acct).unwrap_or(0) + bytes.len() as u64 > q)
+    {
         return Err(json!({"type": "overQuota"}));
     }
-    let id = mail::deliver(s, mail::Delivery { acct, raw: &bytes, mailbox_ids, received_at: received, spam_score: None, keywords, new_mail: false, dedupe: None })
-        .map_err(|_| json!({"type": "invalidEmail", "description": "not a parseable message"}))?
-        .ok_or_else(|| json!({"type": "serverFail"}))?;
-    mail::email(s, acct, id).map_err(server)?.ok_or_else(|| json!({"type": "serverFail"}))
+    let id = mail::deliver(
+        s,
+        mail::Delivery {
+            acct,
+            raw: &bytes,
+            mailbox_ids,
+            received_at: received,
+            spam_score: None,
+            keywords,
+            new_mail: false,
+            dedupe: None,
+        },
+    )
+    .map_err(|_| json!({"type": "invalidEmail", "description": "not a parseable message"}))?
+    .ok_or_else(|| json!({"type": "serverFail"}))?;
+    mail::email(s, acct, id)
+        .map_err(server)?
+        .ok_or_else(|| json!({"type": "serverFail"}))
 }
