@@ -1299,6 +1299,21 @@ mod tests {
         assert_eq!((ty(&r[0][1]["notCreated"], &"bs".to_string()), ty(&r[0][1]["notCreated"], &"h".to_string())), ("invalidProperties".into(), "invalidProperties".into()));
         let r = call(&bt, json!([["Email/query", {"accountId": b, "filter": {"inMailbox": work, "text": "body of p1"}}, "q"]])).await;
         assert_eq!(r[0][1]["ids"], json!([])); // the private message's text did not end up in the draft
+        // keywords on a new draft need their rights too; the server picks the Message-ID; a reply cannot join (and so confirm) a conversation she cannot see
+        let thread_of = |e: &String| id('t', mail::email(&store, bob, parse_id('e', e).unwrap()).unwrap().unwrap().thread_id);
+        let (mut kw_ok, mut kw_seen, mut with_id, mut hidden_reply, mut visible_reply) = (draft(&work), draft(&work), draft(&work), draft(&work), draft(&work));
+        kw_ok["keywords"] = json!({"$draft": true, "$flagged": true});
+        kw_seen["keywords"] = json!({"$seen": true});
+        with_id["messageId"] = json!(["chosen@x.org"]);
+        hidden_reply["inReplyTo"] = json!(["p1@x.org"]);
+        hidden_reply["references"] = json!(["p1@x.org"]);
+        visible_reply["inReplyTo"] = json!(["w1@x.org"]);
+        let r = call(&at, json!([["Email/set", {"accountId": b, "create": {"k": kw_ok, "s": kw_seen, "m": with_id, "h": hidden_reply, "v": visible_reply}}, "c"]])).await;
+        let c = &r[0][1];
+        assert!(c["created"]["k"]["id"].is_string());
+        assert_eq!((ty(&c["notCreated"], &"s".to_string()), ty(&c["notCreated"], &"m".to_string())), ("forbidden".into(), "invalidProperties".into()));
+        assert_ne!(c["created"]["h"]["threadId"], json!(thread_of(&p1)), "a reply to a hidden message must not join its thread");
+        assert_eq!(c["created"]["v"]["threadId"], json!(thread_of(&w1)));
         let r = call(&at, json!([["Email/import", {"accountId": b, "emails": {"x": {"blobId": "b1", "mailboxIds": {work.clone(): true}}}}, "i"]])).await;
         assert_eq!(r[0][1]["type"], "accountNotSupportedByMethod");
 

@@ -560,13 +560,32 @@ fn email_set(s: &Store, who: u32, owner: u32, acc: &Access, args: &Value) -> M {
         let mut keep = Map::new();
         for (cid, o) in m {
             let boxes: Vec<u64> = o["mailboxIds"].as_object().into_iter().flat_map(|b| b.keys()).filter_map(|k| parse_id('m', k)).collect();
+            let mut o = o.clone();
+            let keyword_right = |k: &str| match k { "$draft" => true, "$seen" => boxes.len() == 1 && acc.rights(boxes[0]) & SEEN != 0, _ => boxes.len() == 1 && acc.rights(boxes[0]) & KEYWORDS != 0 };
+            let wants: Vec<String> = o["keywords"].as_object().into_iter().flatten().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.to_lowercase()).collect();
             let err = if o["attachments"].as_array().is_some_and(|a| !a.is_empty()) {
                 Some(json!({"type": "invalidProperties", "properties": ["attachments"], "description": "attachments are not supported on a shared account"}))
+            } else if o.get("messageId").is_some_and(|m| !m.is_null()) {
+                Some(json!({"type": "invalidProperties", "properties": ["messageId"], "description": "the server chooses the Message-ID on a shared account"}))
             } else if boxes.len() != 1 || acc.rights(boxes[0]) == 0 {
                 Some(json!({"type": "invalidProperties", "properties": ["mailboxIds"]}))
             } else if acc.rights(boxes[0]) & ADD == 0 {
                 Some(json!({"type": "forbidden", "description": "no right to add messages to that mailbox"}))
+            } else if wants.iter().any(|k| !keyword_right(k)) {
+                Some(json!({"type": "forbidden", "description": "no right to set those keywords in that mailbox"}))
             } else {
+                // A reply may only join conversations the user can see: references to anything else are dropped, so the answer (a thread id) cannot confirm that a hidden message exists.
+                for key in ["inReplyTo", "references"] {
+                    if let Some(list) = o.get(key).and_then(Value::as_array).cloned() {
+                        let mut keep = vec![];
+                        for r in list {
+                            if r.as_str().is_some_and(|r| s.read(|c| ref_visible(c, owner, acc, r)).unwrap_or(false)) {
+                                keep.push(r);
+                            }
+                        }
+                        o[key] = Value::Array(keep);
+                    }
+                }
                 None
             };
             match err {
@@ -574,7 +593,7 @@ fn email_set(s: &Store, who: u32, owner: u32, acc: &Access, args: &Value) -> M {
                     denied_created.insert(cid.clone(), e);
                 }
                 None => {
-                    keep.insert(cid.clone(), o.clone());
+                    keep.insert(cid.clone(), o);
                 }
             }
         }
@@ -590,4 +609,14 @@ fn email_set(s: &Store, who: u32, owner: u32, acc: &Access, args: &Value) -> M {
         }
     }
     Ok(out)
+}
+
+/// Whether a Message-ID in a reply may be kept: it either leads nowhere (no thread knows it) or into a thread that holds a message the user can see.
+fn ref_visible(c: &Connection, owner: u32, acc: &Access, msgid: &str) -> SR<bool> {
+    let h = crate::store::hash(&[&msgid.trim_matches(|ch| ch == '<' || ch == '>').to_lowercase()]);
+    let thread: Option<i64> = c.query_row("SELECT thread_id FROM msgids WHERE account_id=? AND hash=?", params![owner, h], |r| r.get(0)).optional()?;
+    let Some(t) = thread else { return Ok(true) };
+    let mut st = c.prepare("SELECT id FROM emails WHERE account_id=? AND thread_id=?")?;
+    let ids: Vec<u64> = st.query_map(params![owner, t], |r| Ok(r.get::<_, i64>(0)? as u64))?.collect::<std::result::Result<_, _>>()?;
+    Ok(!visible_emails(c, owner, acc, &ids)?.is_empty())
 }
