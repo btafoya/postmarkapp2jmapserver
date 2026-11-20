@@ -101,7 +101,12 @@ fn validate(o: &Options) -> Result<()> {
 
 /// (uid, gid) of the service user, from the passwd file of the target root.
 fn user_ids(h: &Host) -> Result<Option<(u32, u32)>> {
-    let Ok(text) = fs::read_to_string(at(h, "/etc/passwd")) else { return Ok(None) };
+    service_user_ids(&h.root)
+}
+
+/// The same, for a root directory (shared with `doctor`).
+pub(crate) fn service_user_ids(root: &Path) -> Result<Option<(u32, u32)>> {
+    let Ok(text) = fs::read_to_string(root.join("etc/passwd")) else { return Ok(None) };
     Ok(text.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
         (f.first() == Some(&SERVICE_USER) && f.len() >= 4).then(|| Some((f[2].parse().ok()?, f[3].parse().ok()?)))?
