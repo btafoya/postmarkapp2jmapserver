@@ -1286,6 +1286,19 @@ mod tests {
             ("forbidden".into(), "forbidden".into(), "invalidProperties".into(), "invalidProperties".into()));
         let r = call(&bt, json!([["Email/query", {"accountId": b, "filter": {"inMailbox": work, "text": "hello"}}, "q"]])).await;
         assert_eq!(r[0][1]["ids"].as_array().unwrap().len(), 1);
+        // blob ids smuggled in other places read nothing: body parts use only bodyValues, and bodyStructure / header:* are not accepted at all
+        let p1_blob = mail::email(&store, bob, parse_id('e', &p1).unwrap()).unwrap().unwrap().blob_id;
+        let mut sneaky = draft(&work);
+        sneaky["textBody"] = json!([{"partId": "1", "type": "text/plain", "blobId": p1_blob}]);
+        let mut structured = draft(&work);
+        structured["bodyStructure"] = json!({"partId": "1", "blobId": p1_blob, "type": "text/plain"});
+        let mut headed = draft(&work);
+        headed["header:X-Leak:asText"] = json!("x");
+        let r = call(&at, json!([["Email/set", {"accountId": b, "create": {"s": sneaky, "bs": structured, "h": headed}}, "c"]])).await;
+        assert!(r[0][1]["created"]["s"]["id"].is_string());
+        assert_eq!((ty(&r[0][1]["notCreated"], &"bs".to_string()), ty(&r[0][1]["notCreated"], &"h".to_string())), ("invalidProperties".into(), "invalidProperties".into()));
+        let r = call(&bt, json!([["Email/query", {"accountId": b, "filter": {"inMailbox": work, "text": "body of p1"}}, "q"]])).await;
+        assert_eq!(r[0][1]["ids"], json!([])); // the private message's text did not end up in the draft
         let r = call(&at, json!([["Email/import", {"accountId": b, "emails": {"x": {"blobId": "b1", "mailboxIds": {work.clone(): true}}}}, "i"]])).await;
         assert_eq!(r[0][1]["type"], "accountNotSupportedByMethod");
 
