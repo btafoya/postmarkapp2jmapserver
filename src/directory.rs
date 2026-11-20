@@ -105,6 +105,10 @@ impl Store {
 
     pub fn set_enabled(&self, email: &str, on: bool) -> Result<()> {
         let n = self.read(|c| Ok(c.execute("UPDATE accounts SET enabled=? WHERE email=?", params![on, email.to_lowercase()])?))?;
+        if !on {
+            // A disabled account must stop sending change notices to the relays of its devices.
+            self.read(|c| Ok(c.execute("DELETE FROM push_subscriptions WHERE account_id=(SELECT id FROM accounts WHERE email=?)", [email.to_lowercase()])?))?;
+        }
         if n == 0 { Err("no such account".into()) } else { Ok(()) }
     }
 

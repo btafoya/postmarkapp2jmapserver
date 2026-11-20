@@ -226,6 +226,8 @@ fn revoke_sessions(store: &Store, acct: u32, keep: Option<&[u8]>) -> StoreResult
     store.read(|c| {
         c.execute("DELETE FROM ui_sessions WHERE account_id=? AND hash<>?", params![acct, keep.unwrap_or(&[])])?;
         c.execute("DELETE FROM tokens WHERE account_id=? AND kind IN ('access','refresh')", [acct])?;
+        // Devices registered through those tokens must sign in again, so their push subscriptions go with them.
+        c.execute("DELETE FROM push_subscriptions WHERE account_id=?", [acct])?;
         Ok(())
     })
 }
@@ -1191,6 +1193,9 @@ mod tests {
         let e = setup();
         let d1 = e.store.domain_id("d1.org").unwrap().unwrap();
         let (dan, uma) = (sign_in(&e, "dan@d1.org", "dan-password").await, sign_in(&e, "uma@d1.org", "uma-password").await);
+        let uid0 = e.store.account_by_email("uma@d1.org").unwrap().unwrap();
+        let push_rows = || e.store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM push_subscriptions WHERE account_id=?", [uid0], |r| r.get::<_, i64>(0))?)).unwrap();
+        e.store.read(|c| Ok(c.execute("INSERT INTO push_subscriptions (account_id, device_client_id, url, verification_code, expires_at) VALUES (?,'d','https://relay.example.com/x','c',?)", rusqlite::params![uid0, now() + 3600])?)).unwrap();
         // warm the 60 s login cache, then change the password: the old one must stop working at once
         assert_eq!(basic(&e, "uma@d1.org", "uma-password").await, StatusCode::OK);
         let r = uma.post(&e, "/ui/me/password", &[("current", "wrong"), ("new", "new-password-1")]).await;
@@ -1198,6 +1203,7 @@ mod tests {
         let r = uma.post(&e, "/ui/me/password", &[("current", "uma-password"), ("new", "new-password-1")]).await;
         assert!(uma.follow(&e, &r).await.body.contains("Password changed"));
         assert_eq!((basic(&e, "uma@d1.org", "uma-password").await, basic(&e, "uma@d1.org", "new-password-1").await), (StatusCode::UNAUTHORIZED, StatusCode::OK));
+        assert_eq!(push_rows(), 0); // the devices that were signed in must sign in (and subscribe) again
         assert_eq!(uma.get(&e, "/ui/me").await.status, StatusCode::OK); // this session survives, other ones would not
 
         // a domain admin disabling an account cuts off password, cached login and web session together

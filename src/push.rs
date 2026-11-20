@@ -5,6 +5,7 @@ use crate::{
     jmap_mail::{M, MErr, id, parse_id, parse_rfc3339, rfc3339},
     store::{Store, hash, now, random_hex},
 };
+use futures_util::StreamExt;
 use reqwest::Url;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -23,6 +24,11 @@ const MAX_EXPIRY: i64 = 30 * 86400;
 const MAX_FAILURES: i64 = 5;
 const MAX_VERIFY_ATTEMPTS: i64 = 5;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Resolving, connecting and sending together may not take longer than this.
+const JOB_TIMEOUT: Duration = Duration::from_secs(20);
+/// Pushes in flight at once: a slow endpoint holds one slot, not the whole queue.
+const MAX_CONCURRENT: usize = 16;
 const MAX_URL: usize = 2048;
 /// The relay is a public HTTPS service; anything else on an odd port is more likely an internal service than a relay.
 const PORTS: [u16; 2] = [443, 8443];
@@ -141,9 +147,11 @@ impl Pusher {
             Err(e) => return Outcome::Failed(e),
         };
         let (host, port) = (u.host_str().unwrap_or("").trim_matches(|c| c == '[' || c == ']').to_string(), u.port_or_known_default().unwrap_or(443));
-        let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
-            Ok(a) => a.collect(),
-            Err(e) => return Outcome::Failed(format!("cannot resolve {host}: {e}")),
+        // The lookup has its own limit: a resolver can take far longer than the request itself.
+        let addrs: Vec<SocketAddr> = match tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host.as_str(), port))).await {
+            Ok(Ok(a)) => a.collect(),
+            Ok(Err(e)) => return Outcome::Failed(format!("cannot resolve {host}: {e}")),
+            Err(_) => return Outcome::Failed(format!("resolving {host} timed out")),
         };
         if addrs.is_empty() || (!self.allow_local && addrs.iter().any(|a| !is_public(a.ip()))) {
             return Outcome::Failed("the host resolves to a non-public address".into());
@@ -156,7 +164,8 @@ impl Pusher {
             Ok(r) if r.status().is_success() => Outcome::Ok,
             Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND || r.status() == reqwest::StatusCode::GONE => Outcome::Gone,
             Ok(r) => Outcome::Failed(format!("the endpoint answered {}", r.status())),
-            Err(e) => Outcome::Failed(e.to_string()),
+            // reqwest puts the URL in its error text, and the URL carries the relay's push key: it must never reach a log.
+            Err(e) => Outcome::Failed(e.without_url().to_string()),
         }
     }
 }
@@ -366,7 +375,7 @@ fn plan(s: &Store, acct: Option<u32>) -> crate::store::Result<Vec<Job>> {
     s.read(|c| Ok(c.execute("DELETE FROM push_subscriptions WHERE expires_at<=?", [n])?))?;
     type Row = (i64, u32, String, String);
     let pending: Vec<Row> = s.read(|c| {
-        let mut st = c.prepare("SELECT id, account_id, url, verification_code FROM push_subscriptions WHERE verified=0 AND verify_sent=0 AND verify_attempts<?")?;
+        let mut st = c.prepare("SELECT id, account_id, url, verification_code FROM push_subscriptions p WHERE verified=0 AND verify_sent=0 AND verify_attempts<? AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=p.account_id AND a.enabled=1)")?;
         Ok(st.query_map([MAX_VERIFY_ATTEMPTS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<_, _>>()?)
     })?;
     for (sid, _, url, code) in pending {
@@ -375,7 +384,7 @@ fn plan(s: &Store, acct: Option<u32>) -> crate::store::Result<Vec<Job>> {
     }
     let Some(acct) = acct.filter(|a| *a != 0) else { return Ok(jobs) };
     let subs: Vec<(i64, String, Option<String>, String)> = s.read(|c| {
-        let mut st = c.prepare("SELECT id, url, types, last_states FROM push_subscriptions WHERE account_id=? AND verified=1")?;
+        let mut st = c.prepare("SELECT id, url, types, last_states FROM push_subscriptions p WHERE account_id=? AND verified=1 AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=p.account_id AND a.enabled=1)")?;
         Ok(st.query_map([acct], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<_, _>>()?)
     })?;
     if subs.is_empty() {
@@ -430,20 +439,29 @@ pub async fn run_once(store: &Arc<Store>, pusher: &Pusher, acct: Option<u32>) ->
         Err(_) => return 0,
     };
     let n = jobs.len();
-    // ponytail: one after another with a 10 second limit each; send concurrently if many subscriptions make a round slow.
-    for job in jobs {
-        let (url, body) = match &job {
-            Job::Verify { url, body, .. } | Job::Notify { url, body, .. } => (url.clone(), body.clone()),
-        };
-        let out = pusher.post(&url, body).await;
-        if let Outcome::Failed(e) = &out {
-            tracing::warn!("push: {e}");
+    // Concurrent, each under its own time limit: one slow or dead endpoint must not delay anyone else's notifications.
+    // Verification codes and state changes share the pool, but each holds only one slot.
+    futures_util::stream::iter(jobs.into_iter().map(|job| {
+        let (store, pusher) = (store.clone(), pusher.clone());
+        async move {
+            let (sub, url, body) = match &job {
+                Job::Verify { id, url, body } | Job::Notify { id, url, body, .. } => (*id, url.clone(), body.clone()),
+            };
+            let out = match tokio::time::timeout(JOB_TIMEOUT, pusher.post(&url, body)).await {
+                Ok(o) => o,
+                Err(_) => Outcome::Failed("timed out".into()),
+            };
+            if let Outcome::Failed(e) = &out {
+                tracing::warn!("push to subscription {sub}: {e}"); // the id, never the URL: it carries the relay's key
+            }
+            if let Err(e) = tokio::task::spawn_blocking(move || record(&store, &job, &out)).await.unwrap_or_else(|e| Err(e.to_string().into())) {
+                tracing::error!("push record: {e}");
+            }
         }
-        let st = store.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || record(&st, &job, &out)).await.unwrap_or_else(|e| Err(e.to_string().into())) {
-            tracing::error!("push record: {e}");
-        }
-    }
+    }))
+    .buffer_unordered(MAX_CONCURRENT)
+    .collect::<Vec<()>>()
+    .await;
     n
 }
 
@@ -462,6 +480,11 @@ pub async fn run(store: Arc<Store>, pusher: Pusher) {
         };
         run_once(&store, &pusher, acct).await;
     }
+}
+
+#[cfg(test)]
+mod tests_support {
+    pub use super::tests::{add, deliver, pushed, relay, store};
 }
 
 #[cfg(test)]
@@ -509,7 +532,7 @@ mod tests {
         assert!(check_url(&format!("https://relay.example.com/{}", "a".repeat(2100)), false).is_err());
     }
 
-    fn store() -> (tempfile::TempDir, Arc<Store>) {
+    pub fn store() -> (tempfile::TempDir, Arc<Store>) {
         let d = tempfile::tempdir().unwrap();
         let s = Arc::new(Store::open(d.path()).unwrap());
         (d, s)
@@ -566,10 +589,10 @@ mod tests {
         assert_eq!(set(a, json!({"destroy": [sid.clone()]}))["destroyed"], json!([sid]));
     }
 
-    type Log = Arc<Mutex<Vec<(String, String)>>>;
+    pub type Log = Arc<Mutex<Vec<(String, String)>>>;
 
     /// A stand-in for the relay: records what it is sent; /gone answers 410 and /boom 500.
-    async fn relay() -> (u16, Log) {
+    pub async fn relay() -> (u16, Log) {
         let log: Log = Default::default();
         async fn ok(State(l): State<Log>, Path(p): Path<String>, RawQuery(q): RawQuery, body: String) -> StatusCode {
             l.lock().unwrap().push((format!("/{p}?{}", q.unwrap_or_default()), body));
@@ -581,14 +604,18 @@ mod tests {
         async fn boom() -> StatusCode {
             StatusCode::INTERNAL_SERVER_ERROR
         }
-        let app = Router::new().route("/push/{id}", post(ok)).route("/gone", post(gone)).route("/boom", post(boom)).with_state(log.clone());
+        async fn slow() -> StatusCode {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            StatusCode::OK
+        }
+        let app = Router::new().route("/push/{id}", post(ok)).route("/gone", post(gone)).route("/boom", post(boom)).route("/slow", post(slow)).with_state(log.clone());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         (port, log)
     }
 
-    fn add(s: &Store, acct: u32, url: &str, code: &str, verified: bool, types: Option<&str>) -> i64 {
+    pub fn add(s: &Store, acct: u32, url: &str, code: &str, verified: bool, types: Option<&str>) -> i64 {
         let base = snapshot(s, acct);
         s.read(|c| {
             c.execute(
@@ -600,12 +627,12 @@ mod tests {
         .unwrap()
     }
 
-    fn deliver(s: &Store, acct: u32, role: &str, new_mail: bool) {
+    pub fn deliver(s: &Store, acct: u32, role: &str, new_mail: bool) {
         let mb = s.mailbox_by_role(acct, role).unwrap().unwrap().id;
         mail::deliver(s, mail::Delivery { acct, raw: b"From: a@x.org\r\nTo: bob@example.com\r\nSubject: hi\r\n\r\nhello\r\n", mailbox_ids: vec![mb], received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail, dedupe: None }).unwrap();
     }
 
-    fn pushed(log: &Log, path: &str) -> Vec<Value> {
+    pub fn pushed(log: &Log, path: &str) -> Vec<Value> {
         log.lock().unwrap().iter().filter(|(p, _)| p.starts_with(path)).map(|(_, b)| serde_json::from_str(b).unwrap()).collect()
     }
 
@@ -710,5 +737,58 @@ mod tests {
         }
         let tries: i64 = s.read(|c| Ok(c.query_row("SELECT verify_attempts FROM push_subscriptions WHERE verified=0", [], |r| r.get(0))?)).unwrap();
         assert_eq!(tries, MAX_VERIFY_ATTEMPTS);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::tests_support::*;
+    use super::*;
+
+    #[tokio::test]
+    async fn one_slow_endpoint_does_not_hold_up_the_others() {
+        let (_d, s) = store();
+        let a = s.create_account("bob@example.com").unwrap();
+        let (port, log) = relay().await;
+        let p = Pusher::local();
+        // five endpoints that each take 1.2 seconds, and one that answers at once
+        for _ in 0..5 {
+            add(&s, a, &format!("http://127.0.0.1:{port}/slow"), "x", true, None);
+        }
+        add(&s, a, &format!("http://127.0.0.1:{port}/push/fast"), "x", true, None);
+        deliver(&s, a, "inbox", true);
+        let t = std::time::Instant::now();
+        assert_eq!(run_once(&s, &p, Some(a)).await, 6);
+        // one after another this would take 6 seconds; together it takes about as long as the slowest
+        assert!(t.elapsed() < Duration::from_millis(3500), "took {:?}", t.elapsed());
+        assert_eq!(pushed(&log, "/fast").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_push_never_puts_the_relay_key_in_the_error() {
+        // nothing listens on port 1: the connection is refused, and reqwest would normally quote the whole URL
+        let out = Pusher::local().post("http://127.0.0.1:1/api/push/jmap/dev?k=supersecretkey", "{}".into()).await;
+        let Outcome::Failed(msg) = out else { panic!("expected a failure") };
+        assert!(!msg.contains("supersecretkey") && !msg.contains("api/push"), "{msg}");
+    }
+
+    #[test]
+    fn revoking_sessions_or_disabling_the_account_ends_push_and_a_disabled_account_is_skipped() {
+        let (_d, s) = store();
+        let a = s.create_account("bob@example.com").unwrap();
+        let b = s.create_account("eve@example.com").unwrap();
+        let count = |acct: u32| s.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM push_subscriptions WHERE account_id=?", [acct], |r| r.get::<_, i64>(0))?)).unwrap();
+        add(&s, a, "https://relay.example.com/x", "c", true, None);
+        add(&s, b, "https://relay.example.com/y", "c", true, None);
+        s.set_enabled("bob@example.com", false).unwrap();
+        assert_eq!((count(a), count(b)), (0, 1)); // only the disabled account's subscriptions go
+
+        // even a row that somehow exists for a disabled account is never planned
+        add(&s, a, "https://relay.example.com/z", "c", false, None);
+        add(&s, a, "https://relay.example.com/w", "c", true, None);
+        deliver(&s, a, "inbox", true);
+        assert!(plan(&s, Some(a)).ok().unwrap().is_empty());
+        s.set_enabled("bob@example.com", true).unwrap();
+        assert_eq!(plan(&s, Some(a)).ok().unwrap().len(), 2); // enabled again: the verification and the state change are due
     }
 }
