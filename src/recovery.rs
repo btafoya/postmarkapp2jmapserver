@@ -68,9 +68,12 @@ impl Store {
         let put_back = |this: &Store| -> Result<()> {
             let raw = this.blob(&blob)?.ok_or("the stored message is missing")?;
             // Kept mail is outside the quota, so coming back must fit in it: otherwise delete-and-restore would double what an account can hold.
-            if this.quota(acct)?.is_some_and(|q| this.used_bytes(acct).unwrap_or(0) + raw.len() as u64 > q) {
-                return Err("restoring this message would put the account over its storage limit".into());
+            if let Some(q) = this.quota(acct)? {
+                if this.used_bytes(acct)? + raw.len() as u64 > q {
+                    return Err("restoring this message would put the account over its storage limit".into());
+                }
             }
+            // ponytail: checked before the delivery transaction, like every mail quota check here, so concurrent restores can overshoot by the messages in flight.
             let wanted: Vec<u64> = serde_json::from_str(&mailboxes)?;
             let have = this.mailboxes(acct)?;
             let target = wanted.iter().find(|w| have.iter().any(|m| m.id == **w)).copied().or_else(|| have.iter().find(|m| m.role.as_deref() == Some("inbox")).map(|m| m.id)).ok_or("no mailbox to restore into")?;
