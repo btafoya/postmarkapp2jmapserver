@@ -104,6 +104,12 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         for acct in targets {
+            // Transient on purpose: the owner can free space and Postmark's retries (about 10 hours) then succeed;
+            // a permanent 403 would end them at once. Targets already delivered are skipped on the retry by their dedupe key.
+            if store.over_quota(acct)? {
+                tracing::warn!("account {acct} is over quota: refusing inbound mail");
+                return Ok(StatusCode::SERVICE_UNAVAILABLE);
+            }
             let (role, name) = store.spam_target(acct, spam)?;
             let default = store.mailbox_id_or_create(acct, role, name)?;
             // Quarantined mail skips Sieve: a script may file or flag mail, never resurrect it (F6a).
@@ -205,6 +211,40 @@ mod tests {
         store.set_min_free(1); // Postmark's retry succeeds once there is room
         assert_eq!(post(&app, Some("pm:secret"), payload("bob@example.com")).await, StatusCode::OK);
         assert_eq!(mail::query_mailbox(&store, acct, inbox.id).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_over_quota_gets_a_retryable_error_until_space_is_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let acct = store.create_account("bob@example.com").unwrap();
+        let cat = store.create_account("cat@example.com").unwrap();
+        store.set_alias("team@example.com", &["bob@example.com".into(), "cat@example.com".into()]).unwrap();
+        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let count = |a: u32| {
+            let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+            mail::query_mailbox(&store, a, inbox).unwrap().len()
+        };
+
+        assert_eq!(post(&app, Some("pm:secret"), payload("bob@example.com")).await, StatusCode::OK);
+        store.set_quota("bob@example.com", Some(1)).unwrap(); // already holding more than that
+        let mut second = serde_json::from_str::<serde_json::Value>(&payload("bob@example.com")).unwrap();
+        second["MessageID"] = "pm-2".into();
+        assert_eq!(post(&app, Some("pm:secret"), second.to_string()).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(count(acct), 1);
+
+        // an alias reaching a free mailbox (bob) and a full one (cat): bob gets it on the first try, the retry adds nothing for him
+        store.set_quota("bob@example.com", None).unwrap();
+        store.set_quota("cat@example.com", Some(0)).unwrap();
+        let mut team = serde_json::from_str::<serde_json::Value>(&payload("team@example.com")).unwrap();
+        team["MessageID"] = "pm-3".into();
+        assert_eq!(post(&app, Some("pm:secret"), team.to_string()).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!((count(acct), count(cat)), (2, 0));
+        store.set_quota("cat@example.com", None).unwrap();
+        assert_eq!(post(&app, Some("pm:secret"), team.to_string()).await, StatusCode::OK);
+        assert_eq!((count(acct), count(cat)), (2, 1));
+        assert_eq!(post(&app, Some("pm:secret"), team.to_string()).await, StatusCode::OK);
+        assert_eq!((count(acct), count(cat)), (2, 1));
     }
 
     #[tokio::test]

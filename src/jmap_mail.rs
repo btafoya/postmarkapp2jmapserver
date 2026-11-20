@@ -586,7 +586,11 @@ pub fn thread_get(s: &Store, acct: u32, args: &Value) -> M {
 
 pub fn identity_get(s: &Store, acct: u32, args: &Value) -> M {
     let idents = s.identities(acct)?;
-    let obj = |id: &str, email: &str| json!({"id": id, "name": "", "email": email, "replyTo": null, "bcc": null, "textSignature": "", "htmlSignature": "", "mayDelete": false});
+    let have = s.identity_props(acct)?;
+    let obj = |id: &str, email: &str| {
+        let (name, text, html) = have.get(email).cloned().unwrap_or_default();
+        json!({"id": id, "name": name, "email": email, "replyTo": null, "bcc": null, "textSignature": text, "htmlSignature": html, "mayDelete": false})
+    };
     let (list, not_found): (Vec<Value>, Vec<Value>) = match id_list(args, 'i')? {
         None => (idents.iter().map(|(i, e)| obj(i, e)).collect(), vec![]),
         Some(w) => {
@@ -601,8 +605,7 @@ pub fn identity_get(s: &Store, acct: u32, args: &Value) -> M {
             (found, missing)
         }
     };
-    // The state changes whenever the set of sending addresses does.
-    let state: String = crate::store::hash(&idents.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>())[..4].iter().map(|b| format!("{b:02x}")).collect();
+    let state = s.identity_state(acct)?; // moves with the addresses, names and signatures
     let list = list.into_iter().map(|v| keep(v.as_object().unwrap().clone(), &props(args))).collect::<Vec<_>>();
     Ok(json!({"accountId": args["accountId"], "state": state, "list": list, "notFound": not_found}))
 }
@@ -685,6 +688,8 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "Thread/get" => thread_get(s, acct, args),
         "Thread/changes" => changes(s, acct, TY_THREAD, 't', args),
         "Identity/get" => identity_get(s, acct, args),
+        "Identity/set" => crate::jmap_account::identity_set(s, acct, args),
+        "Quota/get" => crate::jmap_account::quota_get(s, acct, args),
         "EmailSubmission/query" => crate::outbound::submission_query(s, acct, args),
         "EmailSubmission/get" => crate::outbound::submission_get(s, acct, args),
         "EmailSubmission/set" => crate::outbound::submission_set(s, acct, args),

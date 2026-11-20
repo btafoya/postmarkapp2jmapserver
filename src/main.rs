@@ -3,6 +3,7 @@ mod cloudflare;
 mod directory;
 mod filter;
 mod jmap;
+mod jmap_account;
 mod jmap_sieve;
 mod jmap_mail;
 mod mail;
@@ -63,6 +64,15 @@ async fn run() -> store::Result<()> {
             let (id, uris) = rest.split_first().ok_or("usage: client [--first-party] <id> <redirect_uri>...")?;
             store.register_client(id, uris, first_party)?;
             println!("registered client {id} with {} redirect URI(s){}", uris.len(), if first_party.is_some() { " (first-party)" } else { "" });
+        }
+        (Some("quota"), Some(email)) => {
+            // quota <email> <megabytes|->: "-" removes the limit. Over it, inbound mail is refused until space is freed.
+            match args.get(2).map(String::as_str) {
+                Some("-") => store.set_quota(email, None)?,
+                Some(mb) => store.set_quota(email, Some(mb.parse::<u64>().map_err(|_| "quota must be a whole number of megabytes, or -")? << 20))?,
+                None => return Err("usage: quota <email> <megabytes|->".into()),
+            }
+            println!("quota updated for {email}");
         }
         (Some("backup"), Some(dest)) => {
             store.backup(Path::new(dest))?;
@@ -164,7 +174,7 @@ async fn run() -> store::Result<()> {
             notify_ready();
             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | backup <empty-dir> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | backup <empty-dir> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }

@@ -19,6 +19,7 @@ const MAIL: &str = "urn:ietf:params:jmap:mail";
 const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 use crate::jmap_sieve::CAPABILITY as SIEVE;
 use crate::jmap_sieve::VACATION_CAPABILITY as VACATION;
+use crate::jmap_account::QUOTA_CAPABILITY as QUOTA;
 /// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
 const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const MAX_CALLS: usize = 50;
@@ -131,8 +132,9 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
             SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}},
             SIEVE: crate::jmap_sieve::capability(),
             VACATION: {},
+            QUOTA: {},
         },
-        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}}}},
+        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}}}},
         "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id},
         "username": email,
         "apiUrl": format!("{base}/jmap"),
@@ -287,7 +289,7 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
     if !well_formed {
         return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
     }
-    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION)].contains(&u.as_str())) {
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA)].contains(&u.as_str())) {
         return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
     }
     let calls = req["methodCalls"].as_array().unwrap().clone();
@@ -628,6 +630,63 @@ mod tests {
         assert_eq!((r[0][1]["list"][0]["subject"].as_str().unwrap().contains("<mark>Q3</mark>"), r[0][1]["list"][0]["preview"].clone()), (true, Value::Null).into());
         let r = snip(Value::Null).await; // no filter: nothing to highlight
         assert_eq!(r[0][1]["list"][0]["subject"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn identity_names_and_signatures_and_quota_over_jmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let a = store.create_account("bob@example.com").unwrap();
+        store.set_alias("team@example.com", &["bob@example.com".into()]).unwrap();
+        let tok = store.create_token(a).unwrap();
+        let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let acc = account_id(a);
+        let (_, _, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let s: Value = serde_json::from_slice(&body).unwrap();
+        assert!(s["accounts"][&acc]["accountCapabilities"]["urn:ietf:params:jmap:quota"].is_object());
+
+        let r = rpc(&app, &tok, json!([["Identity/get", {"accountId": acc, "ids": null}, "g"]])).await;
+        let list = r[0][1]["list"].as_array().unwrap().clone();
+        let (own, alias) = (list.iter().find(|i| i["email"] == "bob@example.com").unwrap()["id"].as_str().unwrap().to_string(), list.iter().find(|i| i["email"] == "team@example.com").unwrap()["id"].as_str().unwrap().to_string());
+        let state0 = r[0][1]["state"].as_str().unwrap().to_string();
+
+        // a display name and signature on one identity; the other is untouched and the state moves
+        let r = rpc(&app, &tok, json!([
+            ["Identity/set", {"accountId": acc, "ifInState": state0, "update": {own.clone(): {"name": "Bob B", "textSignature": "-- Bob", "htmlSignature": "<p>Bob</p>", "replyTo": null}}}, "s"],
+            ["Identity/get", {"accountId": acc, "ids": null, "properties": ["name", "email", "textSignature"]}, "g"],
+        ])).await;
+        assert_eq!(r[0][1]["updated"][&own], Value::Null);
+        assert_ne!(r[0][1]["newState"], json!(state0));
+        let got = r[1][1]["list"].as_array().unwrap();
+        assert_eq!(got.iter().find(|i| i["id"] == own.as_str()).unwrap(), &json!({"id": own, "name": "Bob B", "email": "bob@example.com", "textSignature": "-- Bob"}));
+        assert_eq!(got.iter().find(|i| i["id"] == alias.as_str()).unwrap()["name"], "");
+
+        // refused: a stale state, new or removed identities, address changes, oversize names, unknown ids
+        let r = rpc(&app, &tok, json!([
+            ["Identity/set", {"accountId": acc, "ifInState": state0, "update": {}}, "stale"],
+            ["Identity/set", {"accountId": acc, "create": {"n": {"email": "evil@example.com"}}, "destroy": [alias.clone()],
+                "update": {own.clone(): {"email": "evil@example.com"}, alias.clone(): {"name": "x".repeat(300)}, "inope": {"name": "y"}}}, "bad"],
+        ])).await;
+        assert_eq!(r[0][1]["type"], "stateMismatch");
+        let bad = &r[1][1];
+        assert_eq!((bad["notCreated"]["n"]["type"].clone(), bad["notDestroyed"][&alias]["type"].clone()), (json!("forbidden"), json!("forbidden")));
+        assert_eq!(bad["notUpdated"][&own]["properties"], json!(["email"]));
+        assert_eq!(bad["notUpdated"][&alias]["properties"], json!(["name"]));
+        assert_eq!(bad["notUpdated"]["inope"]["type"], "notFound");
+
+        // quota: no object while unlimited; with a limit it reports the bytes the account holds
+        let r = rpc(&app, &tok, json!([["Quota/get", {"accountId": acc, "ids": null}, "q"]])).await;
+        assert_eq!(r[0][1]["list"], json!([]));
+        let m = mail::deliver(&store, mail::Delivery { acct: a, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap().unwrap();
+        let size = mail::email(&store, a, m).unwrap().unwrap().size as u64;
+        store.set_quota("bob@example.com", Some(1 << 20)).unwrap();
+        let r = rpc(&app, &tok, json!([["Quota/get", {"accountId": acc, "ids": ["storage", "other"]}, "q"]])).await;
+        let q = &r[0][1]["list"][0];
+        assert_eq!((q["used"].clone(), q["hardLimit"].clone(), q["resourceType"].clone(), q["types"].clone()), (json!(size), json!(1 << 20), json!("octets"), json!(["Mail"])));
+        assert_eq!(r[0][1]["notFound"], json!(["other"]));
+        store.set_quota("bob@example.com", None).unwrap();
+        assert_eq!(rpc(&app, &tok, json!([["Quota/get", {"accountId": acc, "ids": null}, "q"]])).await[0][1]["list"], json!([]));
     }
 
     #[tokio::test]

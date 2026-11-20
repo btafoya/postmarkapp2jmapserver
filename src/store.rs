@@ -108,6 +108,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS sieve_active ON sieve_scripts (account_id) WHE
 -- Vacation once-per-sender and `duplicate` ids (live until expires_at), and automatic sends counted for the hourly cap.
 -- The JMAP VacationResponse singleton; delivery runs it as a generated Sieve prelude while enabled and inside its dates.
 CREATE TABLE IF NOT EXISTS vacation (account_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0, from_at INTEGER, to_at INTEGER, subject TEXT, text_body TEXT, html_body TEXT);
+-- Display name and signatures a user set on one of their sending addresses (JMAP Identity/set); the addresses themselves are fixed.
+CREATE TABLE IF NOT EXISTS identity_props (account_id INTEGER, email TEXT, name TEXT NOT NULL DEFAULT '', text_sig TEXT NOT NULL DEFAULT '', html_sig TEXT NOT NULL DEFAULT '', PRIMARY KEY (account_id, email)) WITHOUT ROWID;
+-- Storage limit in bytes for an account; no row = unlimited.
+CREATE TABLE IF NOT EXISTS quotas (account_id INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auto_sent (account_id INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS auto_sent_recent ON auto_sent (account_id, kind, at);
