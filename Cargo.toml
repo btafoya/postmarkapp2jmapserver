@@ -26,6 +26,7 @@ tracing-subscriber = "0.3"
 sieve-rs = "0.7"
 libc = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+jiff = { version = "1.0.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [dev-dependencies]
 tempfile = "3"

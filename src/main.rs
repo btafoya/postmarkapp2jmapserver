@@ -1,4 +1,5 @@
 mod auth;
+mod calendar;
 mod cloudflare;
 mod contacts;
 mod directory;

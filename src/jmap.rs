@@ -22,6 +22,7 @@ use crate::jmap_sieve::VACATION_CAPABILITY as VACATION;
 use crate::jmap_account::QUOTA_CAPABILITY as QUOTA;
 use crate::contacts::CAPABILITY as CONTACTS;
 use crate::filenode::CAPABILITY as FILES;
+use crate::calendar::CAPABILITY as CALENDARS;
 /// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
 const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const MAX_CALLS: usize = 50;
@@ -145,9 +146,10 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
             QUOTA: {},
             CONTACTS: crate::contacts::capability(),
             FILES: crate::filenode::capability(),
+            CALENDARS: crate::calendar::capability(),
         },
-        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}, CONTACTS: crate::contacts::capability(), FILES: crate::filenode::capability()}}},
-        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id, CONTACTS: id, FILES: id},
+        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}, CONTACTS: crate::contacts::capability(), FILES: crate::filenode::capability(), CALENDARS: crate::calendar::capability()}}},
+        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id, CONTACTS: id, FILES: id, CALENDARS: id},
         "username": email,
         "apiUrl": format!("{base}/jmap"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
@@ -309,7 +311,7 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
     if !well_formed {
         return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
     }
-    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA), Some(CONTACTS), Some(FILES)].contains(&u.as_str())) {
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA), Some(CONTACTS), Some(FILES), Some(CALENDARS)].contains(&u.as_str())) {
         return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
     }
     let calls = req["methodCalls"].as_array().unwrap().clone();
@@ -706,6 +708,213 @@ mod tests {
         // query results are not versioned: clients are told to ask again
         let r = rpc(&app, &tok, json!([["Email/queryChanges", {"accountId": acc, "sinceQueryState": "1"}, "c"]])).await;
         assert_eq!((r[0][0].clone(), r[0][1]["type"].clone()), (json!("error"), json!("cannotCalculateChanges")));
+    }
+
+    #[tokio::test]
+    async fn calendars_over_jmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
+        store.set_alias("team@example.com", &["bob@example.com".into()]).unwrap();
+        let (tok, eve_tok) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let (acc, eve_acc) = (account_id(a), account_id(b));
+        let one = |calls: Value| { let (app, tok) = (app.clone(), tok.clone()); async move { rpc(&app, &tok, calls).await } };
+
+        // the session names the capability; there is no principals or availability capability, so Bulwark skips those features
+        let (_, _, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let s: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(s["primaryAccounts"]["urn:ietf:params:jmap:calendars"], acc.as_str());
+        assert_eq!(s["accounts"][&acc]["accountCapabilities"]["urn:ietf:params:jmap:calendars"]["mayCreateCalendar"], true);
+        assert!(s["capabilities"].get("urn:ietf:params:jmap:principals").is_none() && s["capabilities"]["urn:ietf:params:jmap:calendars"].get("maxExpandedQueryDuration").is_none());
+
+        // a default calendar exists; calendars can be made, changed, and the default moved
+        let r = one(json!([["Calendar/get", {"accountId": acc, "ids": null}, "g"]])).await;
+        let home = r[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!((r[0][1]["list"][0]["name"].clone(), r[0][1]["list"][0]["isDefault"].clone(), r[0][1]["list"][0]["includeInAvailability"].clone(), r[0][1]["list"][0]["myRights"]["mayDelete"].clone()), (json!("Calendar"), json!(true), json!("all"), json!(false)));
+        let r = one(json!([["Calendar/set", {"accountId": acc, "create": {
+            "w": {"name": "Work", "color": "#3366cc", "timeZone": "Europe/Berlin", "sortOrder": 5, "includeInAvailability": "attending", "isVisible": false,
+                "defaultAlertsWithTime": {"a1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT15M", "relativeTo": "start"}, "action": "display"}},
+                "defaultAlertsWithoutTime": {"a2": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-P1D"}, "action": "display"}}},
+            "noname": {"name": ""}, "def": {"name": "x", "isDefault": true}, "share": {"name": "s", "shareWith/u1": {"mayRead": true}}, "tz": {"name": "t", "timeZone": "Nowhere/Land"},
+            "avail": {"name": "t", "includeInAvailability": "sometimes"}, "alerts": {"name": "t", "defaultAlertsWithTime": [1]}, "odd": {"name": "e", "foo": 1}}}, "s"]])).await;
+        let set = &r[0][1];
+        let work = set["created"]["w"]["id"].as_str().unwrap().to_string();
+        for (k, p) in [("noname", "name"), ("def", "isDefault"), ("share", "shareWith"), ("tz", "timeZone"), ("avail", "includeInAvailability"), ("alerts", "defaultAlertsWithTime"), ("odd", "foo")] {
+            assert_eq!(set["notCreated"][k]["properties"], json!([p]), "{k}");
+        }
+        let r = one(json!([["Calendar/get", {"accountId": acc, "ids": [work], "properties": ["name", "color", "timeZone", "isVisible", "includeInAvailability", "sortOrder", "defaultAlertsWithTime"]}, "g"]])).await;
+        let w = &r[0][1]["list"][0];
+        assert_eq!((w["color"].clone(), w["timeZone"].clone(), w["isVisible"].clone(), w["includeInAvailability"].clone(), w["sortOrder"].clone()), (json!("#3366cc"), json!("Europe/Berlin"), json!(false), json!("attending"), json!(5)));
+        assert_eq!(w["defaultAlertsWithTime"]["a1"]["trigger"]["offset"], "-PT15M");
+        let r = one(json!([["Calendar/set", {"accountId": acc, "update": {work.clone(): {"name": "Work stuff", "color": null, "isVisible": true}, home.clone(): {"isDefault": false}, "cnope": {"name": "q"}}}, "u"]])).await;
+        assert_eq!((r[0][1]["updated"][&work].clone(), r[0][1]["notUpdated"][&home]["properties"].clone(), r[0][1]["notUpdated"]["cnope"]["type"].clone()), (Value::Null, json!(["isDefault"]), json!("notFound")));
+
+        // events: times are turned into UTC with the zone's rules, all-day and series and tasks are accepted, mistakes are named
+        let party = json!({"calendarIds": {home.clone(): true}, "uid": "urn:uuid:party", "title": "Planning meeting", "start": "2026-03-01T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H30M",
+            "description": "agenda attached", "locations": {"l1": {"name": "Room 4"}}, "participants": {"p1": {"name": "Ann Lee", "email": "ann@example.com", "roles": {"owner": true}, "participationStatus": "accepted"}},
+            "alerts": {"a1": {"trigger": {"offset": "-PT10M", "relativeTo": "start"}, "action": "display"}}});
+        let r = one(json!([["CalendarEvent/set", {"accountId": acc, "create": {
+            "party": party,
+            "summer": {"calendarIds": {home.clone(): true}, "title": "Summer lunch", "start": "2026-07-01T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H"},
+            "day": {"calendarIds": {work.clone(): true}, "title": "Holiday", "start": "2026-03-02T00:00:00", "duration": "P1D", "showWithoutTime": true, "useDefaultAlerts": true},
+            "weekly": {"calendarIds": {work.clone(): true}, "title": "Standup", "start": "2026-03-02T09:00:00", "timeZone": "Europe/Berlin", "duration": "PT15M", "recurrenceRule": {"frequency": "weekly", "until": "2026-04-30T09:00:00"}, "useDefaultAlerts": true},
+            "forever": {"calendarIds": {work.clone(): true}, "title": "Payday", "start": "2026-03-25T08:00:00", "duration": "PT0S", "recurrenceRules": [{"frequency": "monthly"}]},
+            "task": {"@type": "Task", "calendarIds": {home.clone(): true}, "title": "File taxes", "due": "2026-04-15T17:00:00", "progress": "needs-action"},
+            "nocal": {"title": "x", "start": "2026-03-01T10:00:00"}, "nosuch": {"calendarIds": {"czzz": true}, "title": "x", "start": "2026-03-01T10:00:00"}, "empty": {"calendarIds": {}, "title": "x", "start": "2026-03-01T10:00:00"},
+            "nostart": {"calendarIds": {home.clone(): true}, "title": "x"}, "badstart": {"calendarIds": {home.clone(): true}, "start": "2026-03-01"}, "zstart": {"calendarIds": {home.clone(): true}, "start": "2026-03-01T10:00:00Z"},
+            "badzone": {"calendarIds": {home.clone(): true}, "start": "2026-03-01T10:00:00", "timeZone": "Nowhere/Land"}, "baddur": {"calendarIds": {home.clone(): true}, "start": "2026-03-01T10:00:00", "duration": "1 hour"},
+            "badtype": {"calendarIds": {home.clone(): true}, "@type": "Journal", "start": "2026-03-01T10:00:00"}, "badpart": {"calendarIds": {home.clone(): true}, "start": "2026-03-01T10:00:00", "participants": [{"email": "x"}]},
+            "badover": {"calendarIds": {home.clone(): true}, "start": "2026-03-01T10:00:00", "recurrenceOverrides": {"2026-03-08T10:00:00": {"uid": "other"}}},
+            "badkey": {"calendarIds": {home.clone(): true}, "start": "2026-03-01T10:00:00", "recurrenceOverrides": {"tomorrow": {"title": "x"}}},
+            "zdup": {"calendarIds": {home.clone(): true}, "uid": "urn:uuid:party", "start": "2026-03-01T10:00:00"}}}, "s"]])).await; // created in key order, so this one comes after "party"
+        let set = &r[0][1];
+        let c = &set["created"];
+        let [ev_party, ev_summer, ev_day, ev_week, ev_forever, ev_task] = ["party", "summer", "day", "weekly", "forever", "task"].map(|k| c[k]["id"].as_str().unwrap().to_string());
+        assert_eq!((c["party"]["utcStart"].clone(), c["party"]["utcEnd"].clone(), c["party"]["uid"].clone()), (json!("2026-03-01T09:00:00Z"), json!("2026-03-01T10:30:00Z"), json!("urn:uuid:party")));
+        assert_eq!((c["summer"]["utcStart"].clone(), c["day"]["utcStart"].clone(), c["day"]["utcEnd"].clone()), (json!("2026-07-01T08:00:00Z"), json!("2026-03-02T00:00:00Z"), json!("2026-03-03T00:00:00Z")));
+        assert!(c["task"].get("utcStart").is_none() && c["party"]["uid"].is_string() && c["summer"]["uid"].as_str().unwrap().len() == 36);
+        assert_eq!(c["day"]["alerts"]["a2"]["trigger"]["offset"], "-P1D"); // the all-day defaults were calendar Work's: copied at save time
+        for (k, p) in [("nocal", "calendarIds"), ("nosuch", "calendarIds"), ("empty", "calendarIds"), ("nostart", "start"), ("badstart", "start"), ("zstart", "start"), ("badzone", "timeZone"), ("baddur", "duration"), ("badtype", "@type"),
+            ("badpart", "participants"), ("badover", "recurrenceOverrides"), ("badkey", "recurrenceOverrides"), ("zdup", "uid")] {
+            assert_eq!(set["notCreated"][k]["properties"], json!([p]), "{k}: {}", set["notCreated"][k]);
+        }
+        let r = one(json!([["CalendarEvent/get", {"accountId": acc, "ids": [ev_party, ev_week, ev_forever, ev_task, "vnope"]}, "g"]])).await;
+        let l = &r[0][1]["list"];
+        assert_eq!((l[0]["title"].clone(), l[0]["@type"].clone(), l[0]["baseEventId"].clone(), l[0]["isOrigin"].clone(), l[0]["isDraft"].clone(), l[0]["calendarIds"].clone()), (json!("Planning meeting"), json!("Event"), json!(ev_party), json!(true), json!(false), json!({home.clone(): true})));
+        assert_eq!((l[0]["participants"]["p1"]["email"].clone(), l[0]["locations"]["l1"]["name"].clone(), l[0]["alerts"]["a1"]["trigger"]["offset"].clone()), (json!("ann@example.com"), json!("Room 4"), json!("-PT10M")));
+        // a series reads back both ways, and the alerts of the weekly event came from Work's defaults for timed events
+        assert_eq!((l[1]["recurrenceRule"]["frequency"].clone(), l[1]["recurrenceRules"][0]["frequency"].clone(), l[1]["alerts"]["a1"]["trigger"]["offset"].clone()), (json!("weekly"), json!("weekly"), json!("-PT15M")));
+        assert_eq!((l[2]["recurrenceRule"]["frequency"].clone(), l[3]["@type"].clone(), l[3]["due"].clone()), (json!("monthly"), json!("Task"), json!("2026-04-15T17:00:00")));
+        assert_eq!(r[0][1]["notFound"], json!(["vnope"]));
+        // the time zone argument is checked; asking for no ids is the cheap state probe
+        let r = one(json!([["CalendarEvent/get", {"accountId": acc, "ids": [], "properties": ["id"], "timeZone": "Asia/Tokyo"}, "p1"], ["CalendarEvent/get", {"accountId": acc, "ids": [], "timeZone": "Nowhere/Land"}, "p2"],
+            ["CalendarEvent/get", {"accountId": acc, "ids": [ev_party], "properties": ["title", "recurrenceOverrides", "utcStart"]}, "p3"]])).await;
+        assert_eq!((r[0][1]["list"].clone(), r[0][1]["state"].is_string()), (json!([]), true));
+        assert_eq!((r[1][1]["type"].clone(), r[1][1]["description"].as_str().unwrap().contains("timeZone")), (json!("invalidArguments"), true));
+        assert_eq!(r[2][1]["list"][0].as_object().unwrap().len(), 3); // id, title, utcStart: no recurrenceOverrides on this one
+
+        // queries: by calendar (singular, as Bulwark sends it, and plural), by range in a zone, text, sort, paging
+        let ids = |r: &Value| -> Vec<String> { let mut v: Vec<String> = r["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect(); v.sort(); v };
+        let sorted = |v: &[&String]| { let mut x: Vec<String> = v.iter().map(|s| s.to_string()).collect(); x.sort(); x };
+        let q = |filter: Value, tz: Option<&str>| { let (acc, one) = (acc.clone(), &one); let tz = tz.map(String::from); async move { let mut a = json!({"accountId": acc, "filter": filter}); if let Some(z) = tz { a["timeZone"] = json!(z); } let r = one(json!([["CalendarEvent/query", a, "q"]])).await; assert_eq!(r[0][0], "CalendarEvent/query", "{}", r[0][1]); ids(&r[0][1]) } };
+        assert_eq!(q(json!({"inCalendar": home}), None).await, sorted(&[&ev_party, &ev_summer, &ev_task]));
+        assert_eq!(q(json!({"inCalendars": [work.clone()]}), None).await, sorted(&[&ev_day, &ev_week, &ev_forever]));
+        assert_eq!(q(json!({"operator": "OR", "conditions": [{"inCalendar": home}, {"inCalendar": work}]}), None).await.len(), 6);
+        // the party is 09:00Z-10:30Z. Bounds are local times in the query's zone (Berlin is UTC+1 then); the end of an event is not inside it
+        assert_eq!(q(json!({"after": "2026-03-01T10:00:00", "before": "2026-03-01T12:00:00"}), Some("Europe/Berlin")).await, sorted(&[&ev_party, &ev_forever, &ev_week].iter().copied().filter(|e| **e == ev_party).collect::<Vec<_>>()));
+        assert_eq!(q(json!({"after": "2026-03-01T11:30:00Z", "before": "2026-03-01T13:00:00Z"}), Some("Europe/Berlin")).await, sorted(&[&ev_forever, &ev_week].iter().copied().filter(|_| false).collect::<Vec<_>>())); // after the party's end (10:30Z)
+        assert_eq!(q(json!({"after": "2026-03-01T10:30:00", "before": "2026-03-01T10:31:00"}), None).await, Vec::<String>::new()); // exactly at the end: out
+        assert_eq!(q(json!({"after": "2026-03-01T10:29:59", "before": "2026-03-01T10:31:00"}), None).await, [ev_party.clone()]);
+        // series are not expanded: one that has not ended is a candidate for any later range, one that has ended is not
+        let june = q(json!({"after": "2026-06-01T00:00:00", "before": "2026-06-30T00:00:00"}), None).await;
+        assert!(june.contains(&ev_forever) && !june.contains(&ev_week) && !june.contains(&ev_party), "{june:?}");
+        let april = q(json!({"after": "2026-04-20T00:00:00", "before": "2026-04-30T00:00:00"}), None).await;
+        assert!(april.contains(&ev_week) && april.contains(&ev_forever), "{april:?}");
+        assert_eq!(q(json!({"text": "ROOM 4"}), None).await, [ev_party.clone()]);
+        assert_eq!(q(json!({"title": "stand"}), None).await, [ev_week.clone()]);
+        assert_eq!(q(json!({"text": "ann@example"}), None).await, [ev_party.clone()]);
+        assert_eq!(q(json!({"uid": "urn:uuid:party"}), None).await, [ev_party.clone()]);
+        assert_eq!(q(json!({"text": "100%"}), None).await, Vec::<String>::new());
+        let r = one(json!([["CalendarEvent/query", {"accountId": acc, "filter": {"inCalendar": home}, "sort": [{"property": "start"}]}, "q1"], ["CalendarEvent/query", {"accountId": acc, "filter": {"inCalendar": home}, "sort": [{"property": "start", "isAscending": false}], "limit": 1, "position": 1}, "q2"],
+            ["CalendarEvent/query", {"accountId": acc, "expandRecurrences": true, "filter": {"after": "2026-03-01T00:00:00", "before": "2026-04-01T00:00:00"}}, "q3"],
+            ["CalendarEvent/query", {"accountId": acc, "filter": {"colour": 1}}, "q4"], ["CalendarEvent/query", {"accountId": acc, "sort": [{"property": "colour"}]}, "q5"], ["CalendarEvent/query", {"accountId": acc, "timeZone": "Nowhere/Land"}, "q6"],
+            ["CalendarEvent/query", {"accountId": acc, "filter": {"after": "yesterday"}}, "q7"]])).await;
+        assert_eq!(r[0][1]["ids"], json!([ev_task, ev_party, ev_summer])); // the task has no start, so it sorts first
+        assert_eq!((r[1][1]["ids"].clone(), r[1][1]["total"].clone(), r[1][1]["position"].clone()), (json!([ev_party]), json!(3), json!(1))); // newest first, second place
+        assert_eq!((r[2][1]["type"].clone(), r[3][1]["type"].clone(), r[4][1]["type"].clone(), r[5][1]["type"].clone(), r[6][1]["type"].clone()), (json!("invalidArguments"), json!("unsupportedFilter"), json!("unsupportedSort"), json!("invalidArguments"), json!("invalidArguments")));
+
+        // updates: replacement and JSON-pointer patches, zone changes recompute UTC, overrides, the singular/plural switch, moving between calendars, immutable ids
+        let r = one(json!([["CalendarEvent/set", {"accountId": acc, "update": {ev_party.clone(): {"title": "Planning (moved)", "start": "2026-03-01T14:00:00", "timeZone": "America/New_York", "description": null}}}, "u1"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_party.clone(): {"participants/p1/participationStatus": "tentative", "locations/l2": {"name": "Online"}, "alerts/a1/action": "email"}}}, "u2"],
+            ["CalendarEvent/get", {"accountId": acc, "ids": [ev_party], "properties": ["title", "utcStart", "utcEnd", "description", "participants", "locations", "alerts"]}, "g"]])).await;
+        assert_eq!((r[0][1]["updated"][&ev_party]["utcStart"].clone(), r[0][1]["updated"][&ev_party]["utcEnd"].clone()), (json!("2026-03-01T19:00:00Z"), json!("2026-03-01T20:30:00Z"))); // New York is UTC-5 in early March
+        let got = &r[2][1]["list"][0];
+        assert_eq!((got["title"].clone(), got["description"].clone(), got["participants"]["p1"]["participationStatus"].clone(), got["participants"]["p1"]["name"].clone(), got["locations"].as_object().unwrap().len(), got["alerts"]["a1"]["action"].clone()),
+            (json!("Planning (moved)"), Value::Null, json!("tentative"), json!("Ann Lee"), 2, json!("email")));
+        assert!(got.get("description").map_or(true, |d| d.is_null()));
+        let r = one(json!([
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_week.clone(): {"recurrenceOverrides": {"2026-03-09T09:00:00": {"title": "Standup (moved)", "start": "2026-03-09T10:00:00"}, "2026-03-16T09:00:00": {"excluded": true}}}}}, "o1"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_week.clone(): {"recurrenceOverrides/2026-03-23T09:00:00": {"title": "Late"}, "recurrenceOverrides/2026-03-09T09:00:00/title": "Standup (renamed)"}}}, "o2"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_week.clone(): {"recurrenceOverrides/2026-03-30T09:00:00": {"recurrenceRule": {"frequency": "daily"}}}}}, "o3"],
+            ["CalendarEvent/get", {"accountId": acc, "ids": [ev_week], "properties": ["recurrenceOverrides"]}, "g1"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_week.clone(): {"recurrenceRule": {"frequency": "daily", "count": 10}}, ev_forever.clone(): {"recurrenceRules": [{"frequency": "yearly"}]}}}, "r1"],
+            ["CalendarEvent/get", {"accountId": acc, "ids": [ev_week, ev_forever], "properties": ["recurrenceRule", "recurrenceRules"]}, "g2"]])).await;
+        assert_eq!(r[0][1]["updated"][&ev_week].is_object(), true);
+        assert_eq!(r[1][1]["updated"][&ev_week].is_object(), true);
+        assert_eq!(r[2][1]["notUpdated"][&ev_week]["properties"], json!(["recurrenceOverrides"])); // a series-wide rule cannot sit inside an occurrence
+        let ov = &r[3][1]["list"][0]["recurrenceOverrides"];
+        assert_eq!((ov["2026-03-09T09:00:00"]["title"].clone(), ov["2026-03-09T09:00:00"]["start"].clone(), ov["2026-03-16T09:00:00"]["excluded"].clone(), ov["2026-03-23T09:00:00"]["title"].clone()), (json!("Standup (renamed)"), json!("2026-03-09T10:00:00"), json!(true), json!("Late")));
+        let (w, f) = (&r[5][1]["list"][0], &r[5][1]["list"][1]);
+        assert_eq!((w["recurrenceRule"]["frequency"].clone(), w["recurrenceRules"][0]["count"].clone(), f["recurrenceRule"]["frequency"].clone(), f["recurrenceRules"].as_array().unwrap().len()), (json!("daily"), json!(10), json!("yearly"), 1));
+        let r = one(json!([
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_summer.clone(): {format!("calendarIds/{work}"): true}}}, "m1"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_summer.clone(): {format!("calendarIds/{home}"): null}}}, "m2"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_summer.clone(): {format!("calendarIds/{work}"): null}}}, "m3"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_summer.clone(): {"uid": "urn:uuid:changed"}, ev_day.clone(): {"id": "vzzz"}, ev_week.clone(): {"nosuch/x": 1}, "vnope": {"title": "x"}}}, "i1"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_summer.clone(): {"uid": r[0][1]["updated"].get("x").cloned().unwrap_or(Value::Null)}}}, "skip"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_summer.clone(): {"start": "garbage"}, ev_day.clone(): {"participants": "x"}}}, "i2"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {"h333333": {}}}, "probe"],
+            ["CalendarEvent/set", {"accountId": acc, "update": {ev_summer.clone(): {"uid": "urn:uuid:summer-x", "title": "Same uid check"}}}, "i3"]])).await;
+        assert_eq!(r[0][1]["updated"][&ev_summer].is_object(), true);
+        assert_eq!(r[1][1]["updated"][&ev_summer].is_object(), true); // now only in Work
+        assert_eq!(r[2][1]["notUpdated"][&ev_summer]["properties"], json!(["calendarIds"])); // an event is never in no calendar
+        assert_eq!((r[3][1]["notUpdated"][&ev_summer]["properties"].clone(), r[3][1]["notUpdated"][&ev_day]["properties"].clone(), r[3][1]["notUpdated"][&ev_week]["type"].clone(), r[3][1]["notUpdated"]["vnope"]["type"].clone()), (json!(["uid"]), json!(["id"]), json!("invalidPatch"), json!("notFound")));
+        assert_eq!((r[5][1]["notUpdated"][&ev_summer]["properties"].clone(), r[5][1]["notUpdated"][&ev_day]["properties"].clone()), (json!(["start"]), json!(["participants"])));
+        // Bulwark's probe for server-side recurrence expansion: it looks for notFound, so anything else makes it expand series itself
+        let probe = &r[6][1]["notUpdated"]["h333333"];
+        assert_eq!(probe["type"], "invalidProperties");
+        let wording = probe["description"].as_str().unwrap();
+        assert!(regex_like_synthetic(wording), "{wording}"); // matches Bulwark's /synthetic ids?\b.*\bnot (?:yet )?supported/i
+        assert_eq!(r[7][1]["notUpdated"][&ev_summer]["properties"], json!(["uid"]));
+
+        // the small objects around events: no notifications ever, and the participant identities are the account's addresses
+        let r = one(json!([["CalendarEventNotification/query", {"accountId": acc, "sort": [{"property": "created", "isAscending": true}], "limit": 50}, "n1"], ["CalendarEventNotification/get", {"accountId": acc, "ids": ["n1"]}, "n2"],
+            ["CalendarEventNotification/set", {"accountId": acc, "destroy": ["n1"]}, "n3"], ["ParticipantIdentity/get", {"accountId": acc}, "pi"], ["ParticipantIdentity/set", {"accountId": acc, "onSuccessSetIsDefault": "x"}, "pi2"]])).await;
+        assert_eq!((r[0][1]["ids"].clone(), r[1][1]["notFound"].clone(), r[2][1]["notDestroyed"]["n1"]["type"].clone()), (json!([]), json!(["n1"]), json!("notFound")));
+        let pi = r[3][1]["list"].as_array().unwrap();
+        assert_eq!(pi.len(), 2); // bob@ and the team@ alias
+        assert!(pi.iter().any(|i| i["sendTo"]["imip"] == "mailto:bob@example.com" && i["isDefault"] == true) && pi.iter().any(|i| i["sendTo"]["imip"] == "mailto:team@example.com"));
+        assert_eq!(r[4][0], "ParticipantIdentity/set");
+
+        // deleting: a calendar with events needs the flag, and events kept elsewhere survive; events can be destroyed one by one
+        let r = one(json!([["Calendar/set", {"accountId": acc, "destroy": [home.clone(), work.clone(), "cnope"]}, "d"]])).await;
+        let d = &r[0][1];
+        assert_eq!((d["notDestroyed"][&home]["type"].clone(), d["notDestroyed"][&work]["type"].clone(), d["notDestroyed"]["cnope"]["type"].clone()), (json!("forbidden"), json!("calendarHasEvent"), json!("notFound")));
+        let r = one(json!([["Calendar/set", {"accountId": acc, "onSuccessSetIsDefault": work}, "d1"],
+            ["Calendar/set", {"accountId": acc, "destroy": [home.clone()], "onDestroyRemoveEvents": true}, "d2"],
+            ["CalendarEvent/get", {"accountId": acc, "ids": [ev_party, ev_summer, ev_day, ev_task], "properties": ["title"]}, "g"]])).await;
+        assert_eq!((r[0][1]["updated"].clone(), r[0][1]["updated"].is_null(), r[1][0].clone(), r[1][1]["updated"][&work]["isDefault"].clone(), r[1][1]["updated"][&home]["isDefault"].clone()), (Value::Null, true, json!("Calendar/set"), json!(true), json!(false)));
+        assert_eq!(r[2][1]["destroyed"], json!([home]));
+        assert_eq!(r[3][1]["notFound"].as_array().unwrap().len(), 2); // the party and the task lived only in the deleted calendar
+        assert_eq!(r[3][1]["list"].as_array().unwrap().len(), 2); // the summer lunch moved to Work and the holiday was there
+        let r = one(json!([["CalendarEvent/set", {"accountId": acc, "destroy": [ev_day.clone(), ev_day.clone(), "vzzz"]}, "x"], ["CalendarEvent/changes", {"accountId": acc, "sinceState": "0"}, "c"], ["Calendar/changes", {"accountId": acc, "sinceState": "0"}, "c2"],
+            ["CalendarEvent/queryChanges", {"accountId": acc, "sinceQueryState": "1"}, "qc"]])).await;
+        assert_eq!((r[0][1]["destroyed"].clone(), r[0][1]["notDestroyed"][&ev_day]["type"].clone()), (json!([ev_day]), json!("notFound")));
+        assert!(!r[1][1]["created"].as_array().unwrap().contains(&json!(ev_party)) && r[1][1]["created"].as_array().unwrap().contains(&json!(ev_summer))); // created then deleted nets out
+        assert!(r[2][1]["created"].as_array().unwrap().contains(&json!(work)) && !r[2][1]["created"].as_array().unwrap().contains(&json!(home)));
+        assert_eq!(r[3][1]["type"], "cannotCalculateChanges");
+        let names: Vec<&str> = crate::jmap_events::states(&store, a).keys().copied().collect();
+        assert!(names.contains(&"Calendar") && names.contains(&"CalendarEvent"));
+
+        // another user sees none of it and cannot reach it
+        let eve = |calls: Value| { let (app, t) = (app.clone(), eve_tok.clone()); async move { rpc(&app, &t, calls).await } };
+        let r = eve(json!([["Calendar/get", {"accountId": eve_acc, "ids": null}, "g"], ["CalendarEvent/get", {"accountId": eve_acc, "ids": [ev_week]}, "g2"], ["CalendarEvent/query", {"accountId": eve_acc, "filter": {"text": "standup"}}, "q"],
+            ["CalendarEvent/set", {"accountId": eve_acc, "update": {ev_week.clone(): {"title": "hijack"}}, "destroy": [ev_week.clone()], "create": {"x": {"calendarIds": {work.clone(): true}, "start": "2026-03-01T10:00:00"}}}, "u"],
+            ["Calendar/set", {"accountId": eve_acc, "update": {work.clone(): {"name": "mine"}}, "destroy": [work.clone()]}, "c"]])).await;
+        assert_eq!(r[0][1]["list"].as_array().unwrap().len(), 1);
+        assert_ne!(r[0][1]["list"][0]["id"], json!(work));
+        assert_eq!((r[1][1]["notFound"].clone(), r[2][1]["ids"].clone()), (json!([ev_week]), json!([])));
+        let set = &r[3][1];
+        assert_eq!((set["notUpdated"][&ev_week]["type"].clone(), set["notDestroyed"][&ev_week]["type"].clone(), set["notCreated"]["x"]["properties"].clone()), (json!("notFound"), json!("notFound"), json!(["calendarIds"])));
+        assert_eq!((r[4][1]["notUpdated"][&work]["type"].clone(), r[4][1]["notDestroyed"][&work]["type"].clone()), (json!("notFound"), json!("notFound")));
+        assert_eq!(rpc(&app, &tok, json!([["CalendarEvent/get", {"accountId": acc, "ids": [ev_week], "properties": ["title"]}, "g"]])).await[0][1]["list"][0]["title"], "Standup"); // untouched
+    }
+
+    /// Bulwark's pattern for the unsupported answer to its synthetic-id probe: /synthetic ids?\b.*\bnot (?:yet )?supported/i
+    fn regex_like_synthetic(s: &str) -> bool {
+        let l = s.to_lowercase();
+        l.find("synthetic id").is_some_and(|i| l[i..].contains("not supported") || l[i..].contains("not yet supported"))
     }
 
     #[tokio::test]

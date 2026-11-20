@@ -24,6 +24,9 @@ pub const TY_ABOOK: u8 = 8;
 pub const TY_CONTACT: u8 = 9;
 /// Files and folders (JMAP FileNode).
 pub const TY_FILENODE: u8 = 10;
+/// Calendars and the events (and tasks) in them.
+pub const TY_CALENDAR: u8 = 11;
+pub const TY_CALEVENT: u8 = 12;
 pub const K_ACCOUNT: u8 = 0; // counter only
 
 #[derive(Clone, Debug)]
@@ -141,6 +144,17 @@ CREATE INDEX IF NOT EXISTS contact_books_by_book ON contact_books (account_id, b
 CREATE TABLE IF NOT EXISTS file_nodes (account_id INTEGER, id INTEGER, parent_id INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, blob_id TEXT, media_type TEXT,
   size INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, modified INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS file_node_name ON file_nodes (account_id, parent_id, name COLLATE NOCASE);
+-- JMAP Calendars. `event` is the JSCalendar object as sent (without the server-owned id, uid, calendarIds, created, updated, utcStart, utcEnd).
+-- utc_start/utc_end are computed from start, timeZone and duration; a recurring event keeps its first start and, if its rule has an end, rec_until.
+CREATE TABLE IF NOT EXISTS calendars (account_id INTEGER, id INTEGER, name TEXT NOT NULL, description TEXT, color TEXT, sort_order INTEGER NOT NULL DEFAULT 0, is_visible INTEGER NOT NULL DEFAULT 1,
+  is_default INTEGER NOT NULL DEFAULT 0, include_in_availability TEXT NOT NULL DEFAULT 'all', time_zone TEXT, alerts_time TEXT, alerts_notime TEXT, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS calendar_default ON calendars (account_id) WHERE is_default=1;
+CREATE TABLE IF NOT EXISTS calendar_events (account_id INTEGER, id INTEGER, uid TEXT NOT NULL, kind TEXT NOT NULL, event TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+  utc_start INTEGER, utc_end INTEGER, recurring INTEGER NOT NULL DEFAULT 0, rec_until INTEGER, title_t TEXT NOT NULL, text_t TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS calendar_event_uid ON calendar_events (account_id, uid);
+CREATE INDEX IF NOT EXISTS calendar_event_start ON calendar_events (account_id, utc_start);
+CREATE TABLE IF NOT EXISTS calendar_event_cals (account_id INTEGER, event_id INTEGER, calendar_id INTEGER, PRIMARY KEY (account_id, event_id, calendar_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS calendar_event_cals_by_cal ON calendar_event_cals (account_id, calendar_id, event_id);
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auto_sent (account_id INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS auto_sent_recent ON auto_sent (account_id, kind, at);
