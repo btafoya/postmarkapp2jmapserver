@@ -17,6 +17,7 @@ mod mail;
 mod oauth;
 mod pm_admin;
 mod push;
+mod sharing;
 mod reminders;
 mod outbound;
 mod secrets;

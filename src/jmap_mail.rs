@@ -188,10 +188,11 @@ pub fn mailbox_get(s: &Store, acct: u32, args: &Value) -> M {
         })?;
         let custom = b.role.is_none(); // built-in folders cannot be renamed or deleted
         let rights = json!({"mayReadItems":true,"mayAddItems":true,"mayRemoveItems":true,"maySetSeen":true,"maySetKeywords":true,
-            "mayCreateChild":false,"mayRename":custom,"mayDelete":custom,"maySubmit":true});
+            "mayCreateChild":false,"mayRename":custom,"mayDelete":custom,"maySubmit":true,"mayShare":true});
+        let share_with = s.read(|c| crate::sharing::share_with_json(c, acct, b.id))?;
         let o = json!({"id": raw, "name": b.name, "parentId": null, "role": b.role, "sortOrder": sort_order(b.role.as_deref()),
             "totalEmails": total, "unreadEmails": unread_n, "totalThreads": threads, "unreadThreads": unread_threads,
-            "myRights": rights, "isSubscribed": true});
+            "myRights": rights, "isSubscribed": true, "shareWith": share_with});
         list.push(keep(o.as_object().unwrap().clone(), &p));
     }
     Ok(json!({"accountId": args["accountId"], "state": s.state(acct, TY_MAILBOX)?.to_string(), "list": list, "notFound": not_found}))
@@ -738,6 +739,8 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "Mailbox/set" => crate::jmap_mailbox::mailbox_set(s, acct, args),
         "Thread/get" => thread_get(s, acct, args),
         "Thread/changes" => changes(s, acct, TY_THREAD, 't', args),
+        "Principal/get" => crate::sharing::principal_get(s, acct, args),
+        "Principal/query" => crate::sharing::principal_query(s, acct, args),
         "Identity/get" => identity_get(s, acct, args),
         "Identity/set" => crate::jmap_account::identity_set(s, acct, args),
         "Quota/get" => crate::jmap_account::quota_get(s, acct, args),

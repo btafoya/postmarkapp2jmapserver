@@ -84,8 +84,11 @@ pub fn mailbox_set(s: &Store, acct: u32, args: &Value) -> M {
             };
             let mut new_name = name.clone();
             let mut err: Option<Value> = None;
+            let mut shares: Vec<(&String, &Value)> = vec![];
             for (k, v) in patch.as_object().into_iter().flatten() {
                 match k.as_str() {
+                    "shareWith" => shares.push((k, v)),
+                    other if other.starts_with("shareWith/") => shares.push((k, v)),
                     "name" => match valid_name(v) {
                         None => err = Some(invalid(&["name"], "a name of 1 to 255 characters is required")),
                         Some(_) if role.is_some() => err = Some(json!({"type": "forbidden", "description": "built-in folders cannot be renamed"})),
@@ -103,6 +106,14 @@ pub fn mailbox_set(s: &Store, acct: u32, args: &Value) -> M {
             }
             if err.is_none() && new_name != name && taken(t, &new_name, Some(n))? {
                 err = Some(invalid(&["name"], "a folder with that name exists"));
+            }
+            // Only the owner shares (this is the owner's own account); an error undoes nothing else because nothing else has been written yet.
+            if err.is_none() && !shares.is_empty() {
+                if let Err(e) = crate::sharing::apply_shares(&t.tx, acct, n, &shares)? {
+                    err = Some(e);
+                } else {
+                    t.change(acct, TY_MAILBOX, n, Kind::Updated);
+                }
             }
             match err {
                 Some(e) => {
@@ -147,6 +158,7 @@ pub fn mailbox_set(s: &Store, acct: u32, args: &Value) -> M {
                     }
                 }
                 t.tx.execute("DELETE FROM mailboxes WHERE account_id=? AND id=?", params![acct, n as i64])?;
+                t.tx.execute("DELETE FROM mailbox_shares WHERE account_id=? AND mailbox_id=?", params![acct, n as i64])?;
                 t.change(acct, TY_MAILBOX, n, Kind::Destroyed);
                 destroyed.push(raw.to_string());
             }

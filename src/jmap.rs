@@ -23,6 +23,7 @@ use crate::jmap_account::QUOTA_CAPABILITY as QUOTA;
 use crate::contacts::CAPABILITY as CONTACTS;
 use crate::filenode::CAPABILITY as FILES;
 use crate::calendar::CAPABILITY as CALENDARS;
+use crate::sharing::{PRINCIPALS, SHARE};
 /// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
 const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const MAX_CALLS: usize = 50;
@@ -65,6 +66,12 @@ impl Jmap {
 
 pub fn account_id(a: u32) -> String {
     format!("a{a:x}")
+}
+
+/// The account an id names, only for the exact form `account_id` writes.
+pub(crate) fn account_from_id(s: &str) -> Option<u32> {
+    let n = u32::from_str_radix(s.strip_prefix('a')?, 16).ok()?;
+    (account_id(n) == s).then_some(n)
 }
 
 pub fn router(j: Jmap) -> Router {
@@ -130,16 +137,36 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
     let store = j.store.clone();
     let email = blocking(move || store.read(|c| Ok(c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get::<_, String>(0))?))).await;
     let Ok(email) = email else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    let store = j.store.clone();
+    let shared = blocking(move || -> crate::store::Result<(String, Vec<(u32, String, u32, String)>)> {
+        let me = store.read(|c| crate::sharing::principal_id(c, acct))?;
+        let mut v = vec![];
+        for (owner, email, rights) in crate::sharing::shared_accounts(&store, acct)? {
+            v.push((owner, email, rights, store.read(|c| crate::sharing::principal_id(c, owner))?));
+        }
+        Ok((me, v))
+    })
+    .await;
+    let Ok((my_principal, shared)) = shared else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
     let (id, base) = (account_id(acct), &j.base);
     let mail_caps = json!({"maxMailboxesPerEmail": null, "maxMailboxDepth": 1, "maxSizeMailboxName": 255,
         "maxSizeAttachmentsPerEmail": MAX_UPLOAD, "emailQuerySortOptions": ["receivedAt", "sentAt", "size", "subject", "from", "to"],
         "mayCreateTopLevelMailbox": true});
+    let mut accounts = json!({id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SHARE: {}, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}, CONTACTS: crate::contacts::capability(), FILES: crate::filenode::capability(), CALENDARS: crate::calendar::capability()}}});
+    // Accounts of other users that have shared mailboxes with this one: mail only, read-only unless a mailbox carries more rights.
+    for (owner, owner_email, rights, _) in &shared {
+        let writable = rights & (crate::sharing::ADD | crate::sharing::REMOVE | crate::sharing::SEEN | crate::sharing::KEYWORDS) != 0;
+        accounts[account_id(*owner)] = json!({"name": owner_email, "isPersonal": false, "isReadOnly": !writable,
+            "accountCapabilities": {CORE: {}, MAIL: mail_caps, SHARE: {}}});
+    }
     Json(json!({
         "capabilities": {
             CORE: {"maxSizeUpload": j.max_upload, "maxConcurrentUpload": 4, "maxSizeRequest": MAX_UPLOAD, "maxConcurrentRequests": 4,
                 "maxCallsInRequest": MAX_CALLS, "maxObjectsInGet": MAX_OBJECTS, "maxObjectsInSet": MAX_OBJECTS,
                 "collationAlgorithms": ["i;ascii-casemap", "i;octet"]},
             MAIL: mail_caps,
+            SHARE: {},
+            PRINCIPALS: {"currentUserPrincipalId": my_principal},
             SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}},
             SIEVE: crate::jmap_sieve::capability(),
             VACATION: {},
@@ -148,7 +175,7 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
             FILES: crate::filenode::capability(),
             CALENDARS: crate::calendar::capability(),
         },
-        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}, CONTACTS: crate::contacts::capability(), FILES: crate::filenode::capability(), CALENDARS: crate::calendar::capability()}}},
+        "accounts": accounts,
         "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id, CONTACTS: id, FILES: id, CALENDARS: id},
         "username": email,
         "apiUrl": format!("{base}/jmap"),
@@ -256,8 +283,19 @@ fn run(s: &Store, acct: u32, calls: &[Value]) -> Vec<Value> {
         let (name, args, cid) = (c[0].as_str().unwrap_or(""), &c[1], c[2].clone());
         let out = resolve_refs(args, &done, &mut budget).and_then(|mut a| {
             substitute(&mut a, &created_ids);
-            if name != "Core/echo" && !name.starts_with("PushSubscription/") && a["accountId"].as_str() != Some(&account_id(acct)) {
-                return Err(MErr("accountNotFound", "unknown accountId".into()));
+            let own = a["accountId"].as_str() == Some(&account_id(acct));
+            if name != "Core/echo" && !name.starts_with("PushSubscription/") && !own {
+                // Somebody else's account: only what they shared with this user, through the sharing layer (which treats the rest as not existing).
+                let Some(owner) = a["accountId"].as_str().and_then(account_from_id).filter(|o| *o != acct) else {
+                    return Err(MErr("accountNotFound", "unknown accountId".into()));
+                };
+                if name.ends_with("/set") {
+                    let count = |k: &str| a[k].as_object().map(|m| m.len()).or_else(|| a[k].as_array().map(|v| v.len())).unwrap_or(0);
+                    if count("create") + count("update") + count("destroy") > MAX_OBJECTS {
+                        return Err(MErr("requestTooLarge", format!("at most {MAX_OBJECTS} objects per {name} call")));
+                    }
+                }
+                return crate::sharing::call(s, acct, owner, name, &a);
             }
             // maxObjectsInSet (advertised in the session) holds for every /set method, so it is checked here, before any work or lock.
             if name.ends_with("/set") {
@@ -311,7 +349,7 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
     if !well_formed {
         return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
     }
-    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA), Some(CONTACTS), Some(FILES), Some(CALENDARS)].contains(&u.as_str())) {
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA), Some(CONTACTS), Some(FILES), Some(CALENDARS), Some(SHARE), Some(PRINCIPALS)].contains(&u.as_str())) {
         return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
     }
     let calls = req["methodCalls"].as_array().unwrap().clone();
@@ -382,11 +420,21 @@ async fn download(State(j): State<Jmap>, Path((acc, blob, name)): Path<(String, 
         Ok(a) => a,
         Err(r) => return r,
     };
-    if acc != account_id(acct) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    // Another user's account: only messages in mailboxes they shared with this user (not uploads), looked up afresh on every request.
+    let (owner, shared) = match account_from_id(&acc) {
+        Some(o) if o == acct => (acct, false),
+        Some(o) => (o, true),
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
     let store = j.store.clone();
-    match blocking(move || load_blob(&store, acct, &blob)).await {
+    match blocking(move || -> crate::store::Result<Option<(Vec<u8>, String)>> {
+        if shared && !crate::sharing::may_download(&store, acct, owner, &blob)? {
+            return Ok(None);
+        }
+        load_blob(&store, owner, &blob)
+    })
+    .await
+    {
         Ok(Some((bytes, ty))) => {
             let ty = q.get("accept").filter(|a| a.len() < 100 && a.chars().all(|c| c.is_ascii_alphanumeric() || "/+.-;= ".contains(c))).cloned().unwrap_or(ty);
             let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._- ".contains(c) { c } else { '_' }).collect();
@@ -965,6 +1013,194 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_mailboxes_show_only_what_was_shared_and_stop_at_once_when_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (bob, ann, eve, zed) = (store.create_account("bob@example.com").unwrap(), store.create_account("ann@example.com").unwrap(), store.create_account("eve@example.com").unwrap(), store.create_account("zed@other.test").unwrap());
+        let (bt, at, et, zt) = (store.create_token(bob).unwrap(), store.create_token(ann).unwrap(), store.create_token(eve).unwrap(), store.create_token(zed).unwrap());
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let (b, a, _e, z) = (account_id(bob), account_id(ann), account_id(eve), account_id(zed));
+        let call = |tok: &String, calls: Value| { let (app, tok) = (app.clone(), tok.clone()); async move { rpc(&app, &tok, calls).await } };
+        let principal = |tok: String, acc: String, email: &'static str| { let c = call(&tok, json!([["Principal/query", {"accountId": acc, "filter": {"email": email}}, "q"]])); async move { c.await[0][1]["ids"][0].as_str().map(String::from) } };
+
+        // bob has a shared folder "Team" and a private inbox; one thread has a reply in each
+        let r = call(&bt, json!([["Mailbox/set", {"accountId": b, "create": {"t": {"name": "Team"}}}, "m"]])).await;
+        let team = r[0][1]["created"]["t"]["id"].as_str().unwrap().to_string();
+        let (team_n, inbox) = (parse_id('m', &team).unwrap(), store.mailbox_by_role(bob, "inbox").unwrap().unwrap().id);
+        let put = |raw: &str, boxes: Vec<u64>| mail::deliver(&store, mail::Delivery { acct: bob, raw: raw.as_bytes(), mailbox_ids: boxes, received_at: 1_762_848_000, spam_score: None, keywords: vec![], new_mail: false, dedupe: None }).unwrap().unwrap();
+        let shared_e = put("From: x@x.org\r\nTo: bob@example.com\r\nSubject: Roadmap\r\nMessage-ID: <s1@x.org>\r\n\r\nthe public roadmap\r\n", vec![team_n]);
+        let both_e = put("From: x@x.org\r\nTo: bob@example.com\r\nSubject: Budget\r\nMessage-ID: <s2@x.org>\r\n\r\nfiled twice\r\n", vec![team_n, inbox]);
+        let private_e = put("From: x@x.org\r\nTo: bob@example.com\r\nSubject: Re: Roadmap\r\nMessage-ID: <p1@x.org>\r\nIn-Reply-To: <s1@x.org>\r\nReferences: <s1@x.org>\r\n\r\nsecretwordzebra\r\n", vec![inbox]);
+        let (shared_id, both_id, private_id) = (id('e', shared_e), id('e', both_e), id('e', private_e));
+        let blob_of = |n: u64| mail::email(&store, bob, n).unwrap().unwrap().blob_id;
+        let dl = |tok: &str, acc: &str, blob: &str| { let (app, tok, acc, blob) = (app.clone(), tok.to_string(), acc.to_string(), blob.to_string()); async move { send(&app, Some(&tok), Request::get(format!("/jmap/download/{acc}/{blob}/f.eml")).body(Body::empty()).unwrap()).await.0 } };
+        let all_calls = |acc: &str| json!([["Mailbox/get", {"accountId": acc, "ids": null}, "1"], ["Email/query", {"accountId": acc}, "2"], ["Email/get", {"accountId": acc, "ids": [shared_id, both_id, private_id]}, "3"]]);
+        let denied = |r: &Vec<Value>| r.iter().all(|x| x[0] == "error" && x[1]["type"] == "accountNotFound");
+
+        // nothing is visible before sharing, to anybody
+        for (tok, _) in [(&at, 1), (&et, 2), (&zt, 3)] {
+            assert!(denied(&call(tok, all_calls(&b)).await));
+        }
+        assert_eq!(dl(&at, &b, &blob_of(shared_e)).await, StatusCode::NOT_FOUND);
+
+        // finding people: exact address, same domain only
+        let (ann_pid, eve_pid) = (principal(bt.clone(), b.clone(), "ann@example.com").await.unwrap(), principal(bt.clone(), b.clone(), "EVE@example.com").await.unwrap());
+        assert!(principal(bt.clone(), b.clone(), "zed@other.test").await.is_none()); // another domain
+        assert!(principal(bt.clone(), b.clone(), "nobody@example.com").await.is_none());
+        let r = call(&bt, json!([["Principal/query", {"accountId": b, "filter": {"name": "ann"}}, "q"], ["Principal/query", {"accountId": b, "filter": {"operator": "OR", "conditions": []}}, "q2"]])).await;
+        assert_eq!((r[0][1]["ids"].clone(), r[1][1]["type"].clone()), (json!([]), json!("unsupportedFilter")));
+        let zed_pid = principal(zt.clone(), z.clone(), "zed@other.test").await.unwrap();
+        let share = |patch: Value| { let c = call(&bt, json!([["Mailbox/set", {"accountId": b, "update": {team.clone(): patch}}, "s"]])); async move { let r = c.await; (r[0][1]["updated"][r[0][1]["updated"].as_object().map_or("", |_| "")].clone(), r[0][1]["notUpdated"].clone()) } };
+        let bad_updates = [
+            json!({"shareWith": {zed_pid.clone(): {"mayReadItems": true}}}),            // another domain
+            json!({"shareWith": {"pnosuchuser": {"mayReadItems": true}}}),               // not a user
+            json!({"shareWith": {ann_pid.clone(): {"mayReadItems": true, "mayShare": true}}}), // sharing onward stays with the owner
+            json!({"shareWith": {ann_pid.clone(): {"mayReadItems": true, "mayDelete": true}}}),
+            json!({"shareWith": {ann_pid.clone(): {"maySetSeen": true}}}),               // no read right
+            json!({"shareWith": {ann_pid.clone(): {"mayReadItems": true, "mayFly": true}}}),
+            json!({"shareWith": {ann_pid.clone(): "yes"}}),
+            json!({"shareWith": "everyone"}),
+        ];
+        for patch in bad_updates {
+            let (_, nu) = share(patch.clone()).await;
+            assert_eq!(nu[&team]["type"], "invalidProperties", "{patch}: {nu}");
+        }
+        let own = call(&bt, json!([["Principal/get", {"accountId": b, "ids": null}, "p"]])).await;
+        let own_pid = own[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+        let (_, nu) = share(json!({"shareWith": {own_pid.clone(): {"mayReadItems": true}}})).await;
+        assert_eq!(nu[&team]["type"], "invalidProperties"); // not with its owner
+        assert_eq!(call(&at, all_calls(&b)).await.iter().filter(|x| x[0] == "error").count(), 3); // none of that shared anything
+
+        // the real share, read-only
+        let (_, nu) = share(json!({"shareWith": {ann_pid.clone(): {"mayReadItems": true}}})).await;
+        assert!(nu.is_null(), "{nu}");
+
+        // ann's session lists the account, read-only and as not hers
+        let (_, _, body) = send(&app, Some(&at), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let sess: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((sess["accounts"][&b]["isPersonal"].clone(), sess["accounts"][&b]["isReadOnly"].clone(), sess["accounts"][&b]["name"].clone()), (json!(false), json!(true), json!("bob@example.com")));
+        assert!(sess["accounts"][&b]["accountCapabilities"].get("urn:ietf:params:jmap:mail:share").is_some() && sess["accounts"][&b]["accountCapabilities"].get("urn:ietf:params:jmap:submission").is_none());
+        assert!(sess["accounts"][&b]["accountCapabilities"].get("urn:ietf:params:jmap:contacts").is_none());
+        assert_eq!(sess["capabilities"]["urn:ietf:params:jmap:principals"]["currentUserPrincipalId"], ann_pid);
+        // eve's and zed's sessions do not
+        for t in [&et, &zt] {
+            let (_, _, body) = send(&app, Some(t), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+            let sess: Value = serde_json::from_slice(&body).unwrap();
+            assert!(sess["accounts"].get(&b).is_none());
+        }
+
+        // what ann can read: Team, its two messages, nothing else; wherever she asks
+        let r = call(&at, all_calls(&b)).await;
+        let boxes = r[0][1]["list"].as_array().unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!((boxes[0]["id"].clone(), boxes[0]["name"].clone(), boxes[0]["totalEmails"].clone(), boxes[0]["isSubscribed"].clone()), (json!(team), json!("Team"), json!(2), json!(false)));
+        let rights = &boxes[0]["myRights"];
+        assert_eq!((rights["mayReadItems"].clone(), rights["mayAddItems"].clone(), rights["mayRemoveItems"].clone(), rights["maySetSeen"].clone(), rights["mayShare"].clone(), rights["mayDelete"].clone()), (json!(true), json!(false), json!(false), json!(false), json!(false), json!(false)));
+        assert!(boxes[0].get("shareWith").is_none());
+        let ids: Vec<&str> = r[1][1]["ids"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&shared_id.as_str()) && ids.contains(&both_id.as_str()) && !ids.contains(&private_id.as_str()));
+        let got = r[2][1]["list"].as_array().unwrap();
+        assert_eq!((got.len(), r[2][1]["notFound"].clone()), (2, json!([private_id])));
+        let b_obj = got.iter().find(|x| x["id"] == both_id).unwrap();
+        assert_eq!(b_obj["mailboxIds"], json!({team.clone(): true})); // it is in the inbox too, which she is not told
+        let inbox_id = id('m', inbox);
+        let r = call(&at, json!([["Mailbox/get", {"accountId": b, "ids": [inbox_id, team]}, "g"],
+            ["Email/query", {"accountId": b, "filter": {"inMailbox": inbox_id}}, "q1"],
+            ["Email/query", {"accountId": b, "filter": {"text": "secretwordzebra"}}, "q2"],
+            ["Email/query", {"accountId": b, "filter": {"operator": "NOT", "conditions": [{"inMailbox": team}]}}, "q3"],
+            ["Email/query", {"accountId": b, "filter": {"inMailboxOtherThan": [team]}, "calculateTotal": true}, "q4"],
+            ["Email/query", {"accountId": b, "filter": {"operator": "OR", "conditions": [{"inMailbox": inbox_id}, {"hasKeyword": "$seen"}]}, "collapseThreads": true}, "q5"],
+            ["SearchSnippet/get", {"accountId": b, "emailIds": [private_id, shared_id], "filter": {"text": "roadmap"}}, "n"],
+            ["Thread/get", {"accountId": b, "ids": [id('t', mail::email(&store, bob, private_e).unwrap().unwrap().thread_id)]}, "t"]])).await;
+        assert_eq!((r[0][1]["list"].as_array().unwrap().len(), r[0][1]["notFound"].clone()), (1, json!([inbox_id])));
+        assert_eq!(r[1][1]["ids"], json!([])); // naming a mailbox that is not shared matches nothing, even for a message that is also in Team
+        for q in [2, 3] {
+            assert_eq!(r[q][1]["ids"], json!([]), "query {q}");
+        }
+        assert_eq!(r[4][1]["ids"], json!([])); // "elsewhere than Team" cannot reveal that a message is also in a hidden mailbox
+        assert!(!r[5][1]["ids"].as_array().unwrap().iter().any(|x| *x == private_id));
+        assert_eq!((r[6][1]["list"].as_array().unwrap().len(), r[6][1]["notFound"].clone()), (1, json!([private_id])));
+        // the thread holds a message ann may read and one she may not: she sees the one
+        let shared_thread = id('t', mail::email(&store, bob, shared_e).unwrap().unwrap().thread_id);
+        let r = call(&at, json!([["Thread/get", {"accountId": b, "ids": [shared_thread]}, "t"]])).await;
+        assert!(r[0][1]["list"][0]["emailIds"].as_array().unwrap().iter().all(|x| *x != private_id), "{}", r[0][1]);
+
+        // downloads follow the same line
+        assert_eq!(dl(&at, &b, &blob_of(shared_e)).await, StatusCode::OK);
+        assert_eq!(dl(&at, &b, &blob_of(private_e)).await, StatusCode::NOT_FOUND);
+        assert_eq!(dl(&et, &b, &blob_of(shared_e)).await, StatusCode::NOT_FOUND);
+        let (st, _, body) = send(&app, Some(&bt), Request::post(format!("/jmap/upload/{b}")).header("content-type", "text/plain").body(Body::from("bob's own upload")).unwrap()).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let up = serde_json::from_slice::<Value>(&body).unwrap()["blobId"].as_str().unwrap().to_string();
+        assert_eq!(dl(&bt, &b, &up).await, StatusCode::OK);
+        assert_eq!(dl(&at, &b, &up).await, StatusCode::NOT_FOUND);
+        let (st, _, _) = send(&app, Some(&at), Request::post(format!("/jmap/upload/{b}")).header("content-type", "text/plain").body(Body::from("x")).unwrap()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND); // nothing can be uploaded into somebody else's account
+
+        // what a shared account does not offer: changes feeds, other data types, writes
+        let r = call(&at, json!([["Email/changes", {"accountId": b, "sinceState": "0"}, "1"], ["Mailbox/changes", {"accountId": b, "sinceState": "0"}, "2"], ["Thread/changes", {"accountId": b, "sinceState": "0"}, "3"], ["Email/queryChanges", {"accountId": b, "sinceQueryState": "0"}, "4"],
+            ["ContactCard/get", {"accountId": b, "ids": null}, "5"], ["CalendarEvent/query", {"accountId": b}, "6"], ["FileNode/get", {"accountId": b, "ids": null}, "7"], ["SieveScript/get", {"accountId": b, "ids": null}, "8"], ["Identity/get", {"accountId": b}, "9"],
+            ["Email/set", {"accountId": b, "update": {shared_id.clone(): {"keywords/$seen": true}}, "destroy": [shared_id.clone()]}, "10"],
+            ["Mailbox/set", {"accountId": b, "create": {"n": {"name": "Mine"}}, "destroy": [team.clone(), inbox_id.clone()], "update": {team.clone(): {"name": "Renamed"}, inbox_id.clone(): {"isSubscribed": true}}}, "11"]])).await;
+        for i in 0..4 {
+            assert_eq!(r[i][1]["type"], "cannotCalculateChanges", "{}", r[i][1]);
+        }
+        for i in 4..9 {
+            assert_eq!(r[i][1]["type"], "accountNotSupportedByMethod", "{}", r[i][1]);
+        }
+        assert_eq!(r[9][1]["type"], "accountNotSupportedByMethod"); // writing mail needs the next slice
+        let m = &r[10][1];
+        assert_eq!((m["notCreated"]["n"]["type"].clone(), m["notDestroyed"][&team]["type"].clone(), m["notDestroyed"][&inbox_id]["type"].clone(), m["notUpdated"][&team]["type"].clone(), m["notUpdated"][&inbox_id]["type"].clone()),
+            (json!("forbidden"), json!("forbidden"), json!("notFound"), json!("invalidProperties"), json!("notFound")));
+        assert!(store.mailboxes(bob).unwrap().iter().all(|x| x.name != "Mine" && x.name != "Renamed"));
+        // her own subscription is hers to change
+        let r = call(&at, json!([["Mailbox/set", {"accountId": b, "update": {team.clone(): {"isSubscribed": true}}}, "s"], ["Mailbox/get", {"accountId": b, "ids": [team]}, "g"]])).await;
+        assert_eq!((r[0][1]["updated"][&team].clone(), r[1][1]["list"][0]["isSubscribed"].clone()), (Value::Null, json!(true)));
+
+        // bob sees who it is shared with; the rest of his folders say nobody
+        let r = call(&bt, json!([["Mailbox/get", {"accountId": b, "ids": null, "properties": ["name", "shareWith", "myRights"]}, "g"]])).await;
+        for m in r[0][1]["list"].as_array().unwrap() {
+            if m["id"] == team {
+                assert_eq!(m["shareWith"][&ann_pid]["mayReadItems"], true);
+                assert_eq!(m["shareWith"].as_object().unwrap().len(), 1);
+            } else {
+                assert!(m["shareWith"].is_null(), "{m}");
+            }
+            assert_eq!(m["myRights"]["mayShare"], true);
+        }
+
+        // eve (same domain, nothing shared) and everyone else still see nothing
+        assert!(denied(&call(&et, all_calls(&b)).await));
+        // ann cannot hand the share on: she cannot write shares at all
+        let r = call(&at, json!([["Mailbox/set", {"accountId": b, "update": {team.clone(): {format!("shareWith/{eve_pid}"): {"mayReadItems": true}}}}, "s"]])).await;
+        assert_eq!(r[0][1]["notUpdated"][&team]["type"], "invalidProperties");
+        assert!(denied(&call(&et, all_calls(&b)).await));
+        // and her own account is untouched by all of this
+        let r = call(&at, json!([["Mailbox/get", {"accountId": a, "ids": null}, "g"]])).await;
+        assert_eq!(r[0][1]["list"].as_array().unwrap().len(), 5);
+
+        // revoking takes effect on the next request
+        let (_, nu) = share(json!({format!("shareWith/{ann_pid}"): null})).await;
+        assert!(nu.is_null(), "{nu}");
+        assert!(denied(&call(&at, all_calls(&b)).await));
+        assert_eq!(dl(&at, &b, &blob_of(shared_e)).await, StatusCode::NOT_FOUND);
+        // a disabled owner shares nothing either; re-enabling brings it back; destroying the folder removes the share for good
+        let (_, nu) = share(json!({"shareWith": {ann_pid.clone(): {"mayReadItems": true}, eve_pid.clone(): {"mayReadItems": true, "maySetSeen": true}}})).await;
+        assert!(nu.is_null(), "{nu}");
+        assert!(!denied(&call(&et, all_calls(&b)).await));
+        store.set_enabled("bob@example.com", false).unwrap();
+        assert!(denied(&call(&at, all_calls(&b)).await) && denied(&call(&et, all_calls(&b)).await));
+        store.set_enabled("bob@example.com", true).unwrap();
+        assert!(!denied(&call(&at, all_calls(&b)).await));
+        let r = call(&bt, json!([["Mailbox/set", {"accountId": b, "destroy": [team.clone()], "onDestroyRemoveEmails": true}, "d"]])).await;
+        assert_eq!(r[0][1]["destroyed"], json!([team]));
+        assert!(denied(&call(&at, all_calls(&b)).await));
+        let left: i64 = store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM mailbox_shares", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
     async fn calendars_over_jmap() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
@@ -975,12 +1211,12 @@ mod tests {
         let (acc, eve_acc) = (account_id(a), account_id(b));
         let one = |calls: Value| { let (app, tok) = (app.clone(), tok.clone()); async move { rpc(&app, &tok, calls).await } };
 
-        // the session names the capability; there is no principals or availability capability, so Bulwark skips those features
+        // the session names the capability; there is no availability capability, so Bulwark skips that feature
         let (_, _, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
         let s: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(s["primaryAccounts"]["urn:ietf:params:jmap:calendars"], acc.as_str());
         assert_eq!(s["accounts"][&acc]["accountCapabilities"]["urn:ietf:params:jmap:calendars"]["mayCreateCalendar"], true);
-        assert!(s["capabilities"].get("urn:ietf:params:jmap:principals").is_none() && s["capabilities"]["urn:ietf:params:jmap:calendars"].get("maxExpandedQueryDuration").is_none());
+        assert!(s["capabilities"]["urn:ietf:params:jmap:calendars"].get("maxExpandedQueryDuration").is_none());
 
         // a default calendar exists; calendars can be made, changed, and the default moved
         let r = one(json!([["Calendar/get", {"accountId": acc, "ids": null}, "g"]])).await;
