@@ -96,7 +96,7 @@ fn at(d: &Doctor, absolute: &str) -> PathBuf {
 }
 
 /// `KEY=VALUE` lines of a systemd env file (comments and blank lines skipped, one pair of quotes removed).
-fn parse_env(text: &str) -> HashMap<String, String> {
+pub(crate) fn parse_env(text: &str) -> HashMap<String, String> {
     text.lines()
         .filter_map(|l| {
             let l = l.trim();
@@ -109,7 +109,7 @@ fn parse_env(text: &str) -> HashMap<String, String> {
 }
 
 /// `Environment=A=1 B=2` lines of a unit, and the credential path of the key.
-fn parse_unit(text: &str) -> (HashMap<String, String>, Option<String>) {
+pub(crate) fn parse_unit(text: &str) -> (HashMap<String, String>, Option<String>) {
     let mut env = HashMap::new();
     let mut key = None;
     for l in text.lines() {
