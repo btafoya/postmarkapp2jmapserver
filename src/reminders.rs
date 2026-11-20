@@ -7,6 +7,17 @@ use serde_json::{Map, Value};
 
 /// Alerts further than this before the event are ignored, and so are events further away: it bounds the scan.
 const HORIZON: i64 = 30 * 86_400;
+/// Pages of events looked at per pass; the rest wait for the next pass (a minute later), so a huge calendar cannot make every pass expensive.
+const MAX_PAGES: usize = 10;
+
+/// Where the last pass stopped: (utc_start, account, event).
+pub struct Cursor(i64, i64, i64);
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Cursor(i64::MIN, 0, 0)
+    }
+}
 /// Events scanned per pass.
 #[cfg(not(test))]
 const BATCH: i64 = 500;
@@ -51,13 +62,23 @@ fn body(ev: &Map<String, Value>, start: i64) -> String {
 impl Store {
     /// Mail every email alert that has come due and not been mailed yet. Returns how many were queued.
     /// An alert is recorded as handled only after it is queued, so a failure is retried on the next pass until the event is over.
+    #[cfg(test)]
     pub fn send_due_reminders(&self, at: i64) -> Result<usize> {
+        self.send_due_reminders_from(at, &mut Cursor::default())
+    }
+
+    /// One bounded pass: at most `MAX_PAGES` pages of events, continuing from where the last pass stopped (the cursor wraps to the start when the end is reached).
+    pub fn send_due_reminders_from(&self, at: i64, cursor: &mut Cursor) -> Result<usize> {
         use mail_builder::MessageBuilder;
         let mut sent = 0;
         let mut capped: Vec<u32> = vec![];
         // Walked in pages by a cursor, so events already dealt with cannot fill a page and hide the ones behind them (one account cannot starve another).
-        let mut cursor = (i64::MIN, 0i64, 0i64);
+        let mut pages = 0;
         loop {
+        if pages == MAX_PAGES {
+            break; // the next pass carries on from the cursor
+        }
+        pages += 1;
         let rows: Vec<(u32, i64, String, i64, i64)> = self.read(|c| {
             let mut st = c.prepare(
                 "SELECT account_id, id, event, utc_start, COALESCE(utc_end, utc_start) FROM calendar_events
@@ -66,11 +87,17 @@ impl Store {
             )?;
             Ok(st.query_map(params![at + HORIZON, at, cursor.0, cursor.1, cursor.2, BATCH], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<std::result::Result<_, _>>()?)
         })?;
-        let Some(&(la, li, _, ls, _)) = rows.last() else { break };
-        cursor = (ls, la as i64, li);
+        let Some(&(la, li, _, ls, _)) = rows.last() else {
+            *cursor = Cursor::default(); // reached the end: start again next pass
+            break;
+        };
+        *cursor = Cursor(ls, la as i64, li);
         for (acct, id, json, start, end) in rows {
+            if capped.contains(&acct) {
+                continue; // before parsing: an account at its hourly cap costs nothing more
+            }
             let Ok(Value::Object(ev)) = serde_json::from_str::<Value>(&json) else { continue };
-            if ev.get("status").and_then(Value::as_str) == Some("cancelled") || capped.contains(&acct) {
+            if ev.get("status").and_then(Value::as_str) == Some("cancelled") {
                 continue;
             }
             for (alert_id, alert) in ev.get("alerts").and_then(Value::as_object).into_iter().flatten() {
@@ -119,12 +146,26 @@ impl Store {
 
 /// Check for due reminders every minute.
 pub async fn run(store: std::sync::Arc<Store>) {
+    let mut cursor = Cursor::default();
     loop {
         let s = store.clone();
-        match tokio::task::spawn_blocking(move || s.send_due_reminders(now())).await {
-            Ok(Ok(n)) if n > 0 => tracing::info!("queued {n} reminder(s)"),
-            Ok(Err(e)) => tracing::warn!("reminders: {e}"),
-            _ => {}
+        let c = std::mem::take(&mut cursor);
+        match tokio::task::spawn_blocking(move || {
+            let mut c = c;
+            let r = s.send_due_reminders_from(now(), &mut c);
+            (r, c)
+        })
+        .await
+        {
+            Ok((r, c)) => {
+                cursor = c;
+                match r {
+                    Ok(n) if n > 0 => tracing::info!("queued {n} reminder(s)"),
+                    Err(e) => tracing::warn!("reminders: {e}"),
+                    _ => {}
+                }
+            }
+            Err(e) => tracing::warn!("reminders: {e}"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
@@ -197,6 +238,23 @@ mod tests {
         for i in 0..3 {
             assert_eq!(s2.send_due_reminders(late + i * 60).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn a_pass_is_bounded_and_the_next_pass_carries_on() {
+        let (_d, s, a, cal) = setup();
+        let t0 = crate::jmap_mail::parse_rfc3339("2030-06-01T10:00:00Z").unwrap();
+        let email = json!({"a1": {"trigger": {"offset": "-PT30M"}, "action": "email"}});
+        let n = BATCH as usize * MAX_PAGES + 3; // more than one pass looks at
+        for i in 0..n {
+            create(&s, a, &cal, &format!("2030-06-01T10:{:02}:{:02}", i / 60, i % 60), json!({"alerts": email}));
+        }
+        let mut cur = Cursor::default();
+        let first = s.send_due_reminders_from(t0, &mut cur).unwrap();
+        assert_eq!(first, BATCH as usize * MAX_PAGES);
+        let second = s.send_due_reminders_from(t0, &mut cur).unwrap();
+        assert_eq!(first + second, n);
+        assert_eq!(s.send_due_reminders_from(t0, &mut cur).unwrap(), 0); // wrapped round: nothing left
     }
 
     #[test]
