@@ -354,8 +354,12 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
     if !db.exists() {
         r.warn("there is no database yet: start the service once, then create the first domain and a superadmin");
     } else {
-        // immutable: the file is read as it is, with no -wal or -shm created beside it
-        let uri = format!("file:{}?immutable=1", db.to_string_lossy().replace('%', "%25").replace('?', "%3f").replace('#', "%23"));
+        // Stopped service: immutable reads the file as it is, with no -wal or -shm created beside it.
+        // Running service (both exist, so the service has the database open): immutable would ignore the WAL and miss recent writes,
+        // and a plain read-only open creates nothing.
+        let live = ["db.sqlite-wal", "db.sqlite-shm"].iter().all(|f| data.join(f).exists());
+        let mode = if live { "mode=ro" } else { "immutable=1" };
+        let uri = format!("file:{}?{mode}", db.to_string_lossy().replace('%', "%25").replace('?', "%3f").replace('#', "%23"));
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
         match rusqlite::Connection::open_with_flags(uri, flags) {
             Err(_) => r.skipped("the database cannot be read: run doctor as root or as the service user"),
@@ -660,6 +664,17 @@ pub(crate) mod tests {
             let _ = fs::remove_file(data.join(f));
         }
         only_this_is_wrong(&fx.check().await, Level::Warn, "no database yet");
+    }
+
+    #[tokio::test]
+    async fn a_live_service_whose_writes_are_still_in_the_wal_is_read_correctly() {
+        let fx = fixture().await;
+        let data = fx.root.join("var/lib/postmark2jmap");
+        let s = Store::open(&data).unwrap(); // stays open, like the running service: its writes sit in db.sqlite-wal
+        s.read(|c| Ok(c.execute("DELETE FROM domains", [])?)).unwrap();
+        assert!(data.join("db.sqlite-wal").metadata().unwrap().len() > 0, "the write is still only in the WAL");
+        only_this_is_wrong(&fx.check().await, Level::Warn, "no domain exists yet");
+        drop(s);
     }
 
     #[tokio::test]
