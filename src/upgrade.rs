@@ -40,6 +40,8 @@ pub struct UpOpts {
     pub dry_run: bool,
     pub yes: bool,
     pub no_backup: bool,
+    /// Go ahead although the health check found problems (a broken install a new binary may repair); they are listed as ignored.
+    pub force: bool,
 }
 
 #[derive(Debug)]
@@ -274,12 +276,19 @@ pub async fn run(u: &Up, o: &UpOpts, confirm: &dyn Fn() -> bool) -> Result<Outco
         .filter(|f| f.level == Level::Problem)
         .map(|f| format!("PROBLEM {}", f.text))
         .collect();
-    if !problems.is_empty() {
+    if problems.is_empty() {
+        lines.push("ok      the install is healthy".into());
+    } else if o.force {
+        lines.extend(problems.iter().map(|p| p.replacen("PROBLEM", "ignored", 1)));
+        lines.push(
+            "--force: going on although the install is not healthy; a failed restart still puts the old binary back"
+                .into(),
+        );
+    } else {
         lines.extend(problems);
-        lines.push("fix these first (see `postmark2jmap doctor`); nothing was changed".into());
+        lines.push("fix these first (see `postmark2jmap doctor`), or run again with --force; nothing was changed".into());
         return Ok(Outcome { lines, ok: false });
     }
-    lines.push("ok      the install is healthy".into());
 
     let vars = doctor::read_vars(&u.root);
     let listen = vars
@@ -380,7 +389,7 @@ pub async fn run(u: &Up, o: &UpOpts, confirm: &dyn Fn() -> bool) -> Result<Outco
     }
 }
 
-const USAGE: &str = "usage: upgrade [--dry-run] [--yes] [--no-backup] [--from NEW_BINARY]   (run the NEW binary, or point --from at it)";
+const USAGE: &str = "usage: upgrade [--dry-run] [--yes] [--no-backup] [--force] [--from NEW_BINARY]   (run the NEW binary, or point --from at it)";
 
 /// Returns the exit code.
 pub async fn cli(args: &[String]) -> Result<i32> {
@@ -391,6 +400,7 @@ pub async fn cli(args: &[String]) -> Result<i32> {
             "--dry-run" => o.dry_run = true,
             "--yes" | "-y" => o.yes = true,
             "--no-backup" => o.no_backup = true,
+            "--force" => o.force = true,
             "--from" => {
                 from = Some(PathBuf::from(
                     it.next()
@@ -810,6 +820,54 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("not a usable binary")
+        );
+    }
+
+    #[tokio::test]
+    async fn force_upgrades_a_broken_install_and_says_what_it_ignored() {
+        // a failed service, a loose env file: refused without --force, nothing touched
+        let t = setup().await;
+        fs::write(t.fx.dir.path().join("active"), "failed").unwrap();
+        fs::set_permissions(
+            t.fx.root.join("etc/postmark2jmap.env"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let out = t.go(UpOpts::default()).await;
+        assert!(!out.ok && text(&out).contains("PROBLEM"), "{}", text(&out));
+        t.untouched();
+        // with --force the new binary goes in, the restart brings the service back, and the ignored problems are listed
+        let out = t
+            .go(UpOpts {
+                force: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(out.ok, "{}", text(&out));
+        assert!(
+            text(&out).contains("ignored")
+                && text(&out).contains("readable by others")
+                && !text(&out).contains("PROBLEM"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(fs::read(t.bin()).unwrap(), b"NEW v2");
+        assert_eq!(
+            fs::read(t.bin().with_file_name("postmark2jmap.prev")).unwrap(),
+            OLD
+        );
+        // --force changes nothing for a healthy install
+        let t = setup().await;
+        let out = t
+            .go(UpOpts {
+                force: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out.ok && !text(&out).contains("ignored") && text(&out).contains("is healthy"),
+            "{}",
+            text(&out)
         );
     }
 
