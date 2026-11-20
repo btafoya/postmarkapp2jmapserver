@@ -158,6 +158,9 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
         let writable = rights & (crate::sharing::ADD | crate::sharing::REMOVE | crate::sharing::SEEN | crate::sharing::KEYWORDS) != 0;
         accounts[account_id(*owner)] = json!({"name": owner_email, "isPersonal": false, "isReadOnly": !writable,
             "accountCapabilities": {CORE: {}, MAIL: mail_caps, SHARE: {}}});
+        if rights & crate::sharing::SUBMIT != 0 {
+            accounts[account_id(*owner)]["accountCapabilities"][SUBMISSION] = json!({"maxDelayedSend": 0, "submissionExtensions": {}});
+        }
     }
     Json(json!({
         "capabilities": {
@@ -1308,6 +1311,13 @@ mod tests {
         hidden_reply["inReplyTo"] = json!(["p1@x.org"]);
         hidden_reply["references"] = json!(["p1@x.org"]);
         visible_reply["inReplyTo"] = json!(["w1@x.org"]);
+        let (mut spaced, mut bracketed) = (draft(&work), draft(&work));
+        spaced["inReplyTo"] = json!(["w1@x.org p1@x.org"]); // would read as two ids to a parser
+        bracketed["references"] = json!(["<p1@x.org>"]);
+        let r_odd = call(&at, json!([["Email/set", {"accountId": b, "create": {"sp": spaced, "br": bracketed}}, "c"]])).await;
+        for k in ["sp", "br"] {
+            assert_ne!(r_odd[0][1]["created"][k]["threadId"], json!(thread_of(&p1)), "{k}: odd references must not reach a hidden thread");
+        }
         let r = call(&at, json!([["Email/set", {"accountId": b, "create": {"k": kw_ok, "s": kw_seen, "m": with_id, "h": hidden_reply, "v": visible_reply}}, "c"]])).await;
         let c = &r[0][1];
         assert!(c["created"]["k"]["id"].is_string());

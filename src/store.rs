@@ -159,6 +159,8 @@ CREATE INDEX IF NOT EXISTS calendar_event_start ON calendar_events (account_id, 
 CREATE TABLE IF NOT EXISTS mailbox_shares (account_id INTEGER, mailbox_id INTEGER, grantee INTEGER, rights INTEGER NOT NULL, subscribed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_id, mailbox_id, grantee)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mailbox_shares_grantee ON mailbox_shares (grantee, account_id);
+-- Who sent a submission on behalf of the account (a user with the maySubmit right on a shared mailbox): the Sender header, and a re-check of the right at send time.
+CREATE TABLE IF NOT EXISTS submission_senders (account_id INTEGER, submission_id INTEGER, delegate INTEGER NOT NULL, sender TEXT NOT NULL, PRIMARY KEY (account_id, submission_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS principals (account_id INTEGER PRIMARY KEY, pid TEXT NOT NULL UNIQUE);
 -- Email alerts already mailed (keyed by when they fell due, so moving an event makes its alert fire again).
 CREATE TABLE IF NOT EXISTS calendar_reminders (account_id INTEGER, event_id INTEGER, alert_id TEXT, fire_at INTEGER, PRIMARY KEY (account_id, event_id, alert_id, fire_at)) WITHOUT ROWID;

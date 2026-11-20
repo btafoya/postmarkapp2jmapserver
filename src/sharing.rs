@@ -325,6 +325,9 @@ pub fn call(s: &Store, who: u32, owner: u32, name: &str, args: &Value) -> M {
         "Mailbox/set" => mailbox_set(s, who, owner, &acc, args),
         "Email/get" => email_get(s, owner, &acc, args),
         "Email/set" => email_set(s, who, owner, &acc, args),
+        "EmailSubmission/set" => submission_set(s, who, owner, &acc, args),
+        "EmailSubmission/get" => submission_get(s, who, owner, args),
+        "Identity/get" => identity_get(s, owner, &acc, args),
         "Email/query" => email_query(s, owner, &acc, args),
         "Thread/get" => thread_get(s, owner, &acc, args),
         "SearchSnippet/get" => snippet_get(s, owner, &acc, args),
@@ -579,7 +582,7 @@ fn email_set(s: &Store, who: u32, owner: u32, acc: &Access, args: &Value) -> M {
                     if let Some(list) = o.get(key).and_then(Value::as_array).cloned() {
                         let mut keep = vec![];
                         for r in list {
-                            if r.as_str().is_some_and(|r| s.read(|c| ref_visible(c, owner, acc, r)).unwrap_or(false)) {
+                            if r.as_str().is_some_and(|r| crate::outbound::valid_msgid(r) && s.read(|c| ref_visible(c, owner, acc, r)).unwrap_or(false)) {
                                 keep.push(r);
                             }
                         }
@@ -619,4 +622,114 @@ fn ref_visible(c: &Connection, owner: u32, acc: &Access, msgid: &str) -> SR<bool
     let mut st = c.prepare("SELECT id FROM emails WHERE account_id=? AND thread_id=?")?;
     let ids: Vec<u64> = st.query_map(params![owner, t], |r| Ok(r.get::<_, i64>(0)? as u64))?.collect::<std::result::Result<_, _>>()?;
     Ok(!visible_emails(c, owner, acc, &ids)?.is_empty())
+}
+
+impl Store {
+    /// Whether `who` may still send messages filed in these mailboxes of `owner`'s account: they must have the submit right in every one of them.
+    pub fn may_submit(&self, who: u32, owner: u32, mailboxes: &[u64]) -> SR<bool> {
+        self.read(|c| Ok(access(c, who, owner)?.is_some_and(|a| !mailboxes.is_empty() && mailboxes.iter().all(|m| a.rights(*m) & SUBMIT != 0))))
+    }
+}
+
+// ---- sending on behalf of the owner ----
+
+/// Only the owner's own address is offered: a delegate does not learn or use the owner's aliases.
+fn identity_get(s: &Store, owner: u32, acc: &Access, args: &Value) -> M {
+    if !acc.boxes.values().any(|r| r & SUBMIT != 0) {
+        return Err(MErr("accountNotSupportedByMethod", "nothing in this account can be sent from".into()));
+    }
+    let email = s.account_row(owner)?.map(|r| r.email).unwrap_or_default();
+    let mut out = crate::jmap_mail::identity_get(s, owner, args)?;
+    let (mine, others): (Vec<Value>, Vec<Value>) = out["list"].as_array().cloned().unwrap_or_default().into_iter().partition(|i| i["email"] == json!(email));
+    out["list"] = Value::Array(mine);
+    out["notFound"].as_array_mut().expect("notFound is an array").extend(others.iter().map(|i| i["id"].clone()));
+    Ok(out)
+}
+
+/// Delegates see their own submissions only.
+fn submission_get(s: &Store, who: u32, owner: u32, args: &Value) -> M {
+    let own: Vec<String> = s.read(|c| {
+        let mut st = c.prepare("SELECT submission_id FROM submission_senders WHERE account_id=? AND delegate=? ORDER BY submission_id")?;
+        let ids = st.query_map(params![owner, who], |r| Ok(id('s', r.get::<_, i64>(0)? as u64)))?.collect::<std::result::Result<_, _>>()?;
+        Ok(ids)
+    })?;
+    let (ask, hidden): (Vec<Value>, Vec<Value>) = match args["ids"].as_array() {
+        None => (own.iter().map(|i| json!(i)).collect(), vec![]),
+        Some(ids) => ids.iter().cloned().partition(|v| v.as_str().is_some_and(|v| own.iter().any(|o| o == v))),
+    };
+    let mut inner = args.clone();
+    inner["ids"] = Value::Array(ask);
+    let mut out = crate::outbound::submission_get(s, owner, &inner)?;
+    out["notFound"].as_array_mut().expect("notFound is an array").extend(hidden);
+    Ok(out)
+}
+
+fn submission_set(s: &Store, who: u32, owner: u32, acc: &Access, args: &Value) -> M {
+    let old = s.state(owner, crate::store::TY_SUBM)?;
+    if args["ifInState"].as_str().is_some_and(|i| i != old.to_string()) {
+        return Err(MErr("stateMismatch", "state mismatch".into()));
+    }
+    let me = s.account_row(who)?.map(|r| r.email).ok_or_else(account_not_found)?;
+    let (mut created, mut not_created, mut email_of) = (Map::new(), Map::new(), BTreeMap::new());
+    for (cid, o) in args["create"].as_object().into_iter().flatten() {
+        let res: Result<(Value, u64), Value> = (|| {
+            let eid = o["emailId"].as_str().and_then(|e| parse_id('e', e)).ok_or_else(|| json!({"type": "invalidProperties", "properties": ["emailId"]}))?;
+            let server = |_| json!({"type": "serverFail"});
+            let boxes = s.read(|c| Ok(visible_emails(c, owner, acc, &[eid])?)).map_err(server)?;
+            let m = crate::mail::email(s, owner, eid).map_err(server)?.filter(|_| !boxes.is_empty()).ok_or_else(|| json!({"type": "invalidProperties", "properties": ["emailId"], "description": "no such email"}))?;
+            if !s.may_submit(who, owner, &m.mailbox_ids).map_err(server)? {
+                return Err(json!({"type": "forbidden", "description": "no right to send messages from these mailboxes"}));
+            }
+            // Counted per delegate and account (the same hourly cap as other automatic sends), so one delegate cannot use up the owner's allowance.
+            if !s.take_auto_slot(owner, &format!("delegate{who}")).map_err(server)? {
+                return Err(json!({"type": "rateLimit", "description": "too many messages sent in the last hour"}));
+            }
+            crate::outbound::create_submission(s, owner, o, Some((who, &me)))
+        })();
+        match res {
+            Ok((v, eid)) => {
+                email_of.insert(format!("#{cid}"), id('e', eid));
+                created.insert(cid.clone(), v);
+            }
+            Err(e) => {
+                not_created.insert(cid.clone(), e);
+            }
+        }
+    }
+    let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
+    for raw in args["destroy"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        // Only a submission this user made, and only while it is still waiting.
+        let gone = match parse_id('s', raw) {
+            None => false,
+            Some(n) => s.txn(|t| {
+                let mine: bool = t.tx.query_row("SELECT EXISTS(SELECT 1 FROM submission_senders WHERE account_id=? AND submission_id=? AND delegate=?)", params![owner, n as i64, who], |r| r.get(0))?;
+                let k = if mine { t.tx.execute("DELETE FROM submissions WHERE account_id=? AND id=? AND status='pending'", params![owner, n as i64])? } else { 0 };
+                if k > 0 {
+                    t.tx.execute("DELETE FROM submission_senders WHERE account_id=? AND submission_id=?", params![owner, n as i64])?;
+                    t.change(owner, crate::store::TY_SUBM, n, crate::store::Kind::Destroyed);
+                }
+                Ok(k > 0)
+            })?,
+        };
+        if gone {
+            destroyed.push(raw.to_string());
+        } else {
+            not_destroyed.insert(raw.to_string(), json!({"type": "notFound"}));
+        }
+    }
+    // onSuccessUpdateEmail / onSuccessDestroyEmail go through the same rights as any other change by this user.
+    let resolve = |k: &str| email_of.get(k).cloned();
+    let updates: Map<String, Value> = args["onSuccessUpdateEmail"].as_object().into_iter().flatten().filter_map(|(k, v)| resolve(k).map(|e| (e, v.clone()))).collect();
+    let destroys: Vec<Value> = args["onSuccessDestroyEmail"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(resolve).map(Value::String).collect();
+    let mut out = json!({"accountId": args["accountId"], "oldState": old.to_string(), "newState": s.state(owner, crate::store::TY_SUBM)?.to_string(),
+        "created": if created.is_empty() { Value::Null } else { Value::Object(created) }, "updated": null, "destroyed": destroyed,
+        "notCreated": not_created, "notUpdated": {}, "notDestroyed": not_destroyed});
+    if !updates.is_empty() || !destroys.is_empty() {
+        let set_args = json!({"accountId": args["accountId"], "update": updates, "destroy": destroys});
+        out["__implicit"] = json!([match email_set(s, who, owner, acc, &set_args) {
+            Ok(v) => json!(["Email/set", v]),
+            Err(MErr(t, d)) => json!(["error", {"type": t, "description": d}]),
+        }]);
+    }
+    Ok(out)
 }
