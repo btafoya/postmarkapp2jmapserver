@@ -25,6 +25,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 sieve-rs = "0.7"
 libc = "0.2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"

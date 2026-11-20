@@ -47,4 +47,4 @@ verification cost (verified logins are cached 60 s), first-party OAuth clients (
   as non-admin. Harmless.
 - No `offline_access` by default, so no refresh token: sessions last one hour unless the operator sets
   `OAUTH_SCOPES` to include `offline_access`.
-- No EventSource/push yet (stage 4); Bulwark polls.
+- EventSource push exists now (stage 4.2a) but has not been run against Bulwark; WebPush is not built.

@@ -152,6 +152,8 @@ pub struct Store {
     blobs: PathBuf,
     /// Free bytes the data disk must keep; below it inbound mail is refused with a 5xx so Postmark retries (N2).
     min_free: AtomicU64,
+    /// Account ids whose data just changed (sent after the commit); the EventSource streams listen to it.
+    events: tokio::sync::broadcast::Sender<u32>,
 }
 
 pub struct Txn<'a> {
@@ -169,7 +171,12 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20) })
+        Ok(Store { conn: Mutex::new(conn), blobs: dir.join("blobs"), min_free: AtomicU64::new(100 << 20), events: tokio::sync::broadcast::channel(256).0 })
+    }
+
+    /// Hear about every committed change, as the account id it touched.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<u32> {
+        self.events.subscribe()
     }
 
     pub fn set_min_free(&self, bytes: u64) {
@@ -224,6 +231,7 @@ impl Store {
         let mut c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut t = Txn { tx: c.transaction()?, chg: HashMap::new() };
         let out = f(&mut t)?; // an Err drops the transaction: rollback
+        let touched: std::collections::HashSet<u32> = t.chg.keys().map(|(a, _)| *a).collect();
         for ((acct, ty), ch) in std::mem::take(&mut t.chg) {
             let seq: i64 = t.tx.query_row(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM changes WHERE account_id=? AND type=?",
@@ -236,6 +244,9 @@ impl Store {
             )?;
         }
         t.tx.commit()?;
+        for a in touched {
+            let _ = self.events.send(a); // nobody listening is fine
+        }
         Ok(out)
     }
 

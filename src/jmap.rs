@@ -36,11 +36,14 @@ pub struct Jmap {
     pub vault: crate::secrets::Vault,
     /// Where Cloudflare and Postmark live and the hook secret; real endpoints unless overridden (tests, staging).
     pub integrations: crate::wizard::Integrations,
+    /// Open EventSource streams, and how many are allowed at once.
+    pub sse_open: Arc<std::sync::atomic::AtomicUsize>,
+    pub sse_cap: usize,
 }
 
 impl Jmap {
     pub fn new(store: Arc<Store>, base: &str, notify: Arc<tokio::sync::Notify>) -> Jmap {
-        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default(), integrations: Default::default() }
+        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default(), integrations: Default::default(), sse_open: Default::default(), sse_cap: 1000 }
     }
 
     pub fn with_integrations(mut self, i: crate::wizard::Integrations) -> Jmap {
@@ -65,6 +68,8 @@ pub fn router(j: Jmap) -> Router {
         .route("/jmap", post(api))
         .route("/jmap/", post(api)) // some clients post to the API URL with a trailing slash
         .route("/jmap/upload/{account}", post(upload))
+        .route("/jmap/eventsource", get(crate::jmap_events::eventsource))
+        .route("/jmap/eventsource/", get(crate::jmap_events::eventsource))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
         .layer(middleware::from_fn(cors))
@@ -96,7 +101,7 @@ fn problem(status: StatusCode, ty: &str, detail: &str) -> Response {
 }
 
 /// Account for the request: Bearer (api or OAuth access token) or Basic (email and password).
-async fn auth(j: &Jmap, h: &HeaderMap) -> Result<u32, Response> {
+pub(crate) async fn auth(j: &Jmap, h: &HeaderMap) -> Result<u32, Response> {
     use crate::auth::{AuthFail, Need, authenticate_header};
     let header = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(String::from);
     let (store, lim) = (j.store.clone(), j.limiter.clone());
@@ -122,7 +127,6 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
     let mail_caps = json!({"maxMailboxesPerEmail": null, "maxMailboxDepth": 1, "maxSizeMailboxName": 255,
         "maxSizeAttachmentsPerEmail": MAX_UPLOAD, "emailQuerySortOptions": ["receivedAt", "sentAt", "size", "subject", "from", "to"],
         "mayCreateTopLevelMailbox": true});
-    // ponytail: no eventSourceUrl until push lands in stage 4; clients poll with /changes meanwhile.
     Json(json!({
         "capabilities": {
             CORE: {"maxSizeUpload": MAX_UPLOAD, "maxConcurrentUpload": 4, "maxSizeRequest": MAX_UPLOAD, "maxConcurrentRequests": 4,
@@ -140,6 +144,7 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
         "apiUrl": format!("{base}/jmap"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
         "uploadUrl": format!("{base}/jmap/upload/{{accountId}}"),
+        "eventSourceUrl": format!("{base}/jmap/eventsource/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
         "state": "1",
     }))
     .into_response()
@@ -686,6 +691,86 @@ mod tests {
         // query results are not versioned: clients are told to ask again
         let r = rpc(&app, &tok, json!([["Email/queryChanges", {"accountId": acc, "sinceQueryState": "1"}, "c"]])).await;
         assert_eq!((r[0][0].clone(), r[0][1]["type"].clone()), (json!("error"), json!("cannotCalculateChanges")));
+    }
+
+    #[tokio::test]
+    async fn event_source_reports_changes_only_for_its_own_account() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
+        let (tok, eve_tok) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
+        let deliver = |acct: u32| {
+            let inbox = store.mailbox_by_role(acct, "inbox").unwrap().unwrap().id;
+            mail::deliver(&store, mail::Delivery { acct, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
+        };
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let open = |token: Option<&str>, query: &str| {
+            let mut r = Request::get(format!("/jmap/eventsource/?{query}"));
+            if let Some(t) = token {
+                r = r.header("authorization", format!("Bearer {t}"));
+            }
+            let app = app.clone();
+            async move { app.oneshot(r.body(Body::empty()).unwrap()).await.unwrap() }
+        };
+        // None = nothing arrived in time, Some(None) = the stream ended, Some(Some(text)) = one chunk
+        async fn frame(body: &mut (impl futures_util::Stream<Item = Result<Bytes, axum::Error>> + Unpin), ms: u64) -> Option<Option<String>> {
+            tokio::time::timeout(std::time::Duration::from_millis(ms), body.next()).await.ok().map(|c| c.map(|c| String::from_utf8_lossy(&c.unwrap()).into_owned()))
+        }
+
+        assert_eq!(open(None, "types=*").await.status(), StatusCode::UNAUTHORIZED);
+        let (_, _, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let s: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(s["eventSourceUrl"], "https://mail.test/jmap/eventsource/?types={types}&closeafter={closeafter}&ping={ping}");
+
+        // a delivery to bob is announced to bob's stream, with the new states of what changed
+        let r = open(Some(&tok), "types=*").await;
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let mut all = r.into_body().into_data_stream();
+        let mut only_submissions = open(Some(&tok), "types=EmailSubmission").await.into_body().into_data_stream();
+        let mut once = open(Some(&tok), "types=Email&closeafter=state").await.into_body().into_data_stream();
+        deliver(a);
+        let got = frame(&mut all, 3000).await.unwrap().unwrap();
+        assert!(got.starts_with("event: state\n") && got.contains("\"@type\":\"StateChange\"") && got.contains(&format!("\"{}\":{{", account_id(a))), "{got}");
+        assert!(got.contains("\"Email\":\"1\"") && got.contains("\"Mailbox\"") && got.contains("\"Thread\""), "{got}");
+        // a type nothing touched stays quiet; closeafter=state ends the stream after its one event
+        assert_eq!(frame(&mut only_submissions, 300).await, None);
+        assert!(frame(&mut once, 3000).await.unwrap().unwrap().contains("\"Email\""));
+        assert_eq!(frame(&mut once, 3000).await, Some(None));
+
+        // another account's mail does not reach bob's stream, but reaches its owner's
+        let mut eves = open(Some(&eve_tok), "types=*").await.into_body().into_data_stream();
+        deliver(b);
+        assert!(frame(&mut eves, 3000).await.unwrap().unwrap().contains(&account_id(b)));
+        assert_eq!(frame(&mut all, 300).await, None);
+
+        // pings arrive on schedule even while other accounts are busy
+        let mut ping = open(Some(&tok), "ping=1").await.into_body().into_data_stream();
+        let busy = tokio::spawn({
+            let store = store.clone();
+            async move {
+                for _ in 0..8 {
+                    let inbox = store.mailbox_by_role(b, "inbox").unwrap().unwrap().id;
+                    mail::deliver(&store, mail::Delivery { acct: b, raw: RAW.as_bytes(), mailbox_ids: vec![inbox], received_at: 1_762_848_000, spam_score: None, keywords: vec![], dedupe: None }).unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        });
+        let got = frame(&mut ping, 2500).await.unwrap().unwrap();
+        assert!(got.starts_with("event: ping\n") && got.contains("\"interval\":1"), "{got}");
+        busy.await.unwrap();
+
+        // the cap counts open streams, and a closed one frees its place
+        let mut small = Jmap::new(store.clone(), "https://mail.test", Default::default());
+        small.sse_cap = 2;
+        let capped = router(small);
+        let open_capped = || capped.clone().oneshot(Request::get("/jmap/eventsource/").header("authorization", format!("Bearer {tok}")).body(Body::empty()).unwrap());
+        let (x, y) = (open_capped().await.unwrap(), open_capped().await.unwrap());
+        assert_eq!((x.status(), y.status()), (StatusCode::OK, StatusCode::OK));
+        let refused = open_capped().await.unwrap();
+        assert_eq!((refused.status(), refused.headers()[header::RETRY_AFTER].to_str().unwrap()), (StatusCode::SERVICE_UNAVAILABLE, "30"));
+        drop(x);
+        assert_eq!(open_capped().await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
