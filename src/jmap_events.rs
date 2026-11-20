@@ -1,7 +1,7 @@
 //! JMAP push over EventSource (RFC 8620 §7.3): a long-lived response that says which data types changed.
 use crate::{
     jmap::{Jmap, account_id, auth, blocking},
-    store::{Store, TY_DELIVERY, TY_EMAIL, TY_MAILBOX, TY_SIEVE, TY_SUBM, TY_THREAD, TY_VACATION},
+    store::{Store, TY_ABOOK, TY_CONTACT, TY_DELIVERY, TY_EMAIL, TY_MAILBOX, TY_SIEVE, TY_SUBM, TY_THREAD, TY_VACATION},
 };
 use axum::{
     extract::{Query, State},
@@ -19,7 +19,7 @@ use std::{
 use tokio::sync::broadcast::error::RecvError;
 
 /// The JMAP type names a client can subscribe to, with the changelog type that tracks each.
-const TYPES: [(&str, u8); 7] = [("Email", TY_EMAIL), ("EmailDelivery", TY_DELIVERY), ("Mailbox", TY_MAILBOX), ("Thread", TY_THREAD), ("EmailSubmission", TY_SUBM), ("SieveScript", TY_SIEVE), ("VacationResponse", TY_VACATION)];
+const TYPES: [(&str, u8); 9] = [("AddressBook", TY_ABOOK), ("ContactCard", TY_CONTACT), ("Email", TY_EMAIL), ("EmailDelivery", TY_DELIVERY), ("Mailbox", TY_MAILBOX), ("Thread", TY_THREAD), ("EmailSubmission", TY_SUBM), ("SieveScript", TY_SIEVE), ("VacationResponse", TY_VACATION)];
 /// A stream ends after this long; EventSource clients reconnect on their own. It bounds how long a revoked token keeps listening.
 const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const MIN_PING: u64 = 1;

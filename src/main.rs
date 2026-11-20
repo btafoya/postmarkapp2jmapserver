@@ -1,5 +1,6 @@
 mod auth;
 mod cloudflare;
+mod contacts;
 mod directory;
 mod filter;
 mod jmap;

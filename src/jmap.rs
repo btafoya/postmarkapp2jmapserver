@@ -20,6 +20,7 @@ const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 use crate::jmap_sieve::CAPABILITY as SIEVE;
 use crate::jmap_sieve::VACATION_CAPABILITY as VACATION;
 use crate::jmap_account::QUOTA_CAPABILITY as QUOTA;
+use crate::contacts::CAPABILITY as CONTACTS;
 /// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
 const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const MAX_CALLS: usize = 50;
@@ -138,9 +139,10 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
             SIEVE: crate::jmap_sieve::capability(),
             VACATION: {},
             QUOTA: {},
+            CONTACTS: crate::contacts::capability(),
         },
-        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}}}},
-        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id},
+        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}, CONTACTS: crate::contacts::capability()}}},
+        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id, CONTACTS: id},
         "username": email,
         "apiUrl": format!("{base}/jmap"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
@@ -295,7 +297,7 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
     if !well_formed {
         return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
     }
-    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA)].contains(&u.as_str())) {
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA), Some(CONTACTS)].contains(&u.as_str())) {
         return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
     }
     let calls = req["methodCalls"].as_array().unwrap().clone();
@@ -692,6 +694,162 @@ mod tests {
         // query results are not versioned: clients are told to ask again
         let r = rpc(&app, &tok, json!([["Email/queryChanges", {"accountId": acc, "sinceQueryState": "1"}, "c"]])).await;
         assert_eq!((r[0][0].clone(), r[0][1]["type"].clone()), (json!("error"), json!("cannotCalculateChanges")));
+    }
+
+    #[tokio::test]
+    async fn contacts_over_jmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
+        let (tok, eve_tok) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let (acc, eve_acc) = (account_id(a), account_id(b));
+        let one = |calls: Value| { let (app, tok) = (app.clone(), tok.clone()); async move { rpc(&app, &tok, calls).await } };
+
+        // the session names the capability and the account it applies to
+        let (_, _, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let s: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(s["primaryAccounts"]["urn:ietf:params:jmap:contacts"], acc.as_str());
+        assert_eq!(s["accounts"][&acc]["accountCapabilities"]["urn:ietf:params:jmap:contacts"]["mayCreateAddressBook"], true);
+
+        // every account starts with a default address book that cannot be deleted
+        let r = one(json!([["AddressBook/get", {"accountId": acc, "ids": null}, "g"]])).await;
+        let books = r[0][1]["list"].as_array().unwrap();
+        assert_eq!(books.len(), 1);
+        let personal = books[0]["id"].as_str().unwrap().to_string();
+        assert_eq!((books[0]["name"].clone(), books[0]["isDefault"].clone(), books[0]["myRights"]["mayDelete"].clone(), books[0]["shareWith"].clone()), (json!("Personal Address Book"), json!(true), json!(false), Value::Null));
+
+        // creating, renaming and refusing what is not supported (default via set, sharing)
+        let r = one(json!([["AddressBook/set", {"accountId": acc, "create": {
+            "w": {"name": "Work", "description": "colleagues", "sortOrder": 5, "color": "#336699"}, "t": {"name": "Trusted Senders"},
+            "noname": {"name": " "}, "def": {"name": "x", "isDefault": true}, "share": {"name": "s", "shareWith/u1": {"mayRead": true}}, "odd": {"name": "e", "foo": 1}}}, "s"]])).await;
+        let set = &r[0][1];
+        let (work, trusted) = (set["created"]["w"]["id"].as_str().unwrap().to_string(), set["created"]["t"]["id"].as_str().unwrap().to_string());
+        for (k, p) in [("noname", "name"), ("def", "isDefault"), ("share", "shareWith"), ("odd", "foo")] {
+            assert_eq!(set["notCreated"][k]["properties"], json!([p]), "{k}");
+        }
+        let r = one(json!([["AddressBook/set", {"accountId": acc, "update": {work.clone(): {"name": "Work contacts", "description": null, "color": null, "sortOrder": 1, "isSubscribed": true},
+            personal.clone(): {"isDefault": false}, trusted.clone(): {"shareWith/u1": null}, "rnope": {"name": "q"}}}, "u"],
+            ["AddressBook/get", {"accountId": acc, "ids": [work], "properties": ["name", "description", "sortOrder", "isDefault"]}, "g"]])).await;
+        assert_eq!(r[0][1]["updated"][&work], Value::Null);
+        assert_eq!(r[0][1]["notUpdated"][&personal]["properties"], json!(["isDefault"]));
+        assert_eq!(r[0][1]["notUpdated"][&trusted]["properties"], json!(["shareWith"]));
+        assert_eq!(r[0][1]["notUpdated"]["rnope"]["type"], "notFound");
+        assert_eq!(r[1][1]["list"][0], json!({"id": work, "name": "Work contacts", "description": null, "sortOrder": 1, "isDefault": false}));
+
+        // cards: valid ones are stored with their server properties; invalid ones are named
+        let ann = json!({"addressBookIds": {personal.clone(): true}, "uid": "urn:uuid:ann", "name": {"full": "Ann Lee", "components": [{"kind": "given", "value": "Ann"}, {"kind": "surname", "value": "Lee"}]},
+            "emails": {"e1": {"address": "ann@example.com"}}, "phones": {"p1": {"number": "+1 555 0100"}}, "organizations": {"o1": {"name": "Acme Corp"}},
+            "notes": {"n1": {"note": "met at the conference"}}, "keywords": {"friends": true}});
+        let r = one(json!([["ContactCard/set", {"accountId": acc, "create": {
+            "ann": ann,
+            "bob": {"addressBookIds": {work.clone(): true}, "name": {"full": "Bob Stone", "components": [{"kind": "given", "value": "Bob"}, {"kind": "surname", "value": "Stone"}]},
+                "emails": {"e1": {"address": "bob@acme.test"}}, "organizations": {"o1": {"name": "Acme Corp"}}, "x-vendor:flag": 7},
+            "grp": {"addressBookIds": {personal.clone(): true}, "kind": "group", "name": {"full": "Friends"}, "members": {"urn:uuid:ann": true}},
+            "nobook": {"name": {"full": "x"}}, "nosuch": {"addressBookIds": {"rzzz": true}}, "empty": {"addressBookIds": {}}, "off": {"addressBookIds": {personal.clone(): false}},
+            "dup": {"addressBookIds": {personal.clone(): true}, "uid": "urn:uuid:ann"}, "kind": {"addressBookIds": {personal.clone(): true}, "kind": "alien"},
+            "emails": {"addressBookIds": {personal.clone(): true}, "emails": [{"address": "x"}]}, "keywords": {"addressBookIds": {personal.clone(): true}, "keywords": {"a": false}}}}, "s"]])).await;
+        let set = &r[0][1];
+        let (ann_id, bob_id, grp_id) = (set["created"]["ann"]["id"].as_str().unwrap().to_string(), set["created"]["bob"]["id"].as_str().unwrap().to_string(), set["created"]["grp"]["id"].as_str().unwrap().to_string());
+        assert_eq!(set["created"]["ann"]["uid"], "urn:uuid:ann");
+        assert!(set["created"]["bob"]["uid"].as_str().unwrap().starts_with("urn:uuid:") && set["created"]["bob"]["uid"].as_str().unwrap().len() == 45, "{}", set["created"]["bob"]["uid"]);
+        for (k, p) in [("nobook", "addressBookIds"), ("nosuch", "addressBookIds"), ("empty", "addressBookIds"), ("off", "addressBookIds"), ("dup", "uid"), ("kind", "kind"), ("emails", "emails"), ("keywords", "keywords")] {
+            assert_eq!(set["notCreated"][k]["properties"], json!([p]), "{k}: {}", set["notCreated"][k]);
+        }
+        let r = one(json!([["ContactCard/get", {"accountId": acc, "ids": [ann_id, "knope"]}, "g"], ["ContactCard/get", {"accountId": acc, "ids": [bob_id], "properties": ["name", "uid", "x-vendor:flag", "addressBookIds"]}, "g2"]])).await;
+        let got = &r[0][1]["list"][0];
+        assert_eq!((got["@type"].clone(), got["version"].clone(), got["uid"].clone(), got["addressBookIds"].clone(), got["emails"].clone()), (json!("Card"), json!("1.0"), json!("urn:uuid:ann"), json!({personal.clone(): true}), json!({"e1": {"address": "ann@example.com"}})));
+        assert!(got["created"].is_string() && got["updated"].is_string() && got["keywords"] == json!({"friends": true}));
+        assert_eq!(r[0][1]["notFound"], json!(["knope"]));
+        assert_eq!(r[1][1]["list"][0]["x-vendor:flag"], 7); // properties this server does not know are kept
+        assert_eq!(r[1][1]["list"][0].as_object().unwrap().len(), 5); // id and the four asked for
+
+        // queries
+        let q = |filter: Value| { let (acc, one) = (acc.clone(), &one); let f = filter.clone(); async move { let r = one(json!([["ContactCard/query", {"accountId": acc, "filter": f}, "q"]])).await; let mut ids: Vec<String> = r[0][1]["ids"].as_array().cloned().unwrap_or_default().iter().map(|i| i.as_str().unwrap().to_string()).collect(); ids.sort(); ids } };
+        let sorted = |v: &[&String]| { let mut x: Vec<String> = v.iter().map(|s| s.to_string()).collect(); x.sort(); x };
+        assert_eq!(q(json!({"inAddressBook": personal})).await, sorted(&[&ann_id, &grp_id]));
+        assert_eq!(q(json!({"inAddressBook": work})).await, [bob_id.clone()]);
+        assert_eq!(q(json!({"text": "ACME"})).await, sorted(&[&ann_id, &bob_id]));
+        assert_eq!(q(json!({"text": "conference"})).await, [ann_id.clone()]);
+        assert_eq!(q(json!({"text": "friends"})).await, sorted(&[&ann_id, &grp_id])); // a keyword and a name
+        assert_eq!((q(json!({"name": "lee"})).await, q(json!({"email": "@acme"})).await, q(json!({"phone": "555"})).await), ([ann_id.clone()].to_vec(), [bob_id.clone()].to_vec(), [ann_id.clone()].to_vec()));
+        assert_eq!(q(json!({"organization": "acme corp"})).await, sorted(&[&ann_id, &bob_id]));
+        assert_eq!((q(json!({"name/given": "bo"})).await, q(json!({"name/surname": "LEE"})).await), ([bob_id.clone()].to_vec(), [ann_id.clone()].to_vec()));
+        assert_eq!((q(json!({"kind": "group"})).await, q(json!({"hasMember": "urn:uuid:ann"})).await, q(json!({"uid": "urn:uuid:ann"})).await), ([grp_id.clone()].to_vec(), [grp_id.clone()].to_vec(), [ann_id.clone()].to_vec()));
+        assert_eq!(q(json!({"operator": "NOT", "conditions": [{"organization": "acme"}]})).await, [grp_id.clone()]);
+        assert_eq!(q(json!({"operator": "OR", "conditions": [{"email": "ann@"}, {"kind": "group"}]})).await, sorted(&[&ann_id, &grp_id]));
+        assert_eq!(q(json!({"operator": "AND", "conditions": [{"text": "acme"}, {"inAddressBook": work}]})).await, [bob_id.clone()]);
+        assert_eq!(q(json!({"text": "100%"})).await, Vec::<String>::new()); // wildcards in the text are just characters
+        assert_eq!(q(json!({"text": "_"})).await, Vec::<String>::new());
+        let r = one(json!([["ContactCard/query", {"accountId": acc, "sort": [{"property": "name/surname"}]}, "q"], ["ContactCard/query", {"accountId": acc, "sort": [{"property": "name/surname", "isAscending": false}]}, "q2"],
+            ["ContactCard/query", {"accountId": acc, "sort": [{"property": "created"}], "position": 1, "limit": 1}, "q3"],
+            ["ContactCard/query", {"accountId": acc, "filter": {"bogus": 1}}, "q4"], ["ContactCard/query", {"accountId": acc, "sort": [{"property": "bogus"}]}, "q5"]])).await;
+        assert_eq!(r[0][1]["ids"], json!([grp_id, ann_id, bob_id])); // no surname sorts first
+        assert_eq!(r[1][1]["ids"], json!([bob_id, ann_id, grp_id]));
+        assert_eq!((r[2][1]["ids"].as_array().unwrap().len(), r[2][1]["total"].clone(), r[2][1]["position"].clone()), (1, json!(3), json!(1)));
+        assert_eq!((r[3][1]["type"].clone(), r[4][1]["type"].clone()), (json!("unsupportedFilter"), json!("unsupportedSort")));
+
+        // updates: whole-property replacement (what Bulwark sends), JSON-pointer patches, moving between books, and the immutable properties
+        let r = one(json!([["ContactCard/set", {"accountId": acc, "update": {ann_id.clone(): {"emails": {"e1": {"address": "ann@new.test"}}, "notes": null}}}, "u"],
+            ["ContactCard/get", {"accountId": acc, "ids": [ann_id], "properties": ["emails", "notes", "name", "created", "updated"]}, "g"]])).await;
+        assert!(r[0][1]["updated"][&ann_id]["updated"].is_string() && r[0][1]["oldState"] != r[0][1]["newState"]);
+        assert_eq!((r[1][1]["list"][0]["emails"].clone(), r[1][1]["list"][0].get("notes").is_none(), r[1][1]["list"][0]["name"]["full"].clone()), (json!({"e1": {"address": "ann@new.test"}}), true, json!("Ann Lee")));
+        assert_eq!((q(json!({"email": "new.test"})).await, q(json!({"email": "example.com"})).await, q(json!({"text": "conference"})).await), ([ann_id.clone()].to_vec(), vec![], vec![]));
+        let r = one(json!([["ContactCard/set", {"accountId": acc, "update": {ann_id.clone(): {"emails/e1/address": "a2@new.test", "phones/p2": {"number": "1"}, "name/full": "Ann M Lee", format!("addressBookIds/{work}"): true}}}, "u"],
+            ["ContactCard/get", {"accountId": acc, "ids": [ann_id], "properties": ["emails", "phones", "name", "addressBookIds"]}, "g"]])).await;
+        let got = &r[1][1]["list"][0];
+        assert_eq!((got["emails"]["e1"]["address"].clone(), got["phones"].as_object().unwrap().len(), got["name"]["full"].clone(), got["addressBookIds"].as_object().unwrap().len()), (json!("a2@new.test"), 2, json!("Ann M Lee"), 2));
+        let r = one(json!([["ContactCard/set", {"accountId": acc, "update": {ann_id.clone(): {format!("addressBookIds/{personal}"): null}}}, "u1"],
+            ["ContactCard/set", {"accountId": acc, "update": {ann_id.clone(): {format!("addressBookIds/{work}"): null}}}, "u2"],
+            ["ContactCard/set", {"accountId": acc, "update": {ann_id.clone(): {"uid": "urn:uuid:changed"}, bob_id.clone(): {"id": "kzzz"}, grp_id.clone(): {"nosuch/x": 1}, "knope": {"name": {}}}}, "u3"],
+            ["ContactCard/set", {"accountId": acc, "update": {ann_id.clone(): {"emails": [1]}, bob_id.clone(): {"uid": "urn:uuid:ann"}}}, "u4"],
+            ["ContactCard/set", {"accountId": acc, "update": {ann_id.clone(): {"uid": "urn:uuid:ann", "kind": "individual"}}}, "u5"]])).await;
+        assert_eq!(r[0][1]["updated"][&ann_id].as_object().is_some(), true); // out of the personal book, still in work
+        assert_eq!(r[1][1]["notUpdated"][&ann_id]["properties"], json!(["addressBookIds"])); // never in no book at all
+        assert_eq!(r[2][1]["notUpdated"][&ann_id]["properties"], json!(["uid"]));
+        assert_eq!(r[2][1]["notUpdated"][&bob_id]["properties"], json!(["id"]));
+        assert_eq!(r[2][1]["notUpdated"][&grp_id]["type"], "invalidPatch");
+        assert_eq!(r[2][1]["notUpdated"]["knope"]["type"], "notFound");
+        assert_eq!(r[3][1]["notUpdated"][&ann_id]["properties"], json!(["emails"]));
+        assert_eq!(r[4][1]["updated"][&ann_id].as_object().is_some(), true); // echoing the unchanged uid is fine
+
+        // address books: the default stays, a book with cards needs the flag, and cards kept elsewhere survive; the default can be moved
+        let r = one(json!([["AddressBook/set", {"accountId": acc, "destroy": [personal.clone(), work.clone(), "rnope"]}, "d"]])).await;
+        let d = &r[0][1];
+        assert_eq!((d["notDestroyed"][&personal]["type"].clone(), d["notDestroyed"][&work]["type"].clone(), d["notDestroyed"]["rnope"]["type"].clone()), (json!("forbidden"), json!("addressBookHasContents"), json!("notFound")));
+        let r = one(json!([["AddressBook/set", {"accountId": acc, "onSuccessSetIsDefault": work}, "d"]])).await;
+        assert_eq!((r[1][0].clone(), r[1][1]["updated"][&work]["isDefault"].clone(), r[1][1]["updated"][&personal]["isDefault"].clone()), (json!("AddressBook/set"), json!(true), json!(false)));
+        let r = one(json!([["AddressBook/set", {"accountId": acc, "destroy": [personal.clone()], "onDestroyRemoveContents": true}, "d"],
+            ["ContactCard/get", {"accountId": acc, "ids": [ann_id, bob_id, grp_id], "properties": ["name"]}, "g"]])).await;
+        assert_eq!(r[0][1]["destroyed"], json!([personal]));
+        assert_eq!(r[1][1]["notFound"], json!([grp_id])); // it lived only there
+        assert_eq!(r[1][1]["list"].as_array().unwrap().len(), 2);
+
+        // deleting cards, and the change log and states
+        let r = one(json!([["ContactCard/set", {"accountId": acc, "destroy": [bob_id.clone(), bob_id.clone()]}, "d"],
+            ["ContactCard/changes", {"accountId": acc, "sinceState": "0"}, "c"], ["AddressBook/changes", {"accountId": acc, "sinceState": "0"}, "c2"],
+            ["ContactCard/queryChanges", {"accountId": acc, "sinceQueryState": "1"}, "qc"]])).await;
+        assert_eq!(r[0][1]["destroyed"], json!([bob_id]));
+        assert_eq!(r[0][1]["notDestroyed"][&bob_id]["type"], "notFound"); // the second copy of the id
+        assert_eq!((r[1][1]["created"].clone(), r[1][1]["destroyed"].clone()), (json!([ann_id]), json!([]))); // created and deleted in between nets out
+        assert!(r[2][1]["created"].as_array().unwrap().contains(&json!(work)) && !r[2][1]["created"].as_array().unwrap().contains(&json!(personal)));
+        assert_eq!(r[3][1]["type"], "cannotCalculateChanges");
+        let names: Vec<&str> = crate::jmap_events::states(&store, a).keys().copied().collect();
+        assert!(names.contains(&"ContactCard") && names.contains(&"AddressBook"));
+
+        // another user sees none of it and cannot reach it
+        let eve = |calls: Value| { let (app, t) = (app.clone(), eve_tok.clone()); async move { rpc(&app, &t, calls).await } };
+        let r = eve(json!([["AddressBook/get", {"accountId": eve_acc, "ids": null}, "g"], ["ContactCard/get", {"accountId": eve_acc, "ids": [ann_id]}, "g2"],
+            ["ContactCard/query", {"accountId": eve_acc, "filter": {"text": "acme"}}, "q"], ["ContactCard/set", {"accountId": eve_acc, "update": {ann_id.clone(): {"name": {"full": "hijack"}}}, "destroy": [ann_id.clone()]}, "u"],
+            ["ContactCard/set", {"accountId": eve_acc, "create": {"x": {"addressBookIds": {work.clone(): true}}}}, "c"], ["AddressBook/set", {"accountId": eve_acc, "update": {work.clone(): {"name": "mine"}}, "destroy": [work.clone()]}, "b"]])).await;
+        assert_eq!(r[0][1]["list"].as_array().unwrap().len(), 1);
+        assert_ne!(r[0][1]["list"][0]["id"], json!(work)); // her own default book, not ours
+        assert_eq!(r[1][1]["notFound"], json!([ann_id]));
+        assert_eq!(r[2][1]["ids"], json!([]));
+        assert_eq!((r[3][1]["notUpdated"][&ann_id]["type"].clone(), r[3][1]["notDestroyed"][&ann_id]["type"].clone()), (json!("notFound"), json!("notFound")));
+        assert_eq!(r[4][1]["notCreated"]["x"]["properties"], json!(["addressBookIds"])); // our book id means nothing to her
+        assert_eq!((r[5][1]["notUpdated"][&work]["type"].clone(), r[5][1]["notDestroyed"][&work]["type"].clone()), (json!("notFound"), json!("notFound")));
+        assert_eq!(rpc(&app, &tok, json!([["ContactCard/get", {"accountId": acc, "ids": [ann_id]}, "g"]])).await[0][1]["list"].as_array().unwrap().len(), 1); // untouched
     }
 
     #[tokio::test]

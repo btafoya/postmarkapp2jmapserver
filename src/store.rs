@@ -19,6 +19,9 @@ pub const TY_SIEVE: u8 = 5;
 pub const TY_VACATION: u8 = 6;
 /// RFC 8621 §1.5 EmailDelivery: moves only when new mail lands in the inbox or a custom folder, never for spam, drafts, sent copies or imports.
 pub const TY_DELIVERY: u8 = 7;
+/// Contacts (RFC 9610): address books and the cards in them.
+pub const TY_ABOOK: u8 = 8;
+pub const TY_CONTACT: u8 = 9;
 pub const K_ACCOUNT: u8 = 0; // counter only
 
 #[derive(Clone, Debug)]
@@ -122,6 +125,16 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (id INTEGER PRIMARY KEY AUTOINCREM
   verification_code TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0, verify_sent INTEGER NOT NULL DEFAULT 0, verify_attempts INTEGER NOT NULL DEFAULT 0,
   expires_at INTEGER NOT NULL, types TEXT, last_states TEXT NOT NULL DEFAULT '{}', failures INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS push_by_account ON push_subscriptions (account_id);
+-- JMAP Contacts. `card` is the JSContact object as the client sent it (without the server-owned id, uid, addressBookIds, created, updated);
+-- the *_t columns are lowercase search text derived from it.
+CREATE TABLE IF NOT EXISTS address_books (account_id INTEGER, id INTEGER, name TEXT NOT NULL, description TEXT, sort_order INTEGER NOT NULL DEFAULT 0, color TEXT,
+  is_default INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS address_book_default ON address_books (account_id) WHERE is_default=1;
+CREATE TABLE IF NOT EXISTS contacts (account_id INTEGER, id INTEGER, uid TEXT NOT NULL, kind TEXT NOT NULL, card TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+  name_t TEXT NOT NULL, email_t TEXT NOT NULL, phone_t TEXT NOT NULL, org_t TEXT NOT NULL, text_t TEXT NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS contact_uid ON contacts (account_id, uid);
+CREATE TABLE IF NOT EXISTS contact_books (account_id INTEGER, contact_id INTEGER, book_id INTEGER, PRIMARY KEY (account_id, contact_id, book_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS contact_books_by_book ON contact_books (account_id, book_id, contact_id);
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auto_sent (account_id INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS auto_sent_recent ON auto_sent (account_id, kind, at);
