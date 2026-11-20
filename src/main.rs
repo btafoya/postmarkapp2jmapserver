@@ -6,6 +6,7 @@ mod jmap;
 mod jmap_account;
 mod jmap_sieve;
 mod jmap_mail;
+mod jmap_mailbox;
 mod mail;
 mod oauth;
 mod pm_admin;

@@ -186,8 +186,9 @@ pub fn mailbox_get(s: &Store, acct: u32, args: &Value) -> M {
                 q(format!("SELECT COUNT(DISTINCT e.thread_id) FROM email_mailboxes m JOIN emails e ON e.account_id=m.account_id AND e.id=m.email_id WHERE m.account_id=?1 AND m.mailbox_id=?2 AND {unread}"))?,
             ))
         })?;
+        let custom = b.role.is_none(); // built-in folders cannot be renamed or deleted
         let rights = json!({"mayReadItems":true,"mayAddItems":true,"mayRemoveItems":true,"maySetSeen":true,"maySetKeywords":true,
-            "mayCreateChild":false,"mayRename":false,"mayDelete":false,"maySubmit":true});
+            "mayCreateChild":false,"mayRename":custom,"mayDelete":custom,"maySubmit":true});
         let o = json!({"id": raw, "name": b.name, "parentId": null, "role": b.role, "sortOrder": sort_order(b.role.as_deref()),
             "totalEmails": total, "unreadEmails": unread_n, "totalThreads": threads, "unreadThreads": unread_threads,
             "myRights": rights, "isSubscribed": true});
@@ -685,6 +686,10 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "SearchSnippet/get" => search_snippet_get(s, acct, args),
         "Email/set" => email_set(s, acct, args),
         "Email/changes" => changes(s, acct, TY_EMAIL, 'e', args),
+        // ponytail: query results are not versioned, so clients are told to re-run the query (Email/query says canCalculateChanges: false).
+        "Email/queryChanges" => Err(MErr("cannotCalculateChanges", "re-run Email/query".into())),
+        "Email/import" => crate::jmap_mailbox::email_import(s, acct, args),
+        "Mailbox/set" => crate::jmap_mailbox::mailbox_set(s, acct, args),
         "Thread/get" => thread_get(s, acct, args),
         "Thread/changes" => changes(s, acct, TY_THREAD, 't', args),
         "Identity/get" => identity_get(s, acct, args),

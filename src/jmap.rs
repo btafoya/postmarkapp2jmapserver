@@ -121,7 +121,7 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
     let (id, base) = (account_id(acct), &j.base);
     let mail_caps = json!({"maxMailboxesPerEmail": null, "maxMailboxDepth": 1, "maxSizeMailboxName": 255,
         "maxSizeAttachmentsPerEmail": MAX_UPLOAD, "emailQuerySortOptions": ["receivedAt", "sentAt", "size", "subject", "from", "to"],
-        "mayCreateTopLevelMailbox": false});
+        "mayCreateTopLevelMailbox": true});
     // ponytail: no eventSourceUrl until push lands in stage 4; clients poll with /changes meanwhile.
     Json(json!({
         "capabilities": {
@@ -598,6 +598,94 @@ mod tests {
         assert_eq!(r[0][1]["notUpdated"][&two]["type"], "alreadyExists");
         assert_eq!(r[0][1]["notUpdated"]["xnope"]["type"], "notFound");
         assert_eq!(r[1][1]["created"].as_array().unwrap().len(), 2); // the destroyed one nets out
+    }
+
+    #[tokio::test]
+    async fn folders_import_and_query_changes_over_jmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let a = store.create_account("bob@example.com").unwrap();
+        let tok = store.create_token(a).unwrap();
+        let inbox_id = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        let inbox = format!("m{inbox_id:x}");
+        let app = router(Jmap::new(store.clone(), "https://mail.test", Default::default()));
+        let acc = account_id(a);
+        let upload = |text: &'static str| {
+            let (app, tok, acc) = (app.clone(), tok.clone(), acc.clone());
+            async move {
+                let (st, _, body) = send(&app, Some(&tok), Request::post(format!("/jmap/upload/{acc}")).header("content-type", "message/rfc822").body(Body::from(text)).unwrap()).await;
+                assert_eq!(st, StatusCode::CREATED);
+                serde_json::from_slice::<Value>(&body).unwrap()["blobId"].as_str().unwrap().to_string()
+            }
+        };
+
+        // creating folders: one level, unique names (case-insensitive), no roles
+        let r = rpc(&app, &tok, json!([["Mailbox/set", {"accountId": acc, "create": {
+            "a": {"name": "Receipts"}, "dup": {"name": "receipts"}, "sys": {"name": "drafts"}, "kid": {"name": "k", "parentId": inbox},
+            "role": {"name": "r", "role": "archive"}, "empty": {"name": " "}, "extra": {"name": "z", "color": "red"}}}, "s"]])).await;
+        let set = &r[0][1];
+        let receipts = set["created"]["a"]["id"].as_str().unwrap().to_string();
+        for (k, prop) in [("dup", "name"), ("sys", "name"), ("kid", "parentId"), ("role", "role"), ("empty", "name"), ("extra", "color")] {
+            assert_eq!(set["notCreated"][k]["properties"], json!([prop]), "{k}");
+        }
+        let r = rpc(&app, &tok, json!([["Mailbox/get", {"accountId": acc, "ids": [receipts, inbox], "properties": ["name", "role", "myRights"]}, "g"]])).await;
+        let (mine, builtin) = (&r[0][1]["list"][0], &r[0][1]["list"][1]);
+        assert_eq!((mine["name"].clone(), mine["role"].clone(), mine["myRights"]["mayRename"].clone(), mine["myRights"]["mayDelete"].clone()), (json!("Receipts"), Value::Null, json!(true), json!(true)));
+        assert_eq!((builtin["myRights"]["mayRename"].clone(), builtin["myRights"]["mayDelete"].clone()), (json!(false), json!(false)));
+
+        // renaming: allowed for a custom folder, not onto a taken name, not for built-ins, roles stay put
+        let r = rpc(&app, &tok, json!([["Mailbox/set", {"accountId": acc, "update": {
+            receipts.clone(): {"name": "Bills", "isSubscribed": true, "sortOrder": 5}}}, "s"],
+            ["Mailbox/set", {"accountId": acc, "update": {
+                receipts.clone(): {"name": "INBOX"}, inbox.clone(): {"name": "Mine"}, "mnope": {"name": "q"}}}, "s2"]])).await;
+        assert_eq!(r[0][1]["updated"][&receipts], Value::Null);
+        assert_eq!(r[1][1]["notUpdated"][&receipts]["properties"], json!(["name"]));
+        assert_eq!(r[1][1]["notUpdated"][&inbox]["type"], "forbidden");
+        assert_eq!(r[1][1]["notUpdated"]["mnope"]["type"], "notFound");
+        let r = rpc(&app, &tok, json!([["Mailbox/set", {"accountId": acc, "update": {inbox.clone(): {"role": "trash"}}}, "s"]])).await;
+        assert_eq!(r[0][1]["notUpdated"][&inbox]["properties"], json!(["role"]));
+
+        // importing an uploaded message into a folder with keywords and a receive date
+        let blob = upload("From: a@x.org\r\nTo: bob@example.com\r\nSubject: Imported\r\n\r\nbody text\r\n").await;
+        let r = rpc(&app, &tok, json!([["Email/import", {"accountId": acc, "emails": {
+            "ok": {"blobId": blob, "mailboxIds": {receipts.clone(): true}, "keywords": {"$seen": true, "Receipt": true}, "receivedAt": "2026-01-02T03:04:05Z"},
+            "twice": {"blobId": blob, "mailboxIds": {receipts.clone(): true, inbox.clone(): true}},
+            "nob": {"blobId": "bdeadbeef", "mailboxIds": {receipts.clone(): true}},
+            "nobox": {"blobId": blob, "mailboxIds": {"mnope": true}},
+            "none": {"blobId": blob, "mailboxIds": {}},
+            "date": {"blobId": blob, "mailboxIds": {receipts.clone(): true}, "receivedAt": "yesterday"}}}, "i"]])).await;
+        let imp = &r[0][1];
+        let (e1, e2) = (imp["created"]["ok"]["id"].as_str().unwrap().to_string(), imp["created"]["twice"]["id"].as_str().unwrap().to_string());
+        assert!(imp["created"]["ok"]["size"].as_u64().unwrap() > 0 && imp["created"]["ok"]["threadId"].is_string());
+        assert_eq!(imp["notCreated"]["nob"]["type"], "blobNotFound");
+        for k in ["nobox", "none"] {
+            assert_eq!(imp["notCreated"][k]["properties"], json!(["mailboxIds"]), "{k}");
+        }
+        assert_eq!(imp["notCreated"]["date"]["properties"], json!(["receivedAt"]));
+        let r = rpc(&app, &tok, json!([["Email/get", {"accountId": acc, "ids": [e1], "properties": ["mailboxIds", "keywords", "receivedAt", "subject"]}, "g"]])).await;
+        assert_eq!(r[0][1]["list"][0], json!({"id": e1, "mailboxIds": {receipts.clone(): true}, "keywords": {"$seen": true, "receipt": true}, "receivedAt": "2026-01-02T03:04:05Z", "subject": "Imported"}));
+        store.set_quota("bob@example.com", Some(1)).unwrap();
+        let r = rpc(&app, &tok, json!([["Email/import", {"accountId": acc, "emails": {"q": {"blobId": blob, "mailboxIds": {receipts.clone(): true}}}}, "i"]])).await;
+        assert_eq!(r[0][1]["notCreated"]["q"]["type"], "overQuota");
+        store.set_quota("bob@example.com", None).unwrap();
+
+        // deleting: built-ins never; a folder with mail only with onDestroyRemoveEmails, and mail that lives elsewhere survives
+        let r = rpc(&app, &tok, json!([["Mailbox/set", {"accountId": acc, "destroy": [inbox.clone(), receipts.clone(), "mnope"]}, "d"]])).await;
+        let d = &r[0][1];
+        assert_eq!((d["notDestroyed"][&inbox]["type"].clone(), d["notDestroyed"][&receipts]["type"].clone(), d["notDestroyed"]["mnope"]["type"].clone()), (json!("forbidden"), json!("mailboxHasEmail"), json!("notFound")));
+        let r = rpc(&app, &tok, json!([
+            ["Mailbox/set", {"accountId": acc, "destroy": [receipts.clone()], "onDestroyRemoveEmails": true}, "d"],
+            ["Email/get", {"accountId": acc, "ids": [e1, e2], "properties": ["mailboxIds"]}, "g"],
+            ["Mailbox/get", {"accountId": acc, "ids": [receipts.clone()]}, "g2"],
+        ])).await;
+        assert_eq!(r[0][1]["destroyed"], json!([receipts]));
+        assert_eq!(r[1][1]["notFound"], json!([e1])); // only lived there
+        assert_eq!(r[1][1]["list"], json!([{"id": e2, "mailboxIds": {inbox.clone(): true}}])); // also in the inbox
+        assert_eq!(r[2][1]["notFound"], json!([receipts]));
+
+        // query results are not versioned: clients are told to ask again
+        let r = rpc(&app, &tok, json!([["Email/queryChanges", {"accountId": acc, "sinceQueryState": "1"}, "c"]])).await;
+        assert_eq!((r[0][0].clone(), r[0][1]["type"].clone()), (json!("error"), json!("cannotCalculateChanges")));
     }
 
     #[tokio::test]
