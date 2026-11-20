@@ -18,7 +18,8 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - `docs/` is 27 MB of scraped third-party pages (incl. Stalwart's own `docs/rfc/CLAUDE.md`); keep it in its own commit
 
 ## Environment
-- Needs rustc >= 1.98 (mail-parser 1.x); update with `rustup update stable`
+- Needs rustc >= 1.98 (mail-parser 1.x); on bee the default is 1.97.1, so use `cargo +1.100.0 ...` (`rustup update stable` was avoided)
+- Code is rustfmt-clean (default settings): run `cargo +1.100.0 fmt` before committing; `.git-blame-ignore-revs` hides the baseline commit (`git config blame.ignoreRevsFile .git-blame-ignore-revs`)
 - Machine (bee): 16 cores, 30 GB RAM, `/home` ~78% full; `.cargo/config.toml` still has `jobs = 2` from an older 2-core box (a release build takes about 40 s with it)
 - Piping cargo into `tail` hides its exit status; capture `$?` or `set -o pipefail`
 - Long cargo runs: use `run_in_background`; the editor's rust-analyzer `cargo check` also holds the target lock, so builds queue behind it
@@ -40,6 +41,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 ## Web UI
 - 2FA (`totp.rs`): superadmins are confined to `/ui/me` until enrolled (`gated` vs `gated_open`); Basic auth is refused for superadmins and 2FA accounts; `login_2fa` is the one sign-in path for UI and OAuth. Tests enrol superadmins via `enrol()` and compute codes with `totp::code_at`
 - `/ui/*` (Bootstrap 5.3 + htmx, askama templates in `templates/`, assets vendored in `assets/` with `SHA256SUMS`); every page goes through `ui::gated` (origin, session, CSRF, then handler). Flash messages live in the session row, never in URLs
+- Session login paths: `auth::login_2fa` (password + code/passkey) and `auth::login_with_passkey` (alone) both end in `ui::new_session`; any new sign-in path must too, and must count attempts on the `2fa:{acct}` limiter key
 - Anything that changes a password or disables an account must call `limiter.forget_verified()` and `revoke_sessions`, or cached logins keep working for 60 s
 - Queued mail re-checks the account and sending address at send time (`send_due`)
 
@@ -49,12 +51,15 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - iMIP inbound (`itip::process_itip`): sender must equal organizer/attendee, mail needs `DKIM_VALID_AU` in EVERY `X-Spam-Tests` copy, exactly one From address; `P2J_IMIP_AUTH=off` disables the check
 - Deleted mail is kept in `deleted_emails` (`P2J_RECOVERY_DAYS`, default 30, 0 = off), NOT counted in quota but capped at it; restore re-checks quota
 - Schema must stay additive (`CREATE ... IF NOT EXISTS` only): a test guards it because `upgrade` rollback runs the old binary on a newer database
-- Passkeys: a second factor carried in the `code` field as `passkey:<json>`; adding/removing one needs password AND the existing second factor; `assets/passkey.js` has never run in a real browser
+- Passkeys: two uses. Second factor: carried in the `code` field as `passkey:<json>` (OAuth page, changing passkeys; adding/removing needs password AND the existing second factor). Alone: `/ui/login/passkey/{options,finish}` (`login_with_passkey`), discoverable credential with user verification required (`require_uv`), challenges kept under account 0 (`ANONYMOUS`); registration asks for `residentKey: required`. `assets/passkey.js` changes must update `assets/SHA256SUMS`
 
 ## Deploy commands (`install.rs`, `doctor.rs`, `init.rs`, `upgrade.rs`, `uninstall.rs`)
 - Static system user `postmark2jmap` (not DynamicUser); env file is 0600 root (systemd reads it as root); admin CLI runs as the service user via `runuser` so the DB is never root-owned
 - Never overwrite, `--dry-run` writes nothing, secrets never printed; `doctor` opens the DB `immutable=1` and reads only the STATUS of Postmark's `GET /server` (its body lists API tokens)
-- None has run on a real host; tests use a staged `--root` temp tree with stand-in `systemctl`/`useradd`/`runuser` scripts (`install::tests::fixture`, `doctor::tests::fixture`, `script()`); overrides `P2J_SYSTEMCTL|USERADD|USERDEL|RUNUSER|JOURNALCTL`
+- All have run on a real host (v1, Ubuntu 24.04) except the `upgrade` rollback path, which is covered only by tests: never run it against the live service
+- Real-host quirks: systemd hands a `User=` service its credential as 0440 root:root plus an ACL (no 0600 check on that path); `P2J_LISTEN` in the env file overrides the unit's `Environment=` (use `install --listen` when 8080 is taken); `doctor` opens the DB with `mode=ro` when `-wal`/`-shm` exist (a live service), `immutable=1` only when stopped; `upgrade --force` goes past health-check problems
+- Production: v1 runs it at `mail.tafoya.id` (127.0.0.1:18097) with Bulwark in `/opt/stacks/bulwark` (127.0.0.1:18098) behind one ServanaGo site whose `extra_routes` send `/jmap /oauth /ui /hooks /.well-known/{jmap,openid-configuration,oauth-authorization-server}` to the app (the prefix is not stripped). Deploy = build on bee, `scp` to `v1:/tmp/postmark2jmap.new`, `sudo /tmp/postmark2jmap.new upgrade --yes`, then `sudo postmark2jmap doctor`. Secret steps (`init` password, Bulwark `.env`) are the owner's; `init` needs a real terminal (`ssh -t` from a shell, not the `!` prefix)
+- Tests use a staged `--root` temp tree with stand-in `systemctl`/`useradd`/`runuser` scripts (`install::tests::fixture`, `doctor::tests::fixture`, `script()`); overrides `P2J_SYSTEMCTL|USERADD|USERDEL|RUNUSER|JOURNALCTL`
 
 ## Docs
 - `docs/compat/bulwark.md`: how to run the pinned Bulwark against the server (Docker + single-origin Caddy) and what it needs
