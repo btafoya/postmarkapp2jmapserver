@@ -4,7 +4,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 
 ## Commands
 - `cargo test` - all tests (inline `#[cfg(test)]`, tempdir stores)
-- `cargo build` - a full clean build takes about 1 min on 2 cores; `target/` stays around 350 MB
+- `cargo build` - a full clean build takes about 1 min; `target/` stays around 350 MB
 
 ## Gotchas
 - mail-parser 1.x: addresses via `AddressList::mailboxes()` (`name()`/`address()`), `In-Reply-To`/`References` are `Option<TextList>` (`.iter()`), attachments via `attachments().len()`; there is no `MimeHeaders`
@@ -19,7 +19,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 
 ## Environment
 - Needs rustc >= 1.98 (mail-parser 1.x); update with `rustup update stable`
-- Machine: 2 cores, 3 GB RAM, `/home` ~91% full; keep `jobs = 2` in `.cargo/config.toml`
+- Machine (bee): 16 cores, 30 GB RAM, `/home` ~78% full; `.cargo/config.toml` still has `jobs = 2` from an older 2-core box (a release build takes about 40 s with it)
 - Piping cargo into `tail` hides its exit status; capture `$?` or `set -o pipefail`
 - Long cargo runs: use `run_in_background`; the editor's rust-analyzer `cargo check` also holds the target lock, so builds queue behind it
 - Never `pkill -f cargo` (the pattern matches the shell running it); kill by PID or anchored `pgrep -f '^/.*bin/cargo test$'`
