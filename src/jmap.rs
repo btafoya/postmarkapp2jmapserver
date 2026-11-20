@@ -257,6 +257,13 @@ fn run(s: &Store, acct: u32, calls: &[Value]) -> Vec<Value> {
             if name != "Core/echo" && !name.starts_with("PushSubscription/") && a["accountId"].as_str() != Some(&account_id(acct)) {
                 return Err(MErr("accountNotFound", "unknown accountId".into()));
             }
+            // maxObjectsInSet (advertised in the session) holds for every /set method, so it is checked here, before any work or lock.
+            if name.ends_with("/set") {
+                let count = |k: &str| a[k].as_object().map(|m| m.len()).or_else(|| a[k].as_array().map(|v| v.len())).unwrap_or(0);
+                if count("create") + count("update") + count("destroy") > MAX_OBJECTS {
+                    return Err(MErr("requestTooLarge", format!("at most {MAX_OBJECTS} objects per {name} call")));
+                }
+            }
             call(s, acct, name, &a)
         });
         let mut extra = vec![];
@@ -863,6 +870,40 @@ mod tests {
         let (st, _, _) = send(&app, Some(&eve_tok), Request::get(format!("/jmap/download/{eve_acc}/{hello}/a.txt")).body(Body::empty()).unwrap()).await;
         assert_eq!(st, StatusCode::NOT_FOUND); // eve cannot download our blob through her own account either
         assert_eq!(one(json!([["FileNode/get", {"accountId": acc, "ids": [music], "properties": ["name"]}, "g"]])).await[0][1]["list"][0]["name"], "Music"); // untouched
+        // regression: a name whose extension leaves no room for " (1)" must still get a number, and must not hang (this ran under the store's lock)
+        let timed = |calls: Value| { let one = &one; async move { tokio::time::timeout(std::time::Duration::from_secs(5), one(calls)).await.expect("renaming a long name hung") } };
+        let long_ext = format!("a.{}", "x".repeat(253)); // 255 bytes: the whole name, extension included
+        let wide = format!("{}.txt", "é".repeat(125)); // 254 bytes of two-byte characters
+        for name in [long_ext.clone(), wide.clone(), "é".repeat(127)] {
+            let create = |cid: &str| json!({"accountId": acc, "onExists": "rename", "create": {cid: {"name": name, "parentId": music, "blobId": hello}}});
+            let r = timed(json!([["FileNode/set", create("1"), "s"], ["FileNode/set", create("2"), "s2"], ["FileNode/set", create("3"), "s3"]])).await;
+            let names: Vec<&str> = [(&r[0][1], "1"), (&r[1][1], "2"), (&r[2][1], "3")].iter().map(|(x, k)| x["created"][*k]["name"].as_str().expect("a number was found for the name")).collect();
+            assert_eq!(names[0], name);
+            assert!(names.iter().all(|n| n.len() <= 255 && !n.is_empty()) && names[1] != names[0] && names[2] != names[1] && names[2] != names[0], "{names:?}");
+            assert!(names[1].contains("(1)") && names[2].contains("(2)"), "{names:?}");
+        }
+
+        // regression: the quota is judged against everything written so far in the same call, not just what was stored before it
+        let used = store.used_bytes(a).unwrap();
+        store.set_quota("bob@example.com", Some(used + 20)).unwrap(); // room for one 11-byte file, not two
+        let r = one(json!([["FileNode/set", {"accountId": acc, "create": {"p": {"name": "p.txt", "blobId": hello}, "q": {"name": "q.txt", "blobId": hello}}}, "s"]])).await;
+        assert_eq!((r[0][1]["created"].as_object().unwrap().len(), r[0][1]["notCreated"].as_object().unwrap().len()), (1, 1));
+        assert_eq!(r[0][1]["notCreated"].as_object().unwrap().values().next().unwrap()["type"], "overQuota");
+        store.set_quota("bob@example.com", None).unwrap();
+
+        // regression: maxObjectsInSet is enforced for every /set method, and exactly the limit is still fine
+        let many: serde_json::Map<String, Value> = (0..501).map(|i| (format!("c{i}"), json!({"name": format!("bulk{i}")}))).collect();
+        let (acc_v, one_ref) = (acc.clone(), &one);
+        let r = one_ref(json!([["FileNode/set", {"accountId": acc_v, "create": many}, "f"], ["Email/set", {"accountId": acc_v, "destroy": (0..501).map(|i| format!("e{i}")).collect::<Vec<_>>()}, "e"],
+            ["ContactCard/set", {"accountId": acc_v, "update": (0..300).map(|i| (format!("k{i}"), json!({}))).collect::<serde_json::Map<_, _>>(), "destroy": (0..201).map(|i| format!("k{i}")).collect::<Vec<_>>()}, "c"],
+            ["Mailbox/set", {"accountId": acc_v, "create": {"ok": {"name": "within the limit"}}}, "m"]])).await;
+        for i in 0..3 {
+            assert_eq!((r[i][0].clone(), r[i][1]["type"].clone()), (json!("error"), json!("requestTooLarge")), "call {i}: {}", r[i][1]);
+        }
+        assert_eq!(r[3][0], "Mailbox/set"); // a small call is untouched
+        let exact: serde_json::Map<String, Value> = (0..500).map(|i| (format!("c{i}"), json!({"name": format!("bulk{i}")}))).collect();
+        let r = one_ref(json!([["FileNode/set", {"accountId": acc_v, "create": exact}, "f"]])).await;
+        assert_eq!(r[0][1]["created"].as_object().unwrap().len(), 500);
         let names: Vec<&str> = crate::jmap_events::states(&store, a).keys().copied().collect();
         assert!(names.contains(&"FileNode"));
     }

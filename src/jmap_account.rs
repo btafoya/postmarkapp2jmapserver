@@ -49,11 +49,9 @@ impl Store {
         Ok(())
     }
 
-    /// Bytes of mail the account holds (a message in several mailboxes counts once).
-    // ponytail: a sum over the account's messages; keep a running counter if quota-limited accounts grow past ~100k messages.
+    /// Bytes of mail and files the account holds (a message in several mailboxes counts once).
     pub fn used_bytes(&self, acct: u32) -> Result<u64> {
-        // Mail and files share one limit.
-        self.read(|c| Ok(c.query_row("SELECT (SELECT COALESCE(SUM(size), 0) FROM emails WHERE account_id=?1) + (SELECT COALESCE(SUM(size), 0) FROM file_nodes WHERE account_id=?1)", [acct], |r| r.get::<_, i64>(0))? as u64))
+        self.read(|c| used_bytes_in(c, acct))
     }
 
     pub fn over_quota(&self, acct: u32) -> Result<bool> {
@@ -62,6 +60,16 @@ impl Store {
             None => false,
         })
     }
+}
+
+/// The same figure on a connection or open transaction, so a caller can read it under the lock that protects what it then writes.
+// ponytail: a sum over the account's messages and files; keep a running counter if quota-limited accounts grow past ~100k of them.
+pub fn used_bytes_in(c: &rusqlite::Connection, acct: u32) -> Result<u64> {
+    Ok(c.query_row(
+        "SELECT (SELECT COALESCE(SUM(size), 0) FROM emails WHERE account_id=?1) + (SELECT COALESCE(SUM(size), 0) FROM file_nodes WHERE account_id=?1)",
+        [acct],
+        |r| r.get::<_, i64>(0),
+    )? as u64)
 }
 
 pub fn identity_set(s: &Store, acct: u32, args: &Value) -> M {

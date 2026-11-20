@@ -144,15 +144,16 @@ fn numbered(c: &Connection, acct: u32, parent: u64, name: &str, except: Option<u
         _ => (name, ""),
     };
     for n in 1..1000 {
-        let mut candidate = format!("{stem} ({n}){ext}");
-        while candidate.len() > MAX_NAME_BYTES {
-            let cut = stem.len().saturating_sub(candidate.len() - MAX_NAME_BYTES).max(1);
-            let mut end = cut;
-            while !stem.is_char_boundary(end) {
-                end -= 1;
-            }
-            candidate = format!("{} ({n}){ext}", &stem[..end]);
+        let suffix = format!(" ({n})");
+        // The stem is cut to make room. If the extension alone leaves (almost) none, the whole name is treated as the stem instead,
+        // so the cut always has room: this must never loop, it runs while the store's lock is held.
+        let (s, e) = if MAX_NAME_BYTES > suffix.len() + ext.len() + 4 { (stem, ext) } else { (name, "") };
+        let room = MAX_NAME_BYTES - suffix.len() - e.len();
+        let mut end = s.len().min(room);
+        while !s.is_char_boundary(end) {
+            end -= 1;
         }
+        let candidate = format!("{}{suffix}{e}", &s[..end]);
         if !name_taken(c, acct, parent, &candidate, except)? {
             return Ok(candidate);
         }
@@ -335,10 +336,11 @@ pub fn set(s: &Store, acct: u32, args: &Value) -> M {
         }
     }
     let quota = s.quota(acct)?;
-    let mut used = if quota.is_some() { s.used_bytes(acct)? } else { 0 };
     let (mut created, mut not_created, mut updated, mut not_updated) = (Map::new(), Map::new(), Map::new(), Map::new());
     let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
     s.txn(|t| {
+        // Read inside the transaction, under the lock that protects the inserts below: two uploads cannot both pass a check made before either was written.
+        let mut used = if quota.is_some() { crate::jmap_account::used_bytes_in(&t.tx, acct)? } else { 0 };
         for (cid, o) in args["create"].as_object().into_iter().flatten() {
             match create_one(t, acct, o, rename, &blobs, quota, &mut used)? {
                 Err(e) => {
