@@ -67,6 +67,10 @@ impl Store {
         let (blob, received_at, _, _, _, _, keywords, mailboxes) = row.clone();
         let put_back = |this: &Store| -> Result<()> {
             let raw = this.blob(&blob)?.ok_or("the stored message is missing")?;
+            // Kept mail is outside the quota, so coming back must fit in it: otherwise delete-and-restore would double what an account can hold.
+            if this.quota(acct)?.is_some_and(|q| this.used_bytes(acct).unwrap_or(0) + raw.len() as u64 > q) {
+                return Err("restoring this message would put the account over its storage limit".into());
+            }
             let wanted: Vec<u64> = serde_json::from_str(&mailboxes)?;
             let have = this.mailboxes(acct)?;
             let target = wanted.iter().find(|w| have.iter().any(|m| m.id == **w)).copied().or_else(|| have.iter().find(|m| m.role.as_deref() == Some("inbox")).map(|m| m.id)).ok_or("no mailbox to restore into")?;
@@ -192,6 +196,23 @@ mod tests {
         let kept: Vec<String> = s.deleted_list(a).unwrap().into_iter().map(|d| d.subject).collect();
         assert!(kept.len() <= 2 && kept.contains(&"m3".to_string()), "{kept:?}"); // the newest survive
         assert!(!s.over_quota(a).unwrap()); // and what is kept does not count as use
+    }
+
+    #[test]
+    fn restoring_must_fit_in_the_quota_and_stays_listed_until_it_does() {
+        let (_d, s, a) = setup();
+        let inbox = s.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
+        let (e1, e2) = (put(&s, a, "First", inbox, &[]), put(&s, a, "Second", inbox, &[]));
+        let size = mail::email(&s, a, e1).unwrap().unwrap().size as u64;
+        s.set_quota("bob@example.com", Some(size * 2 + size / 2)).unwrap(); // room for two
+        destroy(&s, a, e1);
+        let _e3 = put(&s, a, "Third", inbox, &[]); // with Second, fills the room that deleting freed
+        assert!(s.restore_deleted(a, e1).is_err());
+        assert_eq!(s.deleted_list(a).unwrap().len(), 1, "a refused restore keeps the message listed");
+        destroy(&s, a, e2);
+        let first = s.deleted_list(a).unwrap().into_iter().find(|d| d.subject == "First").unwrap().id;
+        assert!(s.restore_deleted(a, first).unwrap()); // room again
+        assert!(!s.over_quota(a).unwrap());
     }
 
     #[test]
