@@ -22,6 +22,8 @@ pub const TY_DELIVERY: u8 = 7;
 /// Contacts (RFC 9610): address books and the cards in them.
 pub const TY_ABOOK: u8 = 8;
 pub const TY_CONTACT: u8 = 9;
+/// Files and folders (JMAP FileNode).
+pub const TY_FILENODE: u8 = 10;
 pub const K_ACCOUNT: u8 = 0; // counter only
 
 #[derive(Clone, Debug)]
@@ -135,6 +137,10 @@ CREATE TABLE IF NOT EXISTS contacts (account_id INTEGER, id INTEGER, uid TEXT NO
 CREATE UNIQUE INDEX IF NOT EXISTS contact_uid ON contacts (account_id, uid);
 CREATE TABLE IF NOT EXISTS contact_books (account_id INTEGER, contact_id INTEGER, book_id INTEGER, PRIMARY KEY (account_id, contact_id, book_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS contact_books_by_book ON contact_books (account_id, book_id, contact_id);
+-- JMAP FileNode: a folder has no blob_id. parent_id 0 is the root. Names are unique within a folder, ignoring case.
+CREATE TABLE IF NOT EXISTS file_nodes (account_id INTEGER, id INTEGER, parent_id INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, blob_id TEXT, media_type TEXT,
+  size INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, modified INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS file_node_name ON file_nodes (account_id, parent_id, name COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS sieve_seen (account_id INTEGER, id TEXT, expires_at INTEGER NOT NULL, PRIMARY KEY (account_id, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS auto_sent (account_id INTEGER NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS auto_sent_recent ON auto_sent (account_id, kind, at);

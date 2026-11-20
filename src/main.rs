@@ -2,6 +2,7 @@ mod auth;
 mod cloudflare;
 mod contacts;
 mod directory;
+mod filenode;
 mod filter;
 mod jmap;
 mod jmap_events;
@@ -155,6 +156,10 @@ async fn run() -> store::Result<()> {
             };
             tokio::spawn(push::run(store.clone(), push::Pusher::new()));
             let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify).with_vault(secrets::Vault::from_env()?);
+            let mut j = j;
+            if let Ok(mb) = env::var("P2J_MAX_UPLOAD_MB") {
+                j.max_upload = (mb.parse::<usize>().map_err(|_| "P2J_MAX_UPLOAD_MB must be a whole number")?).clamp(1, 100) << 20; // uploads are held in memory while they arrive, so there is a ceiling
+            }
             let j = j.with_integrations(integrations);
             // Setup runs that were waiting on DNS are retried every five minutes.
             tokio::spawn({

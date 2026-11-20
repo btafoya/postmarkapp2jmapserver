@@ -21,6 +21,7 @@ use crate::jmap_sieve::CAPABILITY as SIEVE;
 use crate::jmap_sieve::VACATION_CAPABILITY as VACATION;
 use crate::jmap_account::QUOTA_CAPABILITY as QUOTA;
 use crate::contacts::CAPABILITY as CONTACTS;
+use crate::filenode::CAPABILITY as FILES;
 /// Postmark rejects messages over 10 MB (F33); per-domain limits come with the admin UI.
 const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 const MAX_CALLS: usize = 50;
@@ -41,11 +42,13 @@ pub struct Jmap {
     pub sse_open: Arc<std::sync::Mutex<crate::jmap_events::Streams>>,
     pub sse_cap: usize,
     pub sse_cap_per_account: usize,
+    /// Largest single upload (a file or an attachment blob); email attachments are still held to Postmark's 10 MB when sent.
+    pub max_upload: usize,
 }
 
 impl Jmap {
     pub fn new(store: Arc<Store>, base: &str, notify: Arc<tokio::sync::Notify>) -> Jmap {
-        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default(), integrations: Default::default(), sse_open: Default::default(), sse_cap: 1000, sse_cap_per_account: 8 }
+        Jmap { store, base: base.trim_end_matches('/').into(), notify, limiter: Default::default(), vault: Default::default(), integrations: Default::default(), sse_open: Default::default(), sse_cap: 1000, sse_cap_per_account: 8, max_upload: MAX_UPLOAD }
     }
 
     pub fn with_integrations(mut self, i: crate::wizard::Integrations) -> Jmap {
@@ -69,7 +72,8 @@ pub fn router(j: Jmap) -> Router {
         .route("/jmap/session", get(session))
         .route("/jmap", post(api))
         .route("/jmap/", post(api)) // some clients post to the API URL with a trailing slash
-        .route("/jmap/upload/{account}", post(upload))
+        // The upload route has its own limit; every other route keeps the 10 MB one below.
+        .route("/jmap/upload/{account}", post(upload).layer(DefaultBodyLimit::max(j.max_upload)))
         .route("/jmap/eventsource", get(crate::jmap_events::eventsource))
         .route("/jmap/eventsource/", get(crate::jmap_events::eventsource))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
@@ -131,7 +135,7 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
         "mayCreateTopLevelMailbox": true});
     Json(json!({
         "capabilities": {
-            CORE: {"maxSizeUpload": MAX_UPLOAD, "maxConcurrentUpload": 4, "maxSizeRequest": MAX_UPLOAD, "maxConcurrentRequests": 4,
+            CORE: {"maxSizeUpload": j.max_upload, "maxConcurrentUpload": 4, "maxSizeRequest": MAX_UPLOAD, "maxConcurrentRequests": 4,
                 "maxCallsInRequest": MAX_CALLS, "maxObjectsInGet": MAX_OBJECTS, "maxObjectsInSet": MAX_OBJECTS,
                 "collationAlgorithms": ["i;ascii-casemap", "i;octet"]},
             MAIL: mail_caps,
@@ -140,9 +144,10 @@ async fn session(State(j): State<Jmap>, h: HeaderMap) -> Response {
             VACATION: {},
             QUOTA: {},
             CONTACTS: crate::contacts::capability(),
+            FILES: crate::filenode::capability(),
         },
-        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}, CONTACTS: crate::contacts::capability()}}},
-        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id, CONTACTS: id},
+        "accounts": {id.clone(): {"name": email, "isPersonal": true, "isReadOnly": false, "accountCapabilities": {CORE: {}, MAIL: mail_caps, SUBMISSION: {"maxDelayedSend": 0, "submissionExtensions": {}}, SIEVE: crate::jmap_sieve::capability(), VACATION: {}, QUOTA: {}, CONTACTS: crate::contacts::capability(), FILES: crate::filenode::capability()}}},
+        "primaryAccounts": {CORE: id, MAIL: id, SUBMISSION: id, SIEVE: id, VACATION: id, CONTACTS: id, FILES: id},
         "username": email,
         "apiUrl": format!("{base}/jmap"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}"),
@@ -297,7 +302,7 @@ async fn api(State(j): State<Jmap>, h: HeaderMap, body: Bytes) -> Response {
     if !well_formed {
         return problem(StatusCode::BAD_REQUEST, "notRequest", "not a valid JMAP request");
     }
-    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA), Some(CONTACTS)].contains(&u.as_str())) {
+    if req["using"].as_array().unwrap().iter().any(|u| ![Some(CORE), Some(MAIL), Some(SUBMISSION), Some(SIEVE), Some(VACATION), Some(QUOTA), Some(CONTACTS), Some(FILES)].contains(&u.as_str())) {
         return problem(StatusCode::BAD_REQUEST, "unknownCapability", "unsupported capability in using");
     }
     let calls = req["methodCalls"].as_array().unwrap().clone();
@@ -694,6 +699,172 @@ mod tests {
         // query results are not versioned: clients are told to ask again
         let r = rpc(&app, &tok, json!([["Email/queryChanges", {"accountId": acc, "sinceQueryState": "1"}, "c"]])).await;
         assert_eq!((r[0][0].clone(), r[0][1]["type"].clone()), (json!("error"), json!("cannotCalculateChanges")));
+    }
+
+    #[tokio::test]
+    async fn files_over_jmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (a, b) = (store.create_account("bob@example.com").unwrap(), store.create_account("eve@example.com").unwrap());
+        let (tok, eve_tok) = (store.create_token(a).unwrap(), store.create_token(b).unwrap());
+        let mut small = Jmap::new(store.clone(), "https://mail.test", Default::default());
+        small.max_upload = 2000;
+        let app = router(small);
+        let (acc, eve_acc) = (account_id(a), account_id(b));
+        let one = |calls: Value| { let (app, tok) = (app.clone(), tok.clone()); async move { rpc(&app, &tok, calls).await } };
+        let eve = |calls: Value| { let (app, t) = (app.clone(), eve_tok.clone()); async move { rpc(&app, &t, calls).await } };
+        let upload = |who: String, whom: String, text: &'static str, ty: &'static str| {
+            let app = app.clone();
+            async move {
+                let (st, _, body) = send(&app, Some(&who), Request::post(format!("/jmap/upload/{whom}")).header("content-type", ty).body(Body::from(text)).unwrap()).await;
+                (st, serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null)["blobId"].as_str().unwrap_or("").to_string())
+            }
+        };
+
+        // the session advertises the capability with the naming rules Bulwark reads, and the configured upload limit
+        let (_, _, body) = send(&app, Some(&tok), Request::get("/jmap/session").body(Body::empty()).unwrap()).await;
+        let s: Value = serde_json::from_slice(&body).unwrap();
+        let cap = &s["accounts"][&acc]["accountCapabilities"]["urn:ietf:params:jmap:filenode"];
+        assert_eq!((cap["maxSizeFileNodeName"].clone(), cap["maxFileNodeDepth"].clone(), cap["forbiddenNameChars"].clone()), (json!(255), json!(32), json!("/\\")));
+        assert!(cap["forbiddenNodeNames"].as_array().unwrap().contains(&json!("con")) && cap.get("supportedNodeTypes").is_none());
+        assert_eq!((s["primaryAccounts"]["urn:ietf:params:jmap:filenode"].clone(), s["capabilities"]["urn:ietf:params:jmap:core"]["maxSizeUpload"].clone()), (json!(acc), json!(2000)));
+
+        // uploads obey the configured limit, and only their own account may use the blob afterwards
+        let (st, big) = upload(tok.clone(), acc.clone(), Box::leak("x".repeat(2500).into_boxed_str()), "text/plain").await;
+        assert_eq!((st, big.as_str()), (StatusCode::PAYLOAD_TOO_LARGE, ""));
+        let (st, hello) = upload(tok.clone(), acc.clone(), "hello files", "text/plain").await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (_, second) = upload(tok.clone(), acc.clone(), "second version, longer", "text/markdown").await;
+
+        // folders and files: both create shapes, the media type from the upload when none is given
+        let r = one(json!([["FileNode/set", {"accountId": acc, "create": {"d": {"name": "Docs"}, "m": {"@type": "Directory", "name": "Music"}}}, "s"]])).await;
+        let (docs, music) = (r[0][1]["created"]["d"]["id"].as_str().unwrap().to_string(), r[0][1]["created"]["m"]["id"].as_str().unwrap().to_string());
+        let r = one(json!([["FileNode/set", {"accountId": acc, "create": {
+            "f": {"name": "a.txt", "parentId": docs, "blobId": hello, "type": "text/plain"}, "g": {"name": "b.md", "parentId": docs, "blobId": second},
+            "h": {"@type": "File", "mediaType": "text/x-notes", "name": "c.notes", "blobId": hello}}}, "s"]])).await;
+        let c = &r[0][1]["created"];
+        let (fa, fb, fc) = (c["f"]["id"].as_str().unwrap().to_string(), c["g"]["id"].as_str().unwrap().to_string(), c["h"]["id"].as_str().unwrap().to_string());
+        assert_eq!((c["f"]["size"].clone(), c["g"]["type"].clone(), c["h"]["type"].clone()), (json!(11), json!("text/markdown"), json!("text/x-notes")));
+        let r = one(json!([["FileNode/get", {"accountId": acc, "ids": [docs, fa, "fnope"]}, "g"]])).await;
+        let (d, f) = (&r[0][1]["list"][0], &r[0][1]["list"][1]);
+        assert_eq!((d["nodeType"].clone(), d["@type"].clone(), d["blobId"].clone(), d["type"].clone(), d["parentId"].clone()), (json!("directory"), json!("Directory"), Value::Null, Value::Null, Value::Null));
+        assert_eq!((f["nodeType"].clone(), f["parentId"].clone(), f["blobId"].clone(), f["mediaType"].clone(), f["name"].clone()), (json!("file"), json!(docs), json!(hello), json!("text/plain"), json!("a.txt")));
+        assert!(f["created"].is_string() && f["modified"].is_string() && f["shareWith"].is_null() && f["myRights"]["mayModifyContent"] == true && d["myRights"]["mayAddChildren"] == true);
+        assert_eq!(r[0][1]["notFound"], json!(["fnope"]));
+
+        // names: the rules from the capability are enforced, with the property named
+        let long = "n".repeat(300);
+        let bad: Vec<(&str, Value)> = vec![("dots", json!("..")), ("empty", json!("")), ("slash", json!("a/b")), ("back", json!("a\\b")), ("long", json!(long)), ("con", json!("CON")), ("conx", json!("con.txt")), ("nul", json!("NUL.tar.gz")), ("ctl", json!("a\u{7}b"))];
+        let create: serde_json::Map<String, Value> = bad.iter().map(|(k, n)| (k.to_string(), json!({"name": n}))).chain([
+            ("noname".to_string(), json!({})), ("noparent".to_string(), json!({"name": "x", "parentId": "fzzz"})), ("fileparent".to_string(), json!({"name": "x", "parentId": fa})),
+            ("noblob".to_string(), json!({"name": "x", "blobId": "bdeadbeef"})), ("filetype".to_string(), json!({"name": "x", "@type": "File"})), ("dirblob".to_string(), json!({"name": "x", "@type": "Directory", "blobId": hello})),
+            ("share".to_string(), json!({"name": "x", "shareWith/u1": {"mayRead": true}})), ("odd".to_string(), json!({"name": "x", "colour": "red"})), ("badtype".to_string(), json!({"name": "x", "blobId": hello, "type": "nonsense"})),
+            ("dup".to_string(), json!({"name": "A.TXT", "parentId": docs, "blobId": hello}))]).collect();
+        let r = one(json!([["FileNode/set", {"accountId": acc, "create": create}, "s"]])).await;
+        let nc = &r[0][1]["notCreated"];
+        for (k, p) in [("dots", "name"), ("empty", "name"), ("slash", "name"), ("back", "name"), ("long", "name"), ("con", "name"), ("conx", "name"), ("nul", "name"), ("ctl", "name"), ("noname", "name"), ("noparent", "parentId"), ("fileparent", "parentId"),
+            ("filetype", "blobId"), ("dirblob", "blobId"), ("share", "shareWith"), ("odd", "colour"), ("badtype", "type"), ("dup", "name")] {
+            assert_eq!(nc[k]["properties"], json!([p]), "{k}: {}", nc[k]);
+        }
+        assert_eq!(nc["noblob"]["type"], "blobNotFound");
+        assert!(nc["dup"]["description"].as_str().unwrap().to_lowercase().contains("already exists")); // Bulwark retries on this wording
+        // the same name with onExists=rename gets a number, as often as needed, before the extension
+        let r = one(json!([["FileNode/set", {"accountId": acc, "onExists": "rename", "create": {"x": {"name": "a.txt", "parentId": docs, "blobId": hello}}}, "s"],
+            ["FileNode/set", {"accountId": acc, "onExists": "rename", "create": {"y": {"name": "A.txt", "parentId": docs, "blobId": hello}, "z": {"name": "Docs"}}}, "s2"]])).await;
+        assert_eq!((r[0][1]["created"]["x"]["name"].clone(), r[1][1]["created"]["y"]["name"].clone(), r[1][1]["created"]["z"]["name"].clone()), (json!("a (1).txt"), json!("A (2).txt"), json!("Docs (1)")));
+
+        // queries: by folder (null = the root), name, type, with sorting, paging and the total
+        let ids = |r: &Value| -> Vec<String> { r["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect() };
+        let r = one(json!([
+            ["FileNode/query", {"accountId": acc, "filter": {"parentId": null}, "sort": [{"property": "name"}]}, "q0"],
+            ["FileNode/query", {"accountId": acc, "filter": {"parentId": docs}, "sort": [{"property": "name"}]}, "q1"],
+            ["FileNode/query", {"accountId": acc, "filter": {"name": "B.MD"}}, "q2"],
+            ["FileNode/query", {"accountId": acc, "filter": {"type": "text/markdown"}}, "q3"],
+            ["FileNode/query", {"accountId": acc, "filter": {"hasBlobId": false}}, "q4"],
+            ["FileNode/query", {"accountId": acc, "filter": {"parentId": docs}, "sort": [{"property": "size", "isAscending": false}], "limit": 2, "position": 1, "calculateTotal": true}, "q5"],
+            ["FileNode/query", {"accountId": acc, "filter": {"operator": "NOT", "conditions": [{"hasBlobId": false}]}}, "q6"],
+            ["FileNode/query", {"accountId": acc, "filter": {"colour": 1}}, "q7"], ["FileNode/query", {"accountId": acc, "sort": [{"property": "colour"}]}, "q8"], ["FileNode/query", {"accountId": acc, "filter": {}}, "q9"]])).await;
+        assert_eq!(ids(&r[0][1]).len(), 4); // Docs, Docs (1), Music, and c.notes, which was created without a parent
+        assert_eq!(ids(&r[1][1]).len(), 4); // a.txt, a (1).txt, A (2).txt, b.md
+        assert_eq!((ids(&r[2][1]), ids(&r[3][1])), ([fb.clone()].to_vec(), [fb.clone()].to_vec()));
+        assert_eq!(ids(&r[4][1]).len(), 3); // the folders: Docs, Music, Docs (1)
+        assert_eq!((ids(&r[5][1]).len(), r[5][1]["total"].clone(), r[5][1]["position"].clone()), (2, json!(4), json!(1)));
+        assert_eq!(ids(&r[6][1]).len(), 5);
+        assert_eq!((r[7][1]["type"].clone(), r[8][1]["type"].clone(), ids(&r[9][1]).len()), (json!("unsupportedFilter"), json!("unsupportedSort"), 8));
+
+        // the stored file can be downloaded with the normal download URL
+        let (st, _, bytes) = send(&app, Some(&tok), Request::get(format!("/jmap/download/{acc}/{hello}/a.txt")).body(Body::empty()).unwrap()).await;
+        assert_eq!((st, String::from_utf8(bytes).unwrap()), (StatusCode::OK, "hello files".to_string()));
+
+        // update: rename, move, replace content (modified: null stamps it), media type; conflicts and nonsense are refused
+        let r = one(json!([
+            ["FileNode/set", {"accountId": acc, "update": {fa.clone(): {"name": "renamed.txt"}, fc.clone(): {"parentId": music}}}, "u1"],
+            ["FileNode/set", {"accountId": acc, "update": {fb.clone(): {"blobId": hello, "modified": null}}}, "u2"],
+            ["FileNode/set", {"accountId": acc, "update": {fb.clone(): {"type": "text/plain"}, docs.clone(): {"blobId": hello}, music.clone(): {"type": "text/plain"}}}, "u3"],
+            ["FileNode/get", {"accountId": acc, "ids": [fa, fc, fb], "properties": ["name", "parentId", "size", "type", "blobId"]}, "g"]])).await;
+        assert_eq!((r[0][1]["updated"][&fa]["name"].clone(), r[0][1]["updated"][&fc].clone()), (json!("renamed.txt"), Value::Null));
+        assert_eq!((r[1][1]["updated"][&fb]["size"].clone(), r[1][1]["updated"][&fb]["modified"].is_string()), (json!(11), true));
+        assert_eq!((r[2][1]["updated"][&fb].clone(), r[2][1]["notUpdated"][&docs]["properties"].clone(), r[2][1]["notUpdated"][&music]["properties"].clone()), (Value::Null, json!(["blobId"]), json!(["type"])));
+        assert_eq!((r[3][1]["list"][0]["name"].clone(), r[3][1]["list"][1]["parentId"].clone(), r[3][1]["list"][2]["type"].clone(), r[3][1]["list"][2]["blobId"].clone()), (json!("renamed.txt"), json!(music), json!("text/plain"), json!(hello)));
+        let r = one(json!([
+            ["FileNode/set", {"accountId": acc, "update": {fa.clone(): {"name": "B.md"}}}, "c1"],
+            ["FileNode/set", {"accountId": acc, "onExists": "rename", "update": {fa.clone(): {"name": "B.md"}}}, "c2"],
+            ["FileNode/set", {"accountId": acc, "update": {docs.clone(): {"parentId": docs}, "fnope": {"name": "x"}, fb.clone(): {"parentId": fa}, fa.clone(): {"colour": 1, "name": ""}}}, "c3"]])).await;
+        assert_eq!(r[0][1]["notUpdated"][&fa]["properties"], json!(["name"]));
+        assert_eq!(r[1][1]["updated"][&fa]["name"], "B (1).md");
+        assert_eq!((r[2][1]["notUpdated"][&docs]["properties"].clone(), r[2][1]["notUpdated"]["fnope"]["type"].clone(), r[2][1]["notUpdated"][&fb]["properties"].clone()), (json!(["parentId"]), json!("notFound"), json!(["parentId"])));
+        // a folder cannot be moved below itself, however deep
+        let r = one(json!([["FileNode/set", {"accountId": acc, "create": {"sub": {"name": "Sub", "parentId": docs}}}, "s"]])).await;
+        let sub = r[0][1]["created"]["sub"]["id"].as_str().unwrap().to_string();
+        let r = one(json!([["FileNode/set", {"accountId": acc, "update": {docs.clone(): {"parentId": sub}}}, "m"]])).await;
+        assert!(r[0][1]["notUpdated"][&docs]["description"].as_str().unwrap().contains("itself"));
+
+        // depth: 32 levels are allowed, the next is refused with a message about depth (Bulwark shows it as "too deep")
+        let mut parent = Value::Null;
+        for level in 1..=32 {
+            let r = one(json!([["FileNode/set", {"accountId": acc, "create": {"n": {"name": format!("L{level}"), "parentId": parent}}}, "s"]])).await;
+            parent = r[0][1]["created"]["n"]["id"].clone();
+            assert!(parent.is_string(), "level {level}: {}", r[0][1]);
+        }
+        let r = one(json!([["FileNode/set", {"accountId": acc, "create": {"n": {"name": "L33", "parentId": parent}}}, "s"]])).await;
+        assert_eq!(r[0][1]["notCreated"]["n"]["properties"], json!(["parentId"]));
+        assert!(r[0][1]["notCreated"]["n"]["description"].as_str().unwrap().contains("depth"));
+        let r = one(json!([["FileNode/set", {"accountId": acc, "update": {docs.clone(): {"parentId": parent}}}, "m"]])).await;
+        assert!(r[0][1]["notUpdated"][&docs]["description"].as_str().unwrap().contains("depth")); // Docs has Sub below it: two more levels
+
+        // quota counts files with mail; an upload that would pass the limit is refused
+        store.set_quota("bob@example.com", Some(30)).unwrap();
+        let r = one(json!([["Quota/get", {"accountId": acc, "ids": null}, "q"], ["FileNode/set", {"accountId": acc, "create": {"q": {"name": "q.txt", "blobId": second}}}, "s"]])).await;
+        assert!(r[0][1]["list"][0]["used"].as_u64().unwrap() >= 11 * 4); // every file counts, however many nodes share one blob
+        assert_eq!(r[1][1]["notCreated"]["q"]["type"], "overQuota");
+        store.set_quota("bob@example.com", None).unwrap();
+
+        // deleting: a folder with content needs the flag, and takes everything below it with it
+        let r = one(json!([["FileNode/set", {"accountId": acc, "destroy": [docs.clone(), "fnope"]}, "d"],
+            ["FileNode/set", {"accountId": acc, "onDestroyRemoveChildren": true, "destroy": [docs.clone()]}, "d2"],
+            ["FileNode/get", {"accountId": acc, "ids": [docs, sub, fb, fc], "properties": ["name"]}, "g"],
+            ["FileNode/set", {"accountId": acc, "destroy": [fc.clone()]}, "d3"], ["FileNode/changes", {"accountId": acc, "sinceState": "0"}, "c"], ["FileNode/queryChanges", {"accountId": acc, "sinceQueryState": "1"}, "qc"]])).await;
+        assert_eq!((r[0][1]["notDestroyed"][&docs]["type"].clone(), r[0][1]["notDestroyed"]["fnope"]["type"].clone()), (json!("nodeHasChildren"), json!("notFound")));
+        assert_eq!(r[1][1]["destroyed"], json!([docs]));
+        assert_eq!((r[2][1]["notFound"].as_array().unwrap().len(), r[2][1]["list"].as_array().unwrap().len()), (3, 1)); // only the file moved to Music survives
+        assert_eq!(r[3][1]["destroyed"], json!([fc]));
+        assert!(!r[4][1]["destroyed"].as_array().unwrap().contains(&json!(docs)) && r[4][1]["created"].as_array().unwrap().contains(&json!(music))); // created and gone nets out
+        assert_eq!(r[5][1]["type"], "cannotCalculateChanges");
+
+        // another user sees none of it, cannot use our blobs or folders, and cannot touch our nodes
+        let (_, mine) = upload(eve_tok.clone(), eve_acc.clone(), "eve's own", "text/plain").await;
+        let r = eve(json!([["FileNode/get", {"accountId": eve_acc, "ids": null}, "g"], ["FileNode/get", {"accountId": eve_acc, "ids": [music]}, "g2"], ["FileNode/query", {"accountId": eve_acc, "filter": {"parentId": music}}, "q"],
+            ["FileNode/set", {"accountId": eve_acc, "create": {"b": {"name": "stolen.txt", "blobId": hello}, "p": {"name": "x", "parentId": music}, "ok": {"name": "mine.txt", "blobId": mine}},
+                "update": {music.clone(): {"name": "hijack"}}, "destroy": [music.clone()]}, "s"]])).await;
+        assert_eq!((r[0][1]["list"].clone(), r[1][1]["notFound"].clone(), r[2][1]["ids"].clone()), (json!([]), json!([music]), json!([])));
+        let set = &r[3][1];
+        assert_eq!((set["notCreated"]["b"]["type"].clone(), set["notCreated"]["p"]["properties"].clone(), set["created"]["ok"]["name"].clone()), (json!("blobNotFound"), json!(["parentId"]), json!("mine.txt")));
+        assert_eq!((set["notUpdated"][&music]["type"].clone(), set["notDestroyed"][&music]["type"].clone()), (json!("notFound"), json!("notFound")));
+        let (st, _, _) = send(&app, Some(&eve_tok), Request::get(format!("/jmap/download/{eve_acc}/{hello}/a.txt")).body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND); // eve cannot download our blob through her own account either
+        assert_eq!(one(json!([["FileNode/get", {"accountId": acc, "ids": [music], "properties": ["name"]}, "g"]])).await[0][1]["list"][0]["name"], "Music"); // untouched
+        let names: Vec<&str> = crate::jmap_events::states(&store, a).keys().copied().collect();
+        assert!(names.contains(&"FileNode"));
     }
 
     #[tokio::test]

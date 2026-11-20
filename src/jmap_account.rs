@@ -52,7 +52,8 @@ impl Store {
     /// Bytes of mail the account holds (a message in several mailboxes counts once).
     // ponytail: a sum over the account's messages; keep a running counter if quota-limited accounts grow past ~100k messages.
     pub fn used_bytes(&self, acct: u32) -> Result<u64> {
-        self.read(|c| Ok(c.query_row("SELECT COALESCE(SUM(size), 0) FROM emails WHERE account_id=?", [acct], |r| r.get::<_, i64>(0))? as u64))
+        // Mail and files share one limit.
+        self.read(|c| Ok(c.query_row("SELECT (SELECT COALESCE(SUM(size), 0) FROM emails WHERE account_id=?1) + (SELECT COALESCE(SUM(size), 0) FROM file_nodes WHERE account_id=?1)", [acct], |r| r.get::<_, i64>(0))? as u64))
     }
 
     pub fn over_quota(&self, acct: u32) -> Result<bool> {
