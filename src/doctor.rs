@@ -1,6 +1,6 @@
 //! `postmark2jmap doctor`: read-only checks that say what is wrong with an install before a deploy fails in a confusing way (stage 7.2).
 //! Exit code 0 all good, 1 warnings, 2 problems. It changes nothing, opens the database read-only (immutable, so it can never leave a root-owned file next to
-//! the service's), and never prints a secret: only variable names, and nothing from Postmark's answer except its status.
+//! the service's), and never prints or decrypts a secret: only variable names and whether a stored token exists.
 
 use crate::install::{SERVICE_USER, service_user_ids};
 use std::{
@@ -41,9 +41,6 @@ pub struct Doctor {
 
 // Values the env template ships with; a variable still holding one has not been set up.
 const PLACEHOLDER_HOSTS: [&str; 1] = ["mail.example.com"];
-const PLACEHOLDER_TOKEN: &str = "postmark-server-token";
-const PLACEHOLDER_SECRET: &str = "a-long-random-secret";
-const DEFAULT_POSTMARK: &str = "https://api.postmarkapp.com";
 
 struct Report(Vec<Finding>);
 
@@ -235,19 +232,11 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
             }
         }
     }
-    match var("P2J_INBOUND_AUTH") {
-        None => r.problem("P2J_INBOUND_AUTH is not set (the hook login, user:password)"),
-        Some(a) => match a.split_once(':') {
-            None => r.problem("P2J_INBOUND_AUTH must be user:password"),
-            Some((_, pw)) if pw == PLACEHOLDER_SECRET => r.problem("P2J_INBOUND_AUTH still holds the template secret: run install again on a fresh file or set a long random password"),
-            Some((_, pw)) if pw.len() < 16 => r.warn("P2J_INBOUND_AUTH has a short password: use at least 16 random characters"),
-            Some(_) => r.ok("P2J_INBOUND_AUTH is set"),
-        },
-    }
-    match var("P2J_POSTMARK_TOKEN") {
-        None => r.problem("P2J_POSTMARK_TOKEN is not set (the Postmark server token)"),
-        Some(t) if t == PLACEHOLDER_TOKEN => r.problem("P2J_POSTMARK_TOKEN still holds the template value: set the server token"),
-        Some(_) => r.ok("P2J_POSTMARK_TOKEN is set"),
+    // Postmark and Cloudflare are set up from the web UI; these older settings are ignored now.
+    for k in ["P2J_POSTMARK_TOKEN", "P2J_INBOUND_AUTH"] {
+        if var(k).is_some() {
+            r.warn(format!("{k} is no longer used (Postmark is set up from the web UI): remove it from the env file"));
+        }
     }
     for k in ["P2J_MIN_FREE_MB", "P2J_MAX_UPLOAD_MB", "P2J_RECOVERY_DAYS"] {
         if var(k).is_some_and(|v| v.parse::<u64>().is_err()) {
@@ -321,7 +310,7 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
 
     // ---- what the rest of the world sees ----
     if d.offline {
-        r.skipped("the public URL and the Postmark token are not checked (--offline)");
+        r.skipped("the public URL is not checked (--offline)");
     } else {
         let base = d.public_override.clone().or_else(|| public.clone().filter(|u| u.starts_with("https://")));
         match base {
@@ -334,25 +323,12 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
                 Err(_) => r.problem("the public URL cannot be reached: check DNS, the reverse proxy and the firewall"),
             },
         }
-        match var("P2J_POSTMARK_TOKEN").filter(|t| t != PLACEHOLDER_TOKEN) {
-            None => r.skipped("the Postmark token is not checked until it is set"),
-            Some(token) => {
-                let base = var("P2J_POSTMARK_URL").unwrap_or_else(|| DEFAULT_POSTMARK.into());
-                // Only the status is looked at: this answer lists the server's API tokens, and none of it is read or printed.
-                match client().get(format!("{}/server", base.trim_end_matches('/'))).header("X-Postmark-Server-Token", token).header("Accept", "application/json").send().await {
-                    Ok(resp) if resp.status().is_success() => r.ok("Postmark accepts the server token"),
-                    Ok(resp) if resp.status().as_u16() == 401 => r.problem("Postmark refused the server token (401): copy it again from the server's API Tokens tab"),
-                    Ok(resp) => r.warn(format!("Postmark answered {} when checking the token", resp.status().as_u16())),
-                    Err(_) => r.warn("Postmark could not be reached to check the token"),
-                }
-            }
-        }
     }
 
     // ---- is there anything to sign in to ----
     let db = data.join("db.sqlite");
     if !db.exists() {
-        r.warn("there is no database yet: start the service once, then create the first domain and a superadmin");
+        r.warn("there is no database yet: start the service once, then create the first administrator with `postmark2jmap init`");
     } else {
         // Stopped service: immutable reads the file as it is, with no -wal or -shm created beside it.
         // Running service (both exist, so the service has the database open): immutable would ignore the WAL and miss recent writes,
@@ -366,10 +342,20 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
             Ok(c) => {
                 let count = |sql: &str| c.query_row(sql, [], |row| row.get::<_, i64>(0));
                 match (count("SELECT COUNT(*) FROM domains"), count("SELECT COUNT(*) FROM accounts WHERE role='superadmin'")) {
-                    (Ok(0), _) => r.warn("no domain exists yet: create one (`postmark2jmap domain example.com`)"),
-                    (Ok(_), Ok(0)) => r.warn("no superadmin exists yet: create an account and make it one (`postmark2jmap admin <email>`)"),
+                    (Ok(0), _) => r.warn("no domain exists yet: add one under Domains in the web UI"),
+                    (Ok(_), Ok(0)) => r.warn("no superadmin exists yet: create one with `postmark2jmap init`"),
                     (Ok(_), Ok(_)) => r.ok("a domain and a superadmin exist"),
                     _ => r.warn("the database has no tables yet: start the service once"),
+                }
+                // Presence only: the tokens are encrypted and doctor never decrypts anything.
+                if count("SELECT COUNT(*) FROM domains").is_ok_and(|n| n > 0) {
+                    for (name, label) in [("postmark_account_token", "Postmark Account token"), ("cloudflare_token", "Cloudflare token")] {
+                        match c.query_row("SELECT EXISTS(SELECT 1 FROM secrets WHERE name=?)", [name], |row| row.get::<_, bool>(0)) {
+                            Ok(true) => r.ok(format!("the {label} is set")),
+                            Ok(false) => r.warn(format!("the {label} is not set: add it under Integrations in the web UI")),
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
         }
@@ -414,9 +400,6 @@ pub(crate) mod tests {
         atomic::{AtomicU16, AtomicUsize, Ordering},
     };
 
-    const TOKEN: &str = "tok-REALLYSECRET-123";
-    const BODY_SECRET: &str = "SECRET-API-TOKEN-IN-BODY";
-
     #[derive(Default)]
     pub(crate) struct Mock {
         pub(crate) hits: AtomicUsize,
@@ -429,7 +412,6 @@ pub(crate) mod tests {
         pub(crate) root: PathBuf,
         pub(crate) mock: Arc<Mock>,
         pub(crate) port: u16,
-        pub(crate) secret: String,
     }
 
     pub(crate) fn script(path: &Path, body: &str) {
@@ -445,11 +427,6 @@ pub(crate) mod tests {
     async fn well_known(State(m): State<Arc<Mock>>) -> axum::response::Response {
         m.hits.fetch_add(1, Ordering::SeqCst);
         if m.redirect.load(Ordering::SeqCst) == 0 { (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, "/jmap/session")]).into_response() } else { StatusCode::OK.into_response() }
-    }
-
-    async fn server(State(m): State<Arc<Mock>>, h: HeaderMap) -> axum::response::Response {
-        m.hits.fetch_add(1, Ordering::SeqCst);
-        if h.get("x-postmark-server-token").and_then(|v| v.to_str().ok()) == Some(TOKEN) { (StatusCode::OK, format!("{{\"ApiTokens\": [\"{BODY_SECRET}\"]}}")).into_response() } else { StatusCode::UNAUTHORIZED.into_response() }
     }
 
     /// A staged install made by the installer itself, filled in like an operator would, with a database, a key, mock services and a stand-in systemctl.
@@ -468,26 +445,27 @@ pub(crate) mod tests {
         mock.health.store(200, Ordering::SeqCst);
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let app = Router::new().route("/healthz", get(healthz)).route("/.well-known/jmap", get(well_known)).route("/server", get(server)).with_state(mock.clone());
+        let app = Router::new().route("/healthz", get(healthz)).route("/.well-known/jmap", get(well_known)).with_state(mock.clone());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
 
         let env_path = root.join("etc/postmark2jmap.env");
-        let env = fs::read_to_string(&env_path).unwrap().replace("P2J_PUBLIC_URL=https://mail.example.com", "P2J_PUBLIC_URL=https://mail.example.org").replace("P2J_POSTMARK_TOKEN=postmark-server-token", &format!("P2J_POSTMARK_TOKEN={TOKEN}"));
-        let secret = env.lines().find_map(|l| l.strip_prefix("P2J_INBOUND_AUTH=postmark:")).unwrap().to_string();
-        fs::write(&env_path, format!("{env}P2J_LISTEN=127.0.0.1:{port}\nP2J_POSTMARK_URL=http://127.0.0.1:{port}\n")).unwrap();
+        let env = fs::read_to_string(&env_path).unwrap().replace("P2J_PUBLIC_URL=https://mail.example.com", "P2J_PUBLIC_URL=https://mail.example.org");
+        fs::write(&env_path, format!("{env}P2J_LISTEN=127.0.0.1:{port}\n")).unwrap();
 
         let data = root.join("var/lib/postmark2jmap");
         let s = Store::open(&data).unwrap();
         s.create_domain("example.org").unwrap();
         s.create_account("admin@example.org").unwrap();
         s.set_role("admin@example.org", "superadmin").unwrap();
+        // the two tokens entered in the web UI (encrypted rows; doctor only looks that they exist)
+        s.read(|c| Ok(c.execute("INSERT INTO secrets VALUES ('postmark_account_token', x'00'), ('cloudflare_token', x'00')", [])?)).unwrap();
         drop(s);
 
         fs::write(dir.path().join("enabled"), "enabled").unwrap();
         fs::write(dir.path().join("active"), "active").unwrap();
         script(&dir.path().join("systemctl"), &format!("case \"$1\" in is-enabled) cat {d}/enabled;; is-active) cat {d}/active;; esac", d = dir.path().display()));
         script(&dir.path().join("journalctl"), "echo 'booting'; echo 'P2J_PUBLIC_URL is not set'");
-        Fx { dir, root, mock, port, secret }
+        Fx { dir, root, mock, port }
     }
 
     impl Fx {
@@ -528,10 +506,7 @@ pub(crate) mod tests {
         let f = fx.check().await;
         assert_eq!(exit_code(&f), 0, "{:#?}", f.iter().filter(|x| x.level != Level::Ok).collect::<Vec<_>>());
         let text = render(&f).join("\n");
-        for secret in [TOKEN, BODY_SECRET, fx.secret.as_str()] {
-            assert!(!text.contains(secret), "{secret} printed");
-        }
-        for want in ["system user", "enabled at boot", "running", "private", "P2J_PUBLIC_URL looks right", "P2J_INBOUND_AUTH is set", "Postmark accepts", "healthz answers", "public URL reaches", "a domain and a superadmin"] {
+        for want in ["system user", "enabled at boot", "running", "private", "P2J_PUBLIC_URL looks right", "Postmark Account token is set", "Cloudflare token is set", "healthz answers", "public URL reaches", "a domain and a superadmin"] {
             assert!(text.contains(want), "{want} missing:\n{text}");
         }
         assert_eq!(text.lines().last().unwrap(), "0 problem(s), 0 warning(s)");
@@ -547,20 +522,13 @@ pub(crate) mod tests {
             fx.edit_env("P2J_PUBLIC_URL=https://mail.example.org", &format!("P2J_PUBLIC_URL={url}"));
             assert!(has(&fx.check().await, Level::Problem, why), "{url}");
         }
+        // the old Postmark settings are ignored now: left in the file, they are only a warning each, and never printed
         let fx = fixture().await;
-        fx.edit_env(&format!("P2J_POSTMARK_TOKEN={TOKEN}"), "P2J_POSTMARK_TOKEN=postmark-server-token");
+        fx.append_env("P2J_POSTMARK_TOKEN=tok-REALLYSECRET-123\nP2J_INBOUND_AUTH=postmark:hook-SECRET-456");
         let f = fx.check().await;
-        assert!(has(&f, Level::Problem, "P2J_POSTMARK_TOKEN still holds the template value"));
-        assert!(has(&f, Level::Skipped, "Postmark token is not checked until it is set"));
-        let fx = fixture().await;
-        fx.edit_env(&format!("P2J_INBOUND_AUTH=postmark:{}", fx.secret), "P2J_INBOUND_AUTH=postmark:a-long-random-secret");
-        assert!(has(&fx.check().await, Level::Problem, "P2J_INBOUND_AUTH still holds the template secret"));
-        let fx = fixture().await;
-        fx.edit_env(&format!("P2J_INBOUND_AUTH=postmark:{}", fx.secret), "P2J_INBOUND_AUTH=nopassword");
-        assert!(has(&fx.check().await, Level::Problem, "must be user:password"));
-        let fx = fixture().await;
-        fx.edit_env(&format!("P2J_INBOUND_AUTH=postmark:{}", fx.secret), "P2J_INBOUND_AUTH=postmark:short");
-        only_this_is_wrong(&fx.check().await, Level::Warn, "short password");
+        assert!(has(&f, Level::Warn, "P2J_POSTMARK_TOKEN is no longer used") && has(&f, Level::Warn, "P2J_INBOUND_AUTH is no longer used"));
+        assert_eq!(exit_code(&f), 1);
+        assert!(!render(&f).join("\n").contains("REALLYSECRET") && !render(&f).join("\n").contains("hook-SECRET"));
         let fx = fixture().await;
         fx.append_env("P2J_RECOVERY_DAYS=soon");
         only_this_is_wrong(&fx.check().await, Level::Problem, "P2J_RECOVERY_DAYS must be a whole number");
@@ -626,15 +594,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_public_url_and_the_postmark_token_are_checked_and_offline_makes_no_call() {
+    async fn the_public_url_is_checked_and_offline_makes_no_call() {
         let fx = fixture().await;
         fx.mock.redirect.store(1, Ordering::SeqCst);
         only_this_is_wrong(&fx.check().await, Level::Problem, "instead of redirecting to the session");
-        let fx = fixture().await;
-        fx.edit_env(&format!("P2J_POSTMARK_TOKEN={TOKEN}"), "P2J_POSTMARK_TOKEN=a-wrong-token");
-        let f = fx.check().await;
-        only_this_is_wrong(&f, Level::Problem, "refused the server token (401)");
-        assert!(!render(&f).join("\n").contains("a-wrong-token"));
         let mut d = fx.doctor();
         d.public_override = Some("http://127.0.0.1:1".into());
         assert!(has(&check(&d).await, Level::Problem, "public URL cannot be reached"));
@@ -646,6 +609,17 @@ pub(crate) mod tests {
         assert_eq!(exit_code(&f), 0);
         assert_eq!(fx.mock.hits.load(Ordering::SeqCst), 1, "just /healthz");
         assert!(has(&f, Level::Skipped, "--offline"));
+    }
+
+    #[tokio::test]
+    async fn missing_integration_tokens_are_a_warning_once_there_is_a_domain() {
+        let fx = fixture().await;
+        let s = Store::open(&fx.root.join("var/lib/postmark2jmap")).unwrap();
+        s.read(|c| Ok(c.execute("DELETE FROM secrets", [])?)).unwrap();
+        drop(s);
+        let f = fx.check().await;
+        assert!(has(&f, Level::Warn, "Postmark Account token is not set") && has(&f, Level::Warn, "Cloudflare token is not set"), "{f:#?}");
+        assert_eq!(exit_code(&f), 1);
     }
 
     #[tokio::test]

@@ -21,8 +21,6 @@ pub const SERVICE_USER: &str = "postmark2jmap";
 
 // The template lines the installer fills in; a test checks they are still in the template.
 const PLACEHOLDER_URL: &str = "P2J_PUBLIC_URL=https://mail.example.com";
-const PLACEHOLDER_TOKEN: &str = "P2J_POSTMARK_TOKEN=postmark-server-token";
-const PLACEHOLDER_AUTH: &str = "P2J_INBOUND_AUTH=postmark:a-long-random-secret";
 
 pub struct Host {
     /// "/" for the real system; anything else is a staged tree (nothing is run, nobody is chowned).
@@ -46,7 +44,6 @@ pub struct Options {
     pub public_url: Option<String>,
     /// Written to the env file as `P2J_LISTEN`, which overrides the unit's default.
     pub listen: Option<String>,
-    pub token_file: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -140,23 +137,15 @@ fn unit_text(o: &Options) -> String {
     }
 }
 
-/// The env file as installed: a freshly generated inbound secret, and the URL and token if they were given (placeholders otherwise).
+/// The env file as installed: the URL and listen address if they were given (placeholder URL otherwise). It holds no secret:
+/// Postmark and Cloudflare are set up from the web UI.
 fn env_text(o: &Options) -> Result<String> {
     let mut t = ENV_TEMPLATE.to_string();
-    t = t.replace(PLACEHOLDER_AUTH, &format!("P2J_INBOUND_AUTH=postmark:{}", crate::store::random_hex(24)?));
     if let Some(u) = &o.public_url {
         t = t.replace(PLACEHOLDER_URL, &format!("P2J_PUBLIC_URL={u}"));
     }
     if let Some(l) = &o.listen {
         t = format!("{}\nP2J_LISTEN={l}\n", t.trim_end());
-    }
-    if let Some(f) = &o.token_file {
-        let token = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
-        let token = token.trim();
-        if !safe(token, "") {
-            return Err("the Postmark token file must hold just the token (letters, digits, - _ .)".into());
-        }
-        t = t.replace(PLACEHOLDER_TOKEN, &format!("P2J_POSTMARK_TOKEN={token}"));
     }
     Ok(t)
 }
@@ -319,20 +308,18 @@ fn next_steps(h: &Host, o: &Options) -> Vec<String> {
     if o.public_url.is_none() {
         todo.push("P2J_PUBLIC_URL (your https address)");
     }
-    if o.token_file.is_none() {
-        todo.push("P2J_POSTMARK_TOKEN (your Postmark server token)");
-    }
     if !todo.is_empty() {
         s.push(format!("  1. edit {env} and set {}", todo.join(" and ")));
     }
     s.push("  2. systemctl enable --now postmark2jmap".into());
-    s.push(format!("  3. create the first domain and account as the service user, e.g. `sudo -u {SERVICE_USER} env P2J_DATA=/var/lib/postmark2jmap {DEFAULT_BIN} domain example.com`"));
+    s.push(format!("  3. create the first administrator: `sudo {DEFAULT_BIN} init`"));
+    s.push("  4. sign in to the web UI, turn on two-factor, then add the Postmark Account token and the Cloudflare token under Integrations and add your domains: Postmark and DNS are set up from there".into());
     s
 }
 
-/// `postmark2jmap install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT] [--postmark-token-file FILE]`; returns the exit code.
+/// `postmark2jmap install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT]`; returns the exit code.
 pub fn cli(args: &[String]) -> Result<i32> {
-    const USAGE: &str = "usage: install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url https://HOST] [--listen ADDR:PORT] [--postmark-token-file FILE]";
+    const USAGE: &str = "usage: install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url https://HOST] [--listen ADDR:PORT]";
     let (mut o, mut root) = (Options::default(), PathBuf::from("/"));
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -344,7 +331,6 @@ pub fn cli(args: &[String]) -> Result<i32> {
             "--root" => root = PathBuf::from(value()?),
             "--public-url" => o.public_url = Some(value()?),
             "--listen" => o.listen = Some(value()?),
-            "--postmark-token-file" => o.token_file = Some(PathBuf::from(value()?)),
             _ => return Err(USAGE.into()),
         }
     }
@@ -429,9 +415,9 @@ pub(crate) mod tests {
 
     #[test]
     fn the_embedded_templates_are_what_the_installer_expects() {
-        for line in [PLACEHOLDER_URL, PLACEHOLDER_TOKEN, PLACEHOLDER_AUTH] {
-            assert!(ENV_TEMPLATE.lines().any(|l| l == line), "the env template lost {line}");
-        }
+        assert!(ENV_TEMPLATE.lines().any(|l| l == PLACEHOLDER_URL), "the env template lost {PLACEHOLDER_URL}");
+        // Postmark and Cloudflare are set up from the web UI: nothing about them may come back as a required setting
+        assert!(!ENV_TEMPLATE.lines().any(|l| l.starts_with("P2J_POSTMARK_TOKEN") || l.starts_with("P2J_INBOUND_AUTH")));
         assert!(UNIT.contains("User=postmark2jmap") && UNIT.contains("Group=postmark2jmap") && !UNIT.lines().any(|l| l.starts_with("DynamicUser")));
         assert!(UNIT.contains("StateDirectoryMode=0700") && UNIT.contains(&format!("ExecStart={DEFAULT_BIN} serve")) && UNIT.contains("Type=notify"));
     }
@@ -452,11 +438,8 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read(r.join("usr/local/bin/postmark2jmap")).unwrap(), b"pretend binary");
         let env = fs::read_to_string(r.join("etc/postmark2jmap.env")).unwrap();
-        assert!(env.contains("P2J_PUBLIC_URL=https://mail.example.org") && env.contains(PLACEHOLDER_TOKEN) && !env.contains(PLACEHOLDER_AUTH), "{env}");
-        let secret = env.lines().find_map(|l| l.strip_prefix("P2J_INBOUND_AUTH=postmark:")).unwrap();
-        assert!(secret.len() >= 48 && secret.bytes().all(|b| b.is_ascii_hexdigit()));
-        // the secret is not in what the command printed
-        assert!(!out.lines.join("\n").contains(secret));
+        assert!(env.contains("P2J_PUBLIC_URL=https://mail.example.org") && !env.contains("P2J_POSTMARK_TOKEN") && !env.contains("P2J_INBOUND_AUTH"), "{env}");
+        assert!(out.lines.join("\n").contains("init") && out.lines.join("\n").contains("Integrations"), "the next steps point at the web UI");
         assert_eq!(calls(&f), vec!["useradd --system --user-group --no-create-home --shell /usr/sbin/nologin postmark2jmap".to_string(), "systemctl daemon-reload".to_string()]);
         // nothing is started or enabled
         assert!(!calls(&f).iter().any(|c| c.contains("enable") || c.contains("start")));
@@ -469,19 +452,6 @@ pub(crate) mod tests {
         let after: Vec<(PathBuf, Vec<u8>)> = all_files(r).into_iter().map(|p| { let b = fs::read(&p).unwrap(); (p, b) }).collect();
         assert_eq!(before, after);
         assert_eq!(calls(&f).len(), 2);
-    }
-
-    #[test]
-    fn two_installs_generate_different_secrets() {
-        let secrets: Vec<String> = (0..2)
-            .map(|_| {
-                let f = fixture();
-                run(&f.host, &Options { yes: true, ..Default::default() }, &yes).unwrap();
-                let env = fs::read_to_string(f.host.root.join("etc/postmark2jmap.env")).unwrap();
-                env.lines().find_map(|l| l.strip_prefix("P2J_INBOUND_AUTH=")).unwrap().to_string()
-            })
-            .collect();
-        assert_ne!(secrets[0], secrets[1]);
     }
 
     #[test]
@@ -570,29 +540,20 @@ pub(crate) mod tests {
         for prefix in ["usr/local", "/opt/a b", "/opt/../etc", "/opt/%h", "/opt/x\n", ""] {
             assert!(bad(Options { prefix: Some(prefix.into()), ..Default::default() }).contains("--prefix"), "{prefix:?}");
         }
-        let tok = f.dir.path().join("token");
-        for t in ["abc def", "abc\nP2J_X=1", "a\"b", ""] {
-            fs::write(&tok, t).unwrap();
-            assert!(bad(Options { token_file: Some(tok.clone()), ..Default::default() }).contains("token file"), "{t:?}");
-        }
-        assert!(bad(Options { token_file: Some(f.dir.path().join("missing")), ..Default::default() }).contains("missing"));
         assert_eq!(all_files(&f.host.root).len(), 0, "a refused option writes nothing");
     }
 
     #[test]
-    fn the_token_and_prefix_options_are_used_and_the_token_is_not_printed() {
+    fn the_prefix_and_url_options_are_used() {
         let f = fixture();
-        let tok = f.dir.path().join("token");
-        fs::write(&tok, "abcd-1234.efgh\n").unwrap();
-        let o = Options { yes: true, prefix: Some("/opt/p2j".into()), token_file: Some(tok), public_url: Some("https://m.example.org".into()), ..Default::default() };
+        let o = Options { yes: true, prefix: Some("/opt/p2j".into()), public_url: Some("https://m.example.org".into()), ..Default::default() };
         let out = run(&f.host, &o, &yes).unwrap();
         let r = &f.host.root;
-        assert!(fs::read_to_string(r.join("etc/postmark2jmap.env")).unwrap().contains("P2J_POSTMARK_TOKEN=abcd-1234.efgh\n"));
         assert!(fs::read_to_string(r.join("etc/systemd/system/postmark2jmap.service")).unwrap().contains("ExecStart=/opt/p2j/bin/postmark2jmap serve"));
         assert!(r.join("opt/p2j/bin/postmark2jmap").is_file());
         let text = out.lines.join("\n");
-        assert!(!text.contains("abcd-1234") && !text.contains("edit"), "nothing left to edit when both values were given: {text}");
-        // and with neither given the next steps say what to edit
+        assert!(!text.contains("edit"), "nothing left to edit when the URL was given: {text}");
+        // and without it the next steps say what to edit
         let f2 = fixture();
         let out2 = run(&f2.host, &Options { yes: true, ..Default::default() }, &yes).unwrap();
         assert!(out2.lines.join("\n").contains("P2J_PUBLIC_URL") && out2.lines.join("\n").contains("systemctl enable --now postmark2jmap"));

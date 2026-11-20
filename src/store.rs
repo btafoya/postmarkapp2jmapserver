@@ -394,6 +394,24 @@ impl Store {
 
     // ---- accounts ----
 
+    /// A superadmin who belongs to no domain and has no mailbox. The login is a username, not an address (no `@`), and the
+    /// account is for the web UI only: `is_console` accounts are refused wherever mail or JMAP is reached.
+    pub fn create_console_admin(&self, username: &str) -> Result<u32> {
+        let name = username.trim().to_lowercase();
+        if !crate::directory::valid_username(&name) {
+            return Err("a username is 3 to 32 of a-z, 0-9, dot, underscore and hyphen (no @)".into());
+        }
+        self.txn(|t| {
+            let id = t.next_id(0, K_ACCOUNT)? as u32;
+            t.tx.execute("INSERT INTO accounts (id, email, domain_id, role) VALUES (?,?,0,'superadmin')", params![id, name]).map_err(|e| format!("account {name}: {e}"))?;
+            Ok(id)
+        })
+    }
+
+    pub fn is_console(&self, acct: u32) -> Result<bool> {
+        self.read(|c| Ok(c.query_row("SELECT instr(email, '@')=0 FROM accounts WHERE id=?", [acct], |r| r.get(0)).optional()?.unwrap_or(false)))
+    }
+
     pub fn create_account(&self, email: &str) -> Result<u32> {
         let email = email.to_lowercase();
         let (_, domain) = crate::directory::split_email(&email).ok_or("invalid email address")?;

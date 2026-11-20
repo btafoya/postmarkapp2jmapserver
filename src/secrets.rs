@@ -63,6 +63,11 @@ impl Vault {
         Ok(Vault { key: Some(Arc::new(bytes.try_into().map_err(|_| "bad key length")?)) })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Vault {
+        Vault { key: Some(Arc::new([7u8; 32])) }
+    }
+
     pub fn available(&self) -> bool {
         self.key.is_some()
     }

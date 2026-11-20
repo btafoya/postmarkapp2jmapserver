@@ -39,7 +39,7 @@ One origin serves JMAP, OAuth, the UI and the hooks. Inbound mail is routed on P
 
 - Linux with systemd (for the service; it also runs fine in the foreground).
 - Rust ≥ 1.98 to build (`rustup update stable`).
-- A Postmark account and a server token. A Cloudflare token (Zone:DNS:Edit) if you want the wizard to manage DNS.
+- A Postmark account (its Account API token) and a Cloudflare token (Zone:DNS:Edit) for the zones you add. Both are entered in the web UI, not in the env file.
 - A reverse proxy that terminates TLS (see [`deploy/Caddyfile`](deploy/Caddyfile)). `P2J_PUBLIC_URL` must be `https://` because Postmark only calls HTTPS hooks.
 
 ## Quick start
@@ -50,18 +50,20 @@ cargo build --release
 # 1. put the service on the host (creates the postmark2jmap user, unit, env file, key; starts nothing)
 sudo ./target/release/postmark2jmap install --dry-run        # see every step first
 sudo ./target/release/postmark2jmap install \
-     --public-url https://mail.example.com \
-     --postmark-token-file ./postmark-token      # add --listen 127.0.0.1:PORT if 8080 is taken
+     --public-url https://mail.example.com      # add --listen 127.0.0.1:PORT if 8080 is taken
 
 # 2. check it, then start it
 sudo postmark2jmap doctor --offline
 sudo systemctl enable --now postmark2jmap
 
-# 3. first domain and superadmin (password from P2J_PASSWORD or a prompt, never the command line)
-sudo postmark2jmap init --domain example.com --admin admin@example.com
+# 3. the first administrator: a username and password, no domain (password from P2J_PASSWORD or a prompt, never the command line)
+sudo postmark2jmap init
 
-# 4. sign in at https://mail.example.com/ui, enrol two-factor, then run the domain's Setup page
+# 4. sign in at https://mail.example.com/ui and enrol two-factor; under Integrations add the Postmark Account token
+#    and the Cloudflare token; under Domains add a domain and run its Setup page
 ```
+
+Nothing about Postmark or Cloudflare goes in the env file. Setup for each domain creates its Postmark server, a webhook login of its own, and the DNS records; every domain then sends and receives through its own server. The administrator made by `init` signs in with a username (no `@`) and can use the web UI only: it has no mailbox and is refused by JMAP and OAuth. A lost password or authenticator is fixed on the host with `postmark2jmap password <username>` or `totp-reset <username>`.
 
 Then point Caddy at `127.0.0.1:8080`, run `doctor` again without `--offline`, and sign in from Bulwark (see [`docs/compat/bulwark.md`](docs/compat/bulwark.md) for the single-origin Docker recipe).
 
@@ -74,8 +76,6 @@ Environment only (the unit reads `/etc/postmark2jmap.env`, mode 600). See [`depl
 | Variable | Meaning |
 |---|---|
 | `P2J_PUBLIC_URL` | Public `https://` address of this server. **Required** |
-| `P2J_POSTMARK_TOKEN` | Postmark server token used for sending. **Required** |
-| `P2J_INBOUND_AUTH` | `user:password` Postmark uses on the inbound and event hooks. **Required** |
 | `P2J_DATA` | Data directory (default `data`; the unit sets `/var/lib/postmark2jmap`) |
 | `P2J_LISTEN` | Listen address (default `127.0.0.1:8080`) |
 | `P2J_KEY_FILE` | Key for encrypting stored integration tokens (the unit passes it as a systemd credential; create with `keygen <path>`) |

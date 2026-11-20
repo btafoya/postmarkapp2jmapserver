@@ -177,8 +177,9 @@ async fn run() -> store::Result<()> {
             println!("{}", store.create_token(acct)?);
         }
         (None | Some("serve"), _) => {
-            // ponytail: one Postmark server token for all sending; per-domain tokens are not built (stage 3.4 "Not built").
-            let pm = outbound::Postmark::new(&env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| "https://api.postmarkapp.com".into()), &var("P2J_POSTMARK_TOKEN")?);
+            // Postmark is set up from the web UI: each domain sends with its own server token, read from the vault when it sends.
+            let vault = secrets::Vault::from_env()?;
+            let pm = outbound::Postmark::new(&env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| "https://api.postmarkapp.com".into()), vault.clone());
             let notify = Arc::new(tokio::sync::Notify::new());
             tokio::spawn({
                 let (store, notify) = (store.clone(), notify.clone());
@@ -210,11 +211,10 @@ async fn run() -> store::Result<()> {
             let integrations = wizard::Integrations {
                 cf_base: env::var("P2J_CLOUDFLARE_URL").unwrap_or_else(|_| cloudflare::DEFAULT_BASE.into()),
                 pm_base: env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| pm_admin::DEFAULT_BASE.into()),
-                hook_auth: var("P2J_INBOUND_AUTH")?,
             };
             tokio::spawn(push::run(store.clone(), push::Pusher::new()));
             tokio::spawn(reminders::run(store.clone()));
-            let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify).with_vault(secrets::Vault::from_env()?);
+            let j = jmap::Jmap::new(store.clone(), &var("P2J_PUBLIC_URL")?, notify).with_vault(vault.clone());
             let mut j = j;
             if let Ok(mb) = env::var("P2J_MAX_UPLOAD_MB") {
                 j.max_upload = (mb.parse::<usize>().map_err(|_| "P2J_MAX_UPLOAD_MB must be a whole number")?).clamp(1, 100) << 20; // uploads are held in memory while they arrive, so there is a ceiling
@@ -233,7 +233,7 @@ async fn run() -> store::Result<()> {
                     }
                 }
             });
-            let app = webhook::router(webhook::Hooks { store: store.clone(), inbound_auth: var("P2J_INBOUND_AUTH")?.into() })
+            let app = webhook::router(webhook::Hooks { store: store.clone(), vault })
                 .merge(jmap::router(j.clone()))
                 .merge(ui::router(j.clone()))
                 .merge(oauth::router(oauth::Oauth::load(j)?));
@@ -244,7 +244,7 @@ async fn run() -> store::Result<()> {
             notify_ready();
             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | uninstall [--dry-run] [--yes] [--purge [--backup|--no-backup]] | upgrade [--dry-run] [--yes] [--no-backup] [--from FILE] | init --domain D --admin EMAIL [--show-secret] | doctor [--offline] [--root DIR] | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--postmark-token-file FILE] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | uninstall [--dry-run] [--yes] [--purge [--backup|--no-backup]] | upgrade [--dry-run] [--yes] [--no-backup] [--from FILE] | init [--username NAME] | doctor [--offline] [--root DIR] | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }

@@ -10,6 +10,7 @@
     {% for s in steps %}<li class="list-group-item d-flex justify-content-between align-items-start"><div class="ms-2 me-auto"><div class="fw-semibold">{{ s.step }}</div><div class="small text-body-secondary text-break">{{ s.message }}</div></div><span class="badge text-bg-{{ s.badge }}">{{ s.label }}</span></li>{% endfor %}
   </ol>{% endif %}
   {% if ctx.is_super %}
+  {% if !missing_tokens.is_empty() %}<div class="alert alert-warning" role="alert">Setup needs {% for t in missing_tokens %}{% if !loop.first %} and {% endif %}the {{ t }}{% endfor %}: add {% if missing_tokens.len() == 1 %}it{% else %}them{% endif %} under <a href="/ui/integrations">Integrations</a> first.</div>{% endif %}
   <div class="d-flex flex-wrap gap-2 align-items-center">
     <form method="post" action="/ui/domains/{{ id }}/setup/run"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-primary">{% if steps.is_empty() %}Run setup{% else %}Run again{% endif %}</button></form>
     <a class="btn btn-outline-secondary" href="/ui/domains/{{ id }}/drift">Check for drift</a>

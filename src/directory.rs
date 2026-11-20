@@ -9,6 +9,11 @@ pub fn split_email(e: &str) -> Option<(&str, &str)> {
     (plain(l) && plain(d) && valid_domain(d)).then_some((l, d))
 }
 
+/// The login of a console (web-UI-only) administrator: lowercase, 3 to 32 of a-z 0-9 . _ -, so never an address.
+pub fn valid_username(u: &str) -> bool {
+    (3..=32).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
 pub fn valid_domain(d: &str) -> bool {
     d.contains('.') && d.split('.').all(|p| !p.is_empty() && p.len() <= 63 && !p.starts_with('-') && !p.ends_with('-') && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
@@ -209,6 +214,9 @@ impl Store {
     pub fn sendable(&self, acct: u32) -> Result<Vec<String>> {
         self.read(|c| {
             let own: String = c.query_row("SELECT email FROM accounts WHERE id=?", [acct], |r| r.get(0))?;
+            if !own.contains('@') {
+                return Ok(vec![]); // a console account has no address to send as
+            }
             let mut s = c.prepare("SELECT address, targets FROM aliases WHERE address NOT LIKE '*@%' ORDER BY address")?;
             let rows: Vec<(String, String)> = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
             let mut out = vec![own];

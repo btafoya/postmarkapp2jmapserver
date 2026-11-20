@@ -522,10 +522,11 @@ pub fn submission_set(s: &Store, acct: u32, args: &Value) -> M {
 
 // ---- Postmark client and worker ----
 
+/// Sends through Postmark with the server token of the From address's domain, read from the vault at send time.
 pub struct Postmark {
     pub http: reqwest::Client,
     pub base: String,
-    pub token: String,
+    pub vault: crate::secrets::Vault,
 }
 
 pub enum Outcome {
@@ -535,13 +536,13 @@ pub enum Outcome {
 }
 
 impl Postmark {
-    pub fn new(base: &str, token: &str) -> Postmark {
+    pub fn new(base: &str, vault: crate::secrets::Vault) -> Postmark {
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().expect("http client");
-        Postmark { http, base: base.trim_end_matches('/').into(), token: token.into() }
+        Postmark { http, base: base.trim_end_matches('/').into(), vault }
     }
 
-    pub async fn send(&self, payload: &Value) -> Outcome {
-        let res = self.http.post(format!("{}/email", self.base)).header("X-Postmark-Server-Token", &self.token).header("Accept", "application/json").json(payload).send().await;
+    async fn send(&self, token: &str, payload: &Value) -> Outcome {
+        let res = self.http.post(format!("{}/email", self.base)).header("X-Postmark-Server-Token", token).header("Accept", "application/json").json(payload).send().await;
         let res = match res {
             Ok(r) => r,
             Err(e) => return Outcome::Retry(format!("network: {e}")),
@@ -586,8 +587,8 @@ pub async fn send_due(s: &std::sync::Arc<Store>, pm: &Postmark, now: i64) -> usi
     .unwrap_or_default();
     let n = due.len();
     for d in due {
-        let store = s.clone();
-        let prep = tokio::task::spawn_blocking(move || -> Result<Prepared, String> {
+        let (store, vault) = (s.clone(), pm.vault.clone());
+        let prep = tokio::task::spawn_blocking(move || -> Result<(Prepared, Option<String>), String> {
             // Authority is re-checked at send time: the account may have been disabled, or the alias removed, since queueing.
             if !store.account_row(d.acct).map_err(|e| e.to_string())?.is_some_and(|r| r.enabled) {
                 return Err("the account is disabled".to_string());
@@ -607,12 +608,21 @@ pub async fn send_due(s: &std::sync::Arc<Store>, pm: &Postmark, now: i64) -> usi
                 let h = prepared.payload["Headers"].as_array().cloned().unwrap_or_default();
                 prepared.payload["Headers"] = json!(h.into_iter().chain([json!({"Name": "Sender", "Value": sender})]).collect::<Vec<_>>());
             }
-            Ok(prepared)
+            // The From domain's own Postmark server. None until setup has created it and verified the domain.
+            let domain = d.from.rsplit_once('@').map_or("", |(_, d)| d).to_lowercase();
+            let token = if crate::wizard::sending_blocked(&store, &domain) { None } else { vault.get(&store, &crate::wizard::server_token_name(&domain)).ok().flatten() };
+            Ok((prepared, token))
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
         let outcome = match prep {
-            Ok(p) => pm.send(&p.payload).await,
+            Ok((p, Some(token))) => pm.send(&token, &p.payload).await,
+            Ok((_, None)) => {
+                // Not an attempt and not a failure: it goes out on its own once the domain is set up.
+                let (store, sid, acct) = (s.clone(), d.id, d.acct);
+                let _ = tokio::task::spawn_blocking(move || store.read(|c| Ok(c.execute("UPDATE submissions SET next_try=?, error='this domain is not set up for sending yet' WHERE account_id=? AND id=?", params![now + 60, acct, sid as i64])?))).await;
+                continue;
+            }
             Err(m) => Outcome::Failed(m),
         };
         let store = s.clone();
@@ -689,10 +699,14 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// Apply a Postmark Delivery/Bounce/SpamComplaint event to the submission it belongs to. Unknown messages are ignored.
-pub fn on_event(s: &Store, ev: &Value) -> StoreResult<()> {
+/// `domain` is the one the hook authenticated as: it may only report on mail sent from that domain.
+pub fn on_event(s: &Store, domain: &str, ev: &Value) -> StoreResult<()> {
     let (Some(kind), Some(mid)) = (ev["RecordType"].as_str(), ev["MessageID"].as_str()) else { return Ok(()) };
-    let found: Option<(u32, u64)> = s.read(|c| Ok(c.query_row("SELECT account_id, id FROM submissions WHERE pm_message_id=?", [mid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))).optional()?))?;
-    let Some((acct, sid)) = found else { return Ok(()) };
+    let found: Option<(u32, u64, String)> = s.read(|c| Ok(c.query_row("SELECT account_id, id, from_email FROM submissions WHERE pm_message_id=?", [mid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))).optional()?))?;
+    let Some((acct, sid, from)) = found else { return Ok(()) };
+    if !from.to_lowercase().ends_with(&format!("@{domain}")) {
+        return Ok(()); // another domain's message: ignored, as an unknown one is
+    }
     let rcpt = ev["Recipient"].as_str().or(ev["Email"].as_str()).unwrap_or("").to_lowercase();
     let (reply, delivered) = match kind {
         "Delivery" => ("250 2.0.0 delivered".to_string(), "yes"),
@@ -773,8 +787,15 @@ mod tests {
 
     fn event(app: &Router, auth: &str, ev: Value) -> impl std::future::Future<Output = StatusCode> {
         let app = app.clone();
-        let auth = B64.encode(auth);
+        let auth = B64.encode(auth.replacen("pm:", "example.com:", 1)); // "pm:" stands for the sending domain
         async move { http(&app, Request::post("/hooks/events").header("authorization", format!("Basic {auth}")).body(Body::from(ev.to_string())).unwrap()).await.0 }
+    }
+
+    /// A sender whose domain example.com has the server token "srv-token".
+    fn client(store: &Store, base: &str) -> Postmark {
+        let vault = crate::secrets::Vault::for_tests();
+        vault.put(store, &crate::wizard::server_token_name("example.com"), "srv-token").unwrap();
+        Postmark::new(base, vault)
     }
 
     #[tokio::test]
@@ -785,7 +806,7 @@ mod tests {
         let tok = store.create_token(a).unwrap();
         let acc = crate::jmap::account_id(a);
         let [drafts, sent, inbox] = ["drafts", "sent", "inbox"].map(|r| store.mailbox_by_role(a, r).unwrap().unwrap().id);
-        let app = crate::webhook::router(crate::webhook::Hooks { store: store.clone(), inbound_auth: "pm:secret".into() })
+        let app = crate::webhook::router(crate::webhook::Hooks::test(&store))
             .merge(crate::jmap::router(crate::jmap::Jmap::new(store.clone(), "https://mail.test", Default::default())));
 
         let mock = Arc::new(Mock::default());
@@ -793,7 +814,7 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let mock_app = Router::new().route("/email", post(mock_send)).with_state(mock.clone());
         tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
-        let pm = Postmark::new(&format!("http://127.0.0.1:{port}/"), "srv-token");
+        let pm = client(&store, &format!("http://127.0.0.1:{port}/"));
 
         // an uploaded attachment, then draft + submission in one request using "#d1" and onSuccessUpdateEmail
         let up = http(&app, Request::post(format!("/jmap/upload/{acc}")).header("authorization", format!("Bearer {tok}")).header("content-type", "application/pdf").body(Body::from("hi")).unwrap()).await.1;
@@ -947,14 +968,14 @@ mod tests {
         let (bt, at, et) = (store.create_token(bob).unwrap(), store.create_token(ann).unwrap(), store.create_token(eve).unwrap());
         store.set_alias("sales@example.com", &["bob@example.com".to_string()]).unwrap();
         let b = crate::jmap::account_id(bob);
-        let app = crate::webhook::router(crate::webhook::Hooks { store: store.clone(), inbound_auth: "pm:secret".into() })
+        let app = crate::webhook::router(crate::webhook::Hooks::test(&store))
             .merge(crate::jmap::router(crate::jmap::Jmap::new(store.clone(), "https://mail.test", Default::default())));
         let mock = Arc::new(Mock::default());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let mock_app = Router::new().route("/email", post(mock_send)).with_state(mock.clone());
         tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
-        let pm = Postmark::new(&format!("http://127.0.0.1:{port}/"), "srv-token");
+        let pm = client(&store, &format!("http://127.0.0.1:{port}/"));
         let sent_count = || mock.seen.lock().unwrap().len();
 
         let ann_pid = rpc(&app, &bt, json!([["Principal/query", {"accountId": b, "filter": {"email": "ann@example.com"}}, "q"]])).await[0][1]["ids"][0].as_str().unwrap().to_string();
@@ -1074,6 +1095,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_domain_sends_with_its_own_token_and_a_domain_not_set_up_waits() {
+        use crate::wizard::{Report, Status, StepReport};
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(dir.path()).unwrap());
+        let (bob, amy) = (s.create_account("bob@example.com").unwrap(), s.create_account("amy@x.org").unwrap());
+        let mock = Arc::new(Mock::default());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}/", l.local_addr().unwrap().port());
+        let mock_app = Router::new().route("/email", post(mock_send)).with_state(mock.clone());
+        tokio::spawn(async move { axum::serve(l, mock_app).await.unwrap() });
+        let vault = crate::secrets::Vault::for_tests();
+        let pm = Postmark::new(&base, vault.clone());
+        let queue = |acct: u32, from: &str| {
+            let drafts = s.mailbox_by_role(acct, "drafts").unwrap().unwrap().id;
+            let d = json!({"mailboxIds": {id('m', drafts): true}, "from": [{"email": from}], "to": [{"email": "z@y.org"}], "subject": "s", "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "t"}}});
+            let eid = create_draft(&s, acct, &d).unwrap()["id"].as_str().unwrap().to_string();
+            let sub = create_submission(&s, acct, &json!({"identityId": crate::directory::identity_id(from), "emailId": eid}), None).unwrap().0;
+            parse_id('s', sub["id"].as_str().unwrap()).unwrap() as i64
+        };
+        let state = |acct: u32, sid: i64| -> (String, i64, Option<String>) { s.read(|c| Ok(c.query_row("SELECT status, attempts, error FROM submissions WHERE account_id=? AND id=?", params![acct, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)).unwrap() };
+        let (sb, sa) = (queue(bob, "bob@example.com"), queue(amy, "amy@x.org"));
+
+        // only example.com has a server so far: it sends with its token; x.org waits, without an attempt or a failure
+        vault.put(&s, &crate::wizard::server_token_name("example.com"), "tok-example").unwrap();
+        assert_eq!(send_due(&s, &pm, now()).await, 2);
+        assert_eq!(mock.seen.lock().unwrap().iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["tok-example"]);
+        assert_eq!(state(bob, sb).0, "sent");
+        // a delivery event counts only from the hook of the domain the mail was sent from
+        let delivery = || -> String { s.read(|c| Ok(c.query_row("SELECT delivery FROM submissions WHERE account_id=? AND id=?", params![bob, sb], |r| r.get(0))?)).unwrap() };
+        let ev = json!({"RecordType": "Delivery", "MessageID": "pm-1", "Recipient": "z@y.org"});
+        on_event(&s, "x.org", &ev).unwrap();
+        assert!(!delivery().contains("\"yes\""), "another domain's hook changed it: {}", delivery());
+        on_event(&s, "example.com", &ev).unwrap();
+        assert!(delivery().contains("\"yes\""), "{}", delivery());
+        let w = state(amy, sa);
+        assert_eq!((w.0.as_str(), w.1, w.2.as_deref()), ("pending", 0, Some("this domain is not set up for sending yet")));
+        assert_eq!(send_due(&s, &pm, now()).await, 0, "backing off, not spinning");
+
+        // the server exists but setup has not verified DKIM and Return-Path: still waiting
+        vault.put(&s, &crate::wizard::server_token_name("x.org"), "tok-x").unwrap();
+        let step = |status| StepReport { step: "s".into(), status, message: String::new() };
+        let report = Report { at: 0, steps: (0..6).map(|i| step(if i < 5 { Status::Done } else { Status::Waiting })).collect() };
+        let xid = s.domain_id("x.org").unwrap().unwrap();
+        s.read(|c| Ok(c.execute("UPDATE domains SET setup=? WHERE id=?", params![serde_json::to_string(&report).unwrap(), xid])?)).unwrap();
+        assert_eq!(send_due(&s, &pm, now() + 61).await, 1);
+        assert_eq!((state(amy, sa).0.as_str(), mock.seen.lock().unwrap().len()), ("pending", 1));
+
+        // verified: it goes out with its own token
+        let report = Report { at: 0, steps: (0..6).map(|_| step(Status::Done)).collect() };
+        s.read(|c| Ok(c.execute("UPDATE domains SET setup=? WHERE id=?", params![serde_json::to_string(&report).unwrap(), xid])?)).unwrap();
+        assert_eq!(send_due(&s, &pm, now() + 122).await, 1);
+        assert_eq!(mock.seen.lock().unwrap().last().unwrap().0, "tok-x");
+        assert_eq!(state(amy, sa).0, "sent");
+    }
+
+    #[tokio::test]
     async fn queued_mail_is_not_sent_once_authority_is_lost() {
         let dir = tempfile::tempdir().unwrap();
         let s = Arc::new(Store::open(dir.path()).unwrap());
@@ -1088,7 +1165,7 @@ mod tests {
         };
         let state = |sid: i64| -> (String, i64) { s.read(|c| Ok(c.query_row("SELECT status, attempts FROM submissions WHERE id=?", [sid], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap() };
         // Nothing listens here: if the worker tried to send, the submission would stay pending and retry.
-        let pm = Postmark::new("http://127.0.0.1:9", "t");
+        let pm = client(&s, "http://127.0.0.1:9");
 
         let (by_alias, by_account, control) = (queue("sales@example.com"), queue("bob@example.com"), queue("bob@example.com"));
         s.delete_alias("sales@example.com").unwrap(); // the alias is withdrawn after queueing

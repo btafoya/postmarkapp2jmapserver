@@ -210,7 +210,16 @@ fn scope_allows(scope: &str, need: Need) -> bool {
 }
 
 /// Account for an `Authorization` header: Bearer (api or OAuth access token) or Basic (email and password).
+/// A console account (username login, web UI only) is refused here, so no token or password of it reaches JMAP or userinfo.
 pub fn authenticate_header(store: &Store, lim: &Limiter, header: Option<&str>, need: Need) -> std::result::Result<u32, AuthFail> {
+    let acct = authenticate_credentials(store, lim, header, need)?;
+    if store.is_console(acct).map_err(|_| AuthFail::Internal)? {
+        return Err(AuthFail::No);
+    }
+    Ok(acct)
+}
+
+fn authenticate_credentials(store: &Store, lim: &Limiter, header: Option<&str>, need: Need) -> std::result::Result<u32, AuthFail> {
     let (scheme, cred) = header.and_then(|h| h.split_once(' ')).ok_or(AuthFail::No)?;
     let cred = cred.trim();
     if scheme.eq_ignore_ascii_case("bearer") {
@@ -340,5 +349,33 @@ mod tests {
         }
         s.set_enabled("ann@example.com", true).unwrap();
         assert_eq!(authenticate_header(&s, &Limiter::default(), Some(&basic), Need::Jmap), Ok(a));
+    }
+
+    #[test]
+    fn a_console_account_signs_in_with_its_username_but_reaches_no_mail_or_jmap_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let c = s.create_console_admin("Root.Admin").unwrap();
+        s.set_password("root.admin", "correct horse").unwrap();
+        assert!(s.is_console(c).unwrap() && !s.is_console(s.create_account("ann@example.com").unwrap()).unwrap());
+        // the web UI sign-in works (that is what the account is for) ...
+        assert_eq!(login(&s, &Limiter::default(), "root.admin", "correct horse").unwrap(), Login::Ok(c));
+        // ... but no credential of it is accepted where mail or JMAP is reached
+        let lim = Limiter::default();
+        let basic = format!("Basic {}", B64.encode("root.admin:correct horse"));
+        let api = s.create_token(c).unwrap();
+        let oauth = s.issue_token(c, "access", 3600, Some("c"), Some("mail openid")).unwrap();
+        for h in [basic, format!("Bearer {api}"), format!("Bearer {oauth}")] {
+            for need in [Need::Jmap, Need::Userinfo] {
+                assert_eq!(authenticate_header(&s, &lim, Some(&h), need), Err(AuthFail::No), "{h}");
+            }
+        }
+        // nothing to send as, and a username cannot be made into a mailbox by the address commands
+        assert!(s.sendable(c).unwrap().is_empty());
+        assert!(s.create_account("root2").is_err());
+        for bad in ["ab", "has space", "a@b.org", "", "UPPER only?"] {
+            assert!(s.create_console_admin(bad).is_err(), "{bad:?}");
+        }
+        assert!(s.create_console_admin("root.admin").is_err(), "unique");
     }
 }

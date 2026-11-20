@@ -1,4 +1,4 @@
-use crate::{mail, store::Store};
+use crate::{mail, secrets::Vault, store::Store};
 use axum::{Router, body::Bytes, extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -7,8 +7,20 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Hooks {
     pub store: Arc<Store>,
-    /// "user:pass" Postmark sends as HTTP Basic (embedded in the hook URL).
-    pub inbound_auth: Arc<str>,
+    /// Holds each domain's hook secret (`pm_hook_secret/<domain>`).
+    pub vault: Vault,
+}
+
+#[cfg(test)]
+impl Hooks {
+    /// Secret "secret" for example.com and x.org, with a fixed test key.
+    pub(crate) fn test(store: &Arc<Store>) -> Hooks {
+        let vault = Vault::for_tests();
+        for d in ["example.com", "x.org"] {
+            vault.put(store, &crate::wizard::hook_secret_name(d), "secret").unwrap();
+        }
+        Hooks { store: store.clone(), vault }
+    }
 }
 
 #[derive(Deserialize)]
@@ -40,11 +52,24 @@ async fn health(State(h): State<Hooks>) -> (StatusCode, &'static str) {
     if ok { (StatusCode::OK, "ok") } else { (StatusCode::SERVICE_UNAVAILABLE, "unavailable") }
 }
 
-fn authorized(headers: &HeaderMap, want: &str) -> bool {
-    let want = format!("Basic {}", STANDARD.encode(want));
-    let got = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
-    // Constant-time compare.
-    got.len() == want.len() && got.bytes().zip(want.bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0
+/// The domain a hook call is for: Basic user = the domain, password = that domain's secret from the vault.
+/// None for a wrong password, an unknown domain or a missing key; those cost the same work.
+async fn authorize(h: &Hooks, headers: &HeaderMap) -> Option<String> {
+    let got = headers.get("authorization")?.to_str().ok()?.strip_prefix("Basic ")?;
+    let raw = String::from_utf8(STANDARD.decode(got.trim()).ok()?).ok()?;
+    let (user, pass) = raw.split_once(':')?;
+    let (user, pass) = (user.to_lowercase(), pass.to_string());
+    let (store, vault) = (h.store.clone(), h.vault.clone());
+    tokio::task::spawn_blocking(move || {
+        let want = vault.get(&store, &crate::wizard::hook_secret_name(&user)).ok().flatten();
+        let w = want.as_deref().unwrap_or("-");
+        // Constant-time compare.
+        let same = pass.len() == w.len() && pass.bytes().zip(w.bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0;
+        (same && want.is_some()).then_some(user)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// user+tag@domain delivers to user@domain.
@@ -58,12 +83,10 @@ fn base_address(addr: &str) -> String {
 
 /// Postmark Delivery, Bounce and SpamComplaint webhooks: update submission delivery status.
 async fn events(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> StatusCode {
-    if !authorized(&headers, &h.inbound_auth) {
-        return StatusCode::UNAUTHORIZED;
-    }
+    let Some(domain) = authorize(&h, &headers).await else { return StatusCode::UNAUTHORIZED };
     let Ok(ev) = serde_json::from_slice::<serde_json::Value>(&body) else { return StatusCode::BAD_REQUEST };
     let store = h.store.clone();
-    match tokio::task::spawn_blocking(move || crate::outbound::on_event(&store, &ev)).await {
+    match tokio::task::spawn_blocking(move || crate::outbound::on_event(&store, &domain, &ev)).await {
         Ok(Ok(())) => StatusCode::OK,
         other => {
             tracing::error!("event failed: {:?}", other.map(|r| r.map_err(|e| e.to_string())));
@@ -73,15 +96,17 @@ async fn events(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Stat
 }
 
 async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> StatusCode {
-    if !authorized(&headers, &h.inbound_auth) {
-        return StatusCode::UNAUTHORIZED;
-    }
+    let Some(domain) = authorize(&h, &headers).await else { return StatusCode::UNAUTHORIZED };
     let Ok(p) = serde_json::from_slice::<Inbound>(&body) else { return StatusCode::BAD_REQUEST };
     let Some(raw) = p.raw_email else {
         tracing::error!("inbound payload has no RawEmail: enable RawEmailEnabled on the Postmark server");
         return StatusCode::INTERNAL_SERVER_ERROR;
     };
     let rcpt = base_address(&p.original_recipient);
+    // This domain's secret only delivers to this domain: a leaked one cannot inject mail into another.
+    if !rcpt.ends_with(&format!("@{domain}")) {
+        return StatusCode::FORBIDDEN; // permanent: Postmark stops retrying
+    }
     // A sender can add its own X-Spam-Score; take the highest so a forged low value never beats Postmark's.
     let spam = p
         .headers
@@ -179,7 +204,8 @@ mod tests {
     async fn post(app: &Router, auth: Option<&str>, body: String) -> StatusCode {
         let mut r = Request::post("/hooks/inbound");
         if let Some(a) = auth {
-            r = r.header("authorization", format!("Basic {}", STANDARD.encode(a)));
+            // "pm:" stands for the domain these tests deliver to
+            r = r.header("authorization", format!("Basic {}", STANDARD.encode(a.replacen("pm:", "example.com:", 1))));
         }
         app.clone().oneshot(r.body(Body::from(body)).unwrap()).await.unwrap().status()
     }
@@ -189,7 +215,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let acct = store.create_account("bob@example.com").unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
 
         assert_eq!(post(&app, None, payload("bob@example.com")).await, StatusCode::UNAUTHORIZED);
         assert_eq!(post(&app, Some("pm:wrong"), payload("bob@example.com")).await, StatusCode::UNAUTHORIZED);
@@ -213,11 +239,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_domains_secret_works_for_that_domain_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (bob, amy) = (store.create_account("bob@example.com").unwrap(), store.create_account("amy@x.org").unwrap());
+        let h = Hooks::test(&store);
+        h.vault.put(&store, &crate::wizard::hook_secret_name("x.org"), "xsecret").unwrap();
+        let app = router(h);
+        let inbox = |a: u32| mail::query_mailbox(&store, a, store.mailbox_by_role(a, "inbox").unwrap().unwrap().id).unwrap().len();
+
+        // wrong password, another domain's password, a domain without a secret: all refused
+        for auth in ["example.com:wrong", "example.com:xsecret", "other.net:secret", "example.com:", ":secret"] {
+            assert_eq!(post(&app, Some(auth), payload("bob@example.com")).await, StatusCode::UNAUTHORIZED, "{auth}");
+        }
+        // a valid secret delivers to its own domain, whatever the case of the user name ...
+        assert_eq!(post(&app, Some("Example.COM:secret"), payload("bob@example.com")).await, StatusCode::OK);
+        // ... and never to another: permanent refusal, nothing stored
+        assert_eq!(post(&app, Some("example.com:secret"), payload("amy@x.org")).await, StatusCode::FORBIDDEN);
+        assert_eq!((inbox(bob), inbox(amy)), (1, 0));
+        assert_eq!(post(&app, Some("x.org:xsecret"), payload("amy@x.org")).await, StatusCode::OK);
+        assert_eq!(inbox(amy), 1);
+    }
+
+    #[tokio::test]
     async fn a_full_disk_gets_a_retryable_error_and_health_reports_it() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let acct = store.create_account("bob@example.com").unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
         let health = || async { app.clone().oneshot(Request::get("/healthz").body(Body::empty()).unwrap()).await.unwrap().status() };
         assert_eq!(health().await, StatusCode::OK);
 
@@ -238,7 +287,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let acct = store.create_account("bob@example.com").unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
         let cal = crate::calendar::calendar_get(&store, acct, &serde_json::json!({"accountId": "x", "ids": null, "properties": ["id"]})).ok().unwrap()["list"][0]["id"].as_str().unwrap().to_string();
         let event = serde_json::json!({"uid": "evt-1", "title": "Review", "start": "2026-06-01T10:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H", "sequence": 0,
             "participants": {"o": {"email": "bob@example.com", "roles": {"owner": true}}, "a": {"name": "Ann", "email": "ann@example.org"}}});
@@ -294,7 +343,7 @@ mod tests {
         let acct = store.create_account("bob@example.com").unwrap();
         let cat = store.create_account("cat@example.com").unwrap();
         store.set_alias("team@example.com", &["bob@example.com".into(), "cat@example.com".into()]).unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
         let count = |a: u32| {
             let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
             mail::query_mailbox(&store, a, inbox).unwrap().len()
@@ -347,7 +396,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let acct = store.create_account("bob@example.com").unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
         let count = |role: &str| match store.mailbox_by_role(acct, role).unwrap() {
             Some(m) => mail::query_mailbox(&store, acct, m.id).unwrap().len(),
             None => 0,
@@ -393,7 +442,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let acct = store.create_account("bob@example.com").unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
         let in_box = |name: &str| {
             let m = store.mailboxes(acct).unwrap().into_iter().find(|m| m.name == name);
             m.map(|m| mail::query_mailbox(&store, acct, m.id).unwrap()).unwrap_or_default()
@@ -454,7 +503,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let acct = store.create_account("bob@example.com").unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
         let inbox = || {
             let m = store.mailbox_by_role(acct, "inbox").unwrap().unwrap();
             mail::query_mailbox(&store, acct, m.id).unwrap().len()
@@ -537,7 +586,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
         let acct = store.create_account("bob@example.com").unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
         let vac = |patch: serde_json::Value| crate::jmap_sieve::vacation_set(&store, acct, &serde_json::json!({"accountId": "a1", "update": {"singleton": patch}})).ok().unwrap();
         let queued = || store.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM submissions WHERE account_id=?", [acct], |r| r.get::<_, i64>(0))?)).unwrap();
         let in_box = |name: &str| {
@@ -598,7 +647,7 @@ mod tests {
         let [ann, bob, cat] = ["ann", "bob", "cat"].map(|n| store.create_account(&format!("{n}@example.com")).unwrap());
         store.set_alias("team@example.com", &["ann@example.com".into(), "bob@example.com".into()]).unwrap();
         store.set_alias("*@example.com", &["cat@example.com".into()]).unwrap();
-        let app = router(Hooks { store: store.clone(), inbound_auth: "pm:secret".into() });
+        let app = router(Hooks::test(&store));
         let count = |a: u32| {
             let inbox = store.mailbox_by_role(a, "inbox").unwrap().unwrap().id;
             mail::query_mailbox(&store, a, inbox).unwrap().len()

@@ -12,7 +12,7 @@ Group=postmark2jmap
 StateDirectory=postmark2jmap
 StateDirectoryMode=0700
 Environment=P2J_DATA=/var/lib/postmark2jmap P2J_LISTEN=127.0.0.1:8080
-# P2J_PUBLIC_URL, P2J_POSTMARK_TOKEN, P2J_INBOUND_AUTH ... (see postmark2jmap.env.example); mode 600, root-owned.
+# P2J_PUBLIC_URL and the optional settings (see postmark2jmap.env.example); mode 600, root-owned. No Postmark or Cloudflare values: those are set in the web UI.
 EnvironmentFile=/etc/postmark2jmap.env
 # Create the key once with `postmark2jmap keygen /etc/postmark2jmap.key`; it is read through a systemd credential.
 LoadCredential=p2j-key:/etc/postmark2jmap.key

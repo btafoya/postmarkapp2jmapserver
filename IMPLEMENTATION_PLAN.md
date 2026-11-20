@@ -65,7 +65,7 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 ## Stage 3.4: Secrets, Cloudflare, Postmark automation
 **Goal**: encrypted secrets store (Postmark Account token, Cloudflare token), Cloudflare DNS client, Postmark Account/Server API client, the add-domain wizard (idempotent, resumable, existing-MX stop), reconcile/drift view.
 **Status**: Complete (slices below)
-**Not built**: per-domain Postmark server tokens for sending (`P2J_POSTMARK_TOKEN` is still global), bounces/suppressions and inbound-error retry UI, GDPR removal, quota.
+**Not built**: bounces/suppressions and inbound-error retry UI, GDPR removal, quota. (Per-domain server tokens for sending, per-domain hook secrets and the env-free install were built afterwards: see `DESIGN-ui-managed-postmark.md`. `P2J_POSTMARK_TOKEN` and `P2J_INBOUND_AUTH` no longer exist.)
 
 ## Stage 3.5: Spam, quarantine, Sieve
 **Goal**: per-domain spam thresholds and Quarantine mailbox, Sieve scripts (editor, validate, activate, run at delivery), JMAP Sieve.
@@ -258,3 +258,9 @@ Deviations from DESIGN.md (ponytail): one connection behind a mutex; blobs as co
 - Existing installs (hand-copied unit with `DynamicUser`) are not migrated: `install` sees the differing unit, leaves it, and prints the one-time steps (stop, `chown -R` the state directory, replace the unit). A `migrate` step is deliberately not planned.
 - `install` copies `current_exe`; a debug build or a binary under `/home` works but `doctor` warns that the path is not under `/usr`.
 - Not planned: Caddy snippet, package installation, firewall changes, a TOML config (still environment only), packaging as .deb/.rpm.
+
+## Stage 8: Postmark and Cloudflare managed from the web UI
+**Goal**: a fresh install holds no Postmark or Cloudflare setting; everything is entered and created in the UI (design: `DESIGN-ui-managed-postmark.md`).
+**Status**: Complete
+**Built in one pass**: per-domain hook secret (`pm_hook_secret/<domain>`, Basic user = the domain; inbound only for that domain's recipients, events only for that domain's submissions); sending with the From domain's server token, queued with a reason until the domain has one and DKIM/Return-Path are verified; `P2J_POSTMARK_TOKEN`, `P2J_INBOUND_AUTH` and `install --postmark-token-file` removed (`doctor` warns about leftovers); `init` creates a domainless username-only superadmin (`Store::create_console_admin`, refused by JMAP/OAuth userinfo); the domain page names the tokens setup still needs; the sign-in form takes an email or a username.
+**Ceilings**: a domain that never gets set up keeps its queued mail forever (no expiry); an old binary rolled back onto a newer database needs the two removed variables back in its env file (an existing env file keeps them, `install` never rewrites it).

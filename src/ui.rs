@@ -94,6 +94,8 @@ struct DomainPage {
     steps: Vec<StepView>,
     ready: bool,
     inbound_name: String,
+    /// The Integrations tokens that setup needs and that are not entered yet.
+    missing_tokens: Vec<&'static str>,
 }
 
 struct SecretView {
@@ -552,7 +554,8 @@ async fn domain_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) -
             StepView { step: s.step.clone(), message: s.message.clone(), badge, label }
         }).collect();
         let inbound_name = crate::wizard::inbound_name(&j.store, id)?;
-        render(DomainPage { ctx: a.ctx(), id, name, accounts, aliases, steps, ready: report.is_some_and(|r| r.ready()), inbound_name })
+        let missing_tokens = SECRET_INFO.iter().filter(|(n, ..)| !crate::secrets::is_set(&j.store, n).unwrap_or(true)).map(|(_, label, _)| *label).collect();
+        render(DomainPage { ctx: a.ctx(), id, name, accounts, aliases, steps, ready: report.is_some_and(|r| r.ready()), inbound_name, missing_tokens })
     })
     .await
 }
@@ -1429,7 +1432,7 @@ mod tests {
         vault.put(&store, "cloudflare_token", "good-token").unwrap();
         vault.put(&store, "postmark_account_token", pmm::ACCOUNT).unwrap();
         let (cf, pm): (cfm::S, pmm::S) = (Default::default(), Default::default());
-        let cfg = crate::wizard::Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await, hook_auth: "pm:secret".into() };
+        let cfg = crate::wizard::Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await };
         let j = Jmap::new(store.clone(), ORIGIN, Default::default()).with_vault(vault).with_integrations(cfg);
         let e = Env { app: router(j.clone()).merge(crate::jmap::router(j)), store };
         let (root, dan) = (sign_in(&e, "root@example.com", "root-password").await, sign_in(&e, "dan@example.com", "dan-password").await);
@@ -1470,6 +1473,53 @@ mod tests {
         let r = root.post(&e, "/ui/domains/1/setup/inbound-name", &[("name", "in.example.com")]).await;
         assert!(root.follow(&e, &r).await.body.contains("Inbound name saved"));
         assert!(root.get(&e, "/ui/domains/1").await.body.contains("value=\"in.example.com\""));
+    }
+
+    #[tokio::test]
+    async fn a_console_admin_sets_up_tokens_a_domain_its_postmark_server_and_dns_from_the_ui_alone() {
+        use crate::{cloudflare::tests as cfm, pm_admin::tests as pmm};
+        let dir = tempfile::tempdir().unwrap().keep();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        // a fresh install: one administrator by username, no domain, nothing configured
+        store.create_console_admin("root.admin").unwrap();
+        store.set_password("root.admin", "root-password").unwrap();
+        enrol(&store, "root.admin");
+        assert!(store.domains().unwrap().is_empty());
+        let key = dir.join("key");
+        crate::secrets::generate_key_file(&key).unwrap();
+        let vault = crate::secrets::Vault::from_file(&key).unwrap();
+        let (cf, pm): (cfm::S, pmm::S) = (Default::default(), Default::default());
+        let cfg = crate::wizard::Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await };
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default()).with_vault(vault.clone()).with_integrations(cfg);
+        let e = Env { app: router(j.clone()).merge(crate::jmap::router(j)), store };
+        let root = sign_in(&e, "root.admin", "root-password").await;
+
+        // a domain first: its page says which tokens setup still needs, and links to where they go
+        let r = root.post(&e, "/ui/domains", &[("name", "example.com")]).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        let page = root.get(&e, "/ui/domains/1").await.body;
+        assert!(page.contains("Setup needs the Postmark Account API token and the Cloudflare API token") && page.contains("href=\"/ui/integrations\""), "{page}");
+        // the two tokens, in the browser
+        for (name, value) in [("postmark_account_token", pmm::ACCOUNT), ("cloudflare_token", "good-token")] {
+            let r = root.post(&e, "/ui/integrations/secret", &[("name", name), ("value", value), ("action", "set")]).await;
+            assert!(root.follow(&e, &r).await.body.contains("saved."), "{name}");
+        }
+        assert!(!root.get(&e, "/ui/domains/1").await.body.contains("Setup needs"));
+        pm.lock().unwrap().dns_visible = true;
+        pm.lock().unwrap().mx_visible = true;
+        let r = root.post(&e, "/ui/domains/1/setup/run", &[]).await;
+        let page = root.follow(&e, &r).await.body;
+        assert!(page.contains("Setup is complete.") && page.contains(">ready<"), "{page}");
+
+        // the Postmark server exists, its token and this domain's own hook login are in the vault, and the hook URL carries them
+        let hook = vault.get(&e.store, "pm_hook_secret/example.com").unwrap().unwrap();
+        assert_eq!(hook.len(), 32);
+        assert!(vault.get(&e.store, "pm_server_token/example.com").unwrap().is_some());
+        let url = pm.lock().unwrap().servers[0]["InboundHookUrl"].as_str().unwrap().to_string();
+        assert_eq!(url, format!("https://example.com:{hook}@{}/hooks/inbound", ORIGIN.strip_prefix("https://").unwrap()));
+        assert_eq!(cf.lock().unwrap().records.len(), 3);
+        // the administrator has no address: the account page shows nothing to send as
+        assert!(root.get(&e, "/ui/me").await.body.contains("root.admin"));
     }
 
     #[tokio::test]

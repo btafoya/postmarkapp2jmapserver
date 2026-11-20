@@ -10,18 +10,16 @@ use crate::{
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-/// Where the two APIs live and the shared secret Postmark must present to our webhooks.
+/// Where the two APIs live.
 #[derive(Clone)]
 pub struct Integrations {
     pub cf_base: String,
     pub pm_base: String,
-    /// "user:password" for /hooks/inbound and /hooks/events (P2J_INBOUND_AUTH).
-    pub hook_auth: String,
 }
 
 impl Default for Integrations {
     fn default() -> Self {
-        Integrations { cf_base: crate::cloudflare::DEFAULT_BASE.into(), pm_base: crate::pm_admin::DEFAULT_BASE.into(), hook_auth: String::new() }
+        Integrations { cf_base: crate::cloudflare::DEFAULT_BASE.into(), pm_base: crate::pm_admin::DEFAULT_BASE.into() }
     }
 }
 
@@ -139,6 +137,13 @@ pub async fn retry_waiting(env: &Env<'_>) -> Result<usize> {
     Ok(n)
 }
 
+/// A domain whose setup has run but not yet verified DKIM and Return-Path cannot send: Postmark refuses its From.
+/// No report at all (a domain set up by hand) is not blocked.
+pub(crate) fn sending_blocked(store: &Store, domain: &str) -> bool {
+    let Some(r) = store.domain_id(domain).ok().flatten().and_then(|id| last_report(store, id).ok().flatten()) else { return false };
+    r.steps.get(5).is_none_or(|s| s.status != Status::Done)
+}
+
 pub fn last_report(store: &Store, id: u32) -> Result<Option<Report>> {
     let raw: Option<String> = store.read(|c| Ok(c.query_row("SELECT setup FROM domains WHERE id=?", [id], |r| r.get(0))?))?;
     Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
@@ -152,15 +157,30 @@ fn token(env: &Env, name: &str, label: &str) -> std::result::Result<String, Out>
     }
 }
 
-fn server_token_name(domain: &str) -> String {
+pub(crate) fn server_token_name(domain: &str) -> String {
     format!("pm_server_token/{domain}")
 }
 
-/// https://user:pass@host/path/hooks/inbound, built from our public origin and the shared hook secret.
-fn inbound_hook_url(env: &Env) -> std::result::Result<String, Out> {
-    let (user, pass) = env.cfg.hook_auth.split_once(':').filter(|(u, p)| !u.is_empty() && !p.is_empty()).ok_or_else(|| Out::Stop(Status::Blocked, "P2J_INBOUND_AUTH (user:password) is not set.".into()))?;
+/// The domain's webhook password: the hooks accept it only for this domain (user = the domain name).
+pub(crate) fn hook_secret_name(domain: &str) -> String {
+    format!("pm_hook_secret/{domain}")
+}
+
+/// Created once, then reused, so a retried setup does not change the URL Postmark already holds.
+fn hook_secret(env: &Env, domain: &str) -> std::result::Result<String, Out> {
+    let name = hook_secret_name(domain);
+    match env.vault.get(env.store, &name) {
+        Ok(Some(s)) => Ok(s),
+        Ok(None) => crate::store::random_hex(16).and_then(|s| env.vault.put(env.store, &name, &s).map(|_| s)).map_err(|e| Out::Stop(Status::Failed, e.to_string())),
+        Err(e) => Err(Out::Stop(Status::Blocked, e.to_string())),
+    }
+}
+
+/// https://domain:secret@host/path/hooks/inbound, built from our public origin and the domain's hook secret.
+fn inbound_hook_url(env: &Env, domain: &str) -> std::result::Result<String, Out> {
+    let pass = hook_secret(env, domain)?;
     let rest = env.public_base.strip_prefix("https://").ok_or_else(|| Out::Stop(Status::Blocked, "P2J_PUBLIC_URL must be an https:// address for Postmark to reach.".into()))?;
-    Ok(format!("https://{}:{}@{}/hooks/inbound", crate::oauth::pct(user), crate::oauth::pct(pass), rest.trim_end_matches('/')))
+    Ok(format!("https://{}:{}@{}/hooks/inbound", crate::oauth::pct(domain), crate::oauth::pct(&pass), rest.trim_end_matches('/')))
 }
 
 fn events_url(env: &Env) -> String {
@@ -260,7 +280,7 @@ async fn step_domain(env: &Env<'_>, d: &mut Dom) -> Out {
 }
 
 async fn step_inbound(env: &Env<'_>, d: &Dom) -> Out {
-    let (pm, url) = match (account(env).await, inbound_hook_url(env)) {
+    let (pm, url) = match (account(env).await, inbound_hook_url(env, &d.name)) {
         (Ok(p), Ok(u)) => (p, u),
         (Err(o), _) | (_, Err(o)) => return o,
     };
@@ -359,16 +379,20 @@ async fn step_webhooks(env: &Env<'_>, d: &Dom) -> Out {
         Ok(t) => t,
         Err(o) => return o,
     };
-    let Some((user, pass)) = env.cfg.hook_auth.split_once(':') else { return Out::Stop(Status::Blocked, "P2J_INBOUND_AUTH (user:password) is not set.".into()) };
+    let pass = match hook_secret(env, &d.name) {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let user = d.name.as_str();
     let (pm, url) = (Pm::server(&env.cfg.pm_base, &tok), events_url(env));
     match pm.webhooks("outbound").await {
         Ok(list) => match list.iter().find(|w| w.url == url) {
             Some(w) if w.delivery && w.bounce && w.spam_complaint => Out::Done("delivery, bounce and spam-complaint webhook present".into()),
-            Some(w) => match pm.update_webhook(w.id, &url, "outbound", user, pass).await {
+            Some(w) => match pm.update_webhook(w.id, &url, "outbound", user, &pass).await {
                 Ok(_) => Out::Done("webhook triggers corrected".into()),
                 Err(e) => pm_fail(e),
             },
-            None => match pm.create_webhook(&url, "outbound", user, pass).await {
+            None => match pm.create_webhook(&url, "outbound", user, &pass).await {
                 Ok(_) => Out::Done("webhook created".into()),
                 Err(e) => pm_fail(e),
             },
@@ -441,7 +465,7 @@ pub async fn drift(env: &Env<'_>, domain_id: u32) -> Result<Vec<DriftRow>> {
         });
     }
     let srv = pm.get_server(server).await.map_err(|e| e.to_string())?;
-    let hook_ok = inbound_hook_url(env).is_ok_and(|u| u == srv.inbound_hook_url);
+    let hook_ok = inbound_hook_url(env, &d.name).is_ok_and(|u| u == srv.inbound_hook_url);
     out.push(row("Postmark inbound hook", hook_ok, if hook_ok { "points at this server" } else { "differs from this server's address" }));
     out.push(row("Postmark raw email and spam threshold", srv.raw_email && srv.spam_threshold == NEVER_BLOCK_SPAM, &format!("raw email {}, threshold {}", srv.raw_email, srv.spam_threshold)));
     out.push(row("Postmark inbound domain", srv.inbound_domain == d.inbound_name, &srv.inbound_domain));
@@ -478,7 +502,7 @@ mod tests {
         crate::secrets::generate_key_file(&key).unwrap();
         let vault = Vault::from_file(&key).unwrap();
         let (cf, pm): (cfm::S, pmm::S) = (Default::default(), Default::default());
-        let cfg = Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await, hook_auth: "pm:secret".into() };
+        let cfg = Integrations { cf_base: cfm::serve(cf.clone()).await.base.clone(), pm_base: pmm::serve(pm.clone()).await };
         if tokens {
             vault.put(&store, "cloudflare_token", "good-token").unwrap();
             vault.put(&store, "postmark_account_token", pmm::ACCOUNT).unwrap();
@@ -519,7 +543,7 @@ mod tests {
             assert!(cf.records.iter().any(|x| x["type"] == "MX" && x["name"] == "example.com" && x["content"] == "inbound.postmarkapp.com" && x["priority"] == 10));
             assert!(cf.records.iter().any(|x| x["type"] == "TXT" && x["name"] == "20250101pm._domainkey.example.com" && x["content"] == "k=rsa; p=ABC"));
             assert!(cf.records.iter().any(|x| x["type"] == "CNAME" && x["name"] == "pm-bounces.example.com" && x["content"] == "pm.mtasv.net" && x["proxied"] == false));
-            assert_eq!((pm.servers[0]["InboundHookUrl"].as_str(), pm.servers[0]["RawEmailEnabled"].as_bool(), pm.servers[0]["InboundSpamThreshold"].as_u64()), (Some("https://pm:secret@mail.test/hooks/inbound"), Some(true), Some(30)));
+            assert_eq!((pm.servers[0]["InboundHookUrl"].as_str(), pm.servers[0]["RawEmailEnabled"].as_bool(), pm.servers[0]["InboundSpamThreshold"].as_u64()), (Some(format!("https://example.com:{}@mail.test/hooks/inbound", r.vault.get(&r.store, "pm_hook_secret/example.com").unwrap().unwrap()).as_str()), Some(true), Some(30)));
             assert!(pm.webhooks.is_empty() && pm.servers[0]["InboundDomain"] == ""); // not yet: they come after verification
         }
         // the server token is in the vault, not in the clear
