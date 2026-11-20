@@ -363,21 +363,21 @@ pub fn cli(args: &[String]) -> Result<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct Fixture {
-        dir: tempfile::TempDir,
-        host: Host,
+    pub(crate) struct Fixture {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) host: Host,
     }
 
-    fn script(path: &Path, body: &str) {
+    pub(crate) fn script(path: &Path, body: &str) {
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// A temporary root, a pretend binary, and stand-ins for `useradd` (adds the passwd line, logs its arguments) and `systemctl` (logs its arguments).
-    fn fixture() -> Fixture {
+    pub(crate) fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(root.join("etc")).unwrap();
@@ -395,7 +395,7 @@ mod tests {
         true
     }
 
-    fn calls(f: &Fixture) -> Vec<String> {
+    pub(crate) fn calls(f: &Fixture) -> Vec<String> {
         fs::read_to_string(f.dir.path().join("calls.log")).map(|t| t.lines().filter(|l| !l.ends_with("--version")).map(String::from).collect()).unwrap_or_default() // the probe for systemctl is not a change
     }
 

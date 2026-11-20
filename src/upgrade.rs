@@ -124,16 +124,17 @@ fn replace(bin: &Path, new: &Path) -> Result<PathBuf> {
     Ok(prev)
 }
 
-fn backup(u: &Up, bin: &Path, data: &Path) -> Result<PathBuf> {
-    let parent = at(u, "/var/lib/postmark2jmap-backup");
+/// Back the data up into `<root>/var/lib/postmark2jmap-backup/<timestamp>` as the service user (shared with `uninstall --purge`).
+pub(crate) fn backup(root: &Path, chown: bool, free: fn(&Path) -> Option<u64>, runuser: &str, bin: &Path, data: &Path) -> Result<PathBuf> {
+    let parent = root.join("var/lib/postmark2jmap-backup");
     fs::create_dir_all(&parent)?;
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
-    if u.chown {
-        let (uid, gid) = crate::install::service_user_ids(&u.root)?.ok_or("the service user does not exist")?;
+    if chown {
+        let (uid, gid) = crate::install::service_user_ids(root)?.ok_or("the service user does not exist")?;
         std::os::unix::fs::chown(&parent, Some(uid), Some(gid))?;
     }
     let need = dir_size(data);
-    match (u.free)(&parent) {
+    match free(&parent) {
         Some(free) if free < need + need / 10 + (64 << 20) => return Err(format!("not enough free space for a backup: {} MB needed, {} MB free where {} is", (need >> 20) + 64, free >> 20, parent.display()).into()),
         Some(_) => {}
         None => return Err("free disk space for the backup could not be read".into()),
@@ -145,7 +146,7 @@ fn backup(u: &Up, bin: &Path, data: &Path) -> Result<PathBuf> {
     }
     // As the service user: opening the database as root could leave root-owned files beside it.
     let dest_s = dest.to_string_lossy().to_string();
-    let status = Command::new(&u.runuser).args(["-u", SERVICE_USER, "--"]).arg(bin).args(["backup", &dest_s]).env("P2J_DATA", data).output().map_err(|e| format!("{}: {e}", u.runuser))?;
+    let status = Command::new(runuser).args(["-u", SERVICE_USER, "--"]).arg(bin).args(["backup", &dest_s]).env("P2J_DATA", data).output().map_err(|e| format!("{runuser}: {e}"))?;
     if !status.status.success() {
         return Err(format!("the backup failed: {}", String::from_utf8_lossy(&status.stderr).trim()).into());
     }
@@ -202,7 +203,7 @@ pub async fn run(u: &Up, o: &UpOpts, confirm: &dyn Fn() -> bool) -> Result<Outco
 
     let mut backed_up = None;
     if !o.no_backup {
-        match backup(u, &bin, &data) {
+        match backup(&u.root, u.chown, u.free, &u.runuser, &bin, &data) {
             Ok(dest) => {
                 lines.push(format!("done    backup written to {}", dest.display()));
                 backed_up = Some(dest);
