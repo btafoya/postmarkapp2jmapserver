@@ -422,15 +422,13 @@ pub(crate) fn create_submission(s: &Store, acct: u32, o: &Value, delegate: Optio
     let rcpt_override = envelope.map(|e| e["rcptTo"].as_array().map(|a| a.iter().filter_map(|r| r["email"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default());
     let prepared = build_payload(&raw, account_email, rcpt_override).map_err(|(t, d)| json!({"type": t, "description": d}))?;
     let t = now();
-    let new_id = enqueue(s, acct, eid, m.thread_id, account_email, &prepared).map_err(|_| fail("serverFail"))?;
-    if let Some((who, sender)) = delegate {
-        s.read(|c| Ok(c.execute("INSERT INTO submission_senders VALUES (?,?,?,?)", params![acct, new_id as i64, who, sender])?)).map_err(|_| fail("serverFail"))?;
-    }
+    let new_id = enqueue(s, acct, eid, m.thread_id, account_email, &prepared, delegate).map_err(|_| fail("serverFail"))?;
     Ok((json!({"id": id('s', new_id), "undoStatus": "pending", "sendAt": rfc3339(t), "threadId": id('t', m.thread_id)}), eid))
 }
 
 /// Queue a submission row for the send worker.
-fn enqueue(s: &Store, acct: u32, eid: u64, thread_id: u64, from: &str, prepared: &Prepared) -> StoreResult<u64> {
+/// `delegate` is written in the same transaction, so the send worker can never see the message without knowing who really sent it.
+fn enqueue(s: &Store, acct: u32, eid: u64, thread_id: u64, from: &str, prepared: &Prepared, delegate: Option<(u32, &str)>) -> StoreResult<u64> {
     let delivery: Map<String, Value> = prepared.rcpts.iter().map(|r| (r.clone(), json!({"smtpReply": "", "delivered": "queued", "displayed": "unknown"}))).collect();
     let t = now();
     s.txn(|t_| {
@@ -440,6 +438,9 @@ fn enqueue(s: &Store, acct: u32, eid: u64, thread_id: u64, from: &str, prepared:
             params![acct, n as i64, eid as i64, thread_id as i64, from, json!(prepared.rcpts).to_string(), t, t, Value::Object(delivery).to_string()],
         )?;
         t_.change(acct, TY_SUBM, n, Kind::Created);
+        if let Some((who, sender)) = delegate {
+            t_.tx.execute("INSERT INTO submission_senders VALUES (?,?,?,?)", params![acct, n as i64, who, sender])?;
+        }
         Ok(n)
     })
 }
@@ -456,7 +457,7 @@ pub fn queue_many(s: &Store, acct: u32, raw: &[u8], from: &str, to: &[String]) -
     let sent = s.mailbox_by_role(acct, "sent")?.ok_or("no Sent mailbox")?;
     let eid = mail::deliver(s, mail::Delivery { acct, raw, mailbox_ids: vec![sent.id], received_at: now(), spam_score: None, keywords: vec!["$seen".into()], new_mail: false, dedupe: None })?.ok_or("not stored")?;
     let m = mail::email(s, acct, eid)?.ok_or("stored message vanished")?;
-    enqueue(s, acct, eid, m.thread_id, from, &prepared)?;
+    enqueue(s, acct, eid, m.thread_id, from, &prepared, None)?;
     Ok(())
 }
 
@@ -1036,6 +1037,15 @@ mod tests {
         assert_eq!(subjects, vec![json!("Quote"), json!("Own")], "the owner's own message goes; the delegate's, whose right was withdrawn, does not");
         let status: String = store.read(|c| Ok(c.query_row("SELECT status FROM submissions WHERE account_id=? AND id=(SELECT MAX(submission_id) FROM submission_senders)", [bob], |r| r.get(0))?)).unwrap();
         assert_eq!(status, "failed");
+
+        // a delegate whose own account is disabled while the message waits sends nothing either
+        let r = rpc(&app, &bt, json!([["Mailbox/set", {"accountId": b, "update": {drafts.clone(): {"shareWith": {ann_pid.clone(): full.clone()}}}}, "s"]])).await;
+        assert!(r[0][1]["notUpdated"].is_null(), "{}", r[0][1]);
+        let r = rpc(&app, &at, json!([["Email/set", {"accountId": b, "create": {"d": draft(&drafts, "bob@example.com")}}, "d"], ["EmailSubmission/set", {"accountId": b, "create": {"s": {"identityId": ident, "emailId": "#d"}}}, "s"]])).await;
+        assert!(r[1][1]["created"]["s"]["id"].is_string(), "{}", r[1][1]);
+        store.set_enabled("ann@example.com", false).unwrap();
+        send_due(&store, &pm, now() + 10).await;
+        assert_eq!(mock.seen.lock().unwrap().len(), 2, "nothing goes out for a disabled delegate");
     }
 
     #[test]

@@ -73,8 +73,8 @@ pub fn access(c: &Connection, who: u32, owner: u32) -> SR<Option<Access>> {
     }
     let mut st = c.prepare(
         "SELECT s.mailbox_id, s.rights, s.subscribed FROM mailbox_shares s
-           JOIN accounts a ON a.id=s.account_id JOIN mailboxes m ON m.account_id=s.account_id AND m.id=s.mailbox_id
-          WHERE s.account_id=? AND s.grantee=? AND a.enabled=1 AND (s.rights & 1)=1",
+           JOIN accounts a ON a.id=s.account_id JOIN accounts g ON g.id=s.grantee JOIN mailboxes m ON m.account_id=s.account_id AND m.id=s.mailbox_id
+          WHERE s.account_id=? AND s.grantee=? AND a.enabled=1 AND g.enabled=1 AND (s.rights & 1)=1",
     )?;
     let rows: Vec<(i64, u32, bool)> = st.query_map(params![owner, who], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?;
     if rows.is_empty() {
