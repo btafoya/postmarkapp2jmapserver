@@ -30,6 +30,7 @@ mod secrets;
 mod store;
 mod totp;
 mod ui;
+mod upgrade;
 mod webauthn;
 mod webhook;
 mod wizard;
@@ -46,6 +47,9 @@ async fn run() -> store::Result<()> {
     // Installing touches the host, not the mail data: it must not open (and so create) a database.
     if args.first().map(String::as_str) == Some("install") {
         std::process::exit(install::cli(&args[1..])?);
+    }
+    if args.first().map(String::as_str) == Some("upgrade") {
+        std::process::exit(upgrade::cli(&args[1..]).await?);
     }
     if args.first().map(String::as_str) == Some("init") {
         std::process::exit(init::cli(&args[1..])?);
@@ -236,7 +240,7 @@ async fn run() -> store::Result<()> {
             notify_ready();
             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | init --domain D --admin EMAIL [--show-secret] | doctor [--offline] [--root DIR] | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--postmark-token-file FILE] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | upgrade [--dry-run] [--yes] [--no-backup] [--from FILE] | init --domain D --admin EMAIL [--show-secret] | doctor [--offline] [--root DIR] | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--postmark-token-file FILE] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
     }
     Ok(())
 }

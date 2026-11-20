@@ -109,6 +109,16 @@ pub(crate) fn parse_env(text: &str) -> HashMap<String, String> {
 }
 
 /// `Environment=A=1 B=2` lines of a unit, and the credential path of the key.
+/// The settings the service runs with: the unit's `Environment=` lines, then the env file on top (systemd's order).
+pub(crate) fn read_vars(root: &Path) -> HashMap<String, String> {
+    let unit = fs::read_to_string(root.join("etc/systemd/system/postmark2jmap.service")).ok();
+    let mut vars = unit.as_deref().map(parse_unit).unwrap_or_default().0;
+    if let Ok(text) = fs::read_to_string(root.join("etc/postmark2jmap.env")) {
+        vars.extend(parse_env(&text));
+    }
+    vars
+}
+
 pub(crate) fn parse_unit(text: &str) -> (HashMap<String, String>, Option<String>) {
     let mut env = HashMap::new();
     let mut key = None;
@@ -391,7 +401,7 @@ pub async fn cli(args: &[String]) -> crate::store::Result<i32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{install, store::Store};
     use axum::{Router, extract::State, http::{HeaderMap, StatusCode, header}, response::IntoResponse, routing::get};
@@ -404,21 +414,21 @@ mod tests {
     const BODY_SECRET: &str = "SECRET-API-TOKEN-IN-BODY";
 
     #[derive(Default)]
-    struct Mock {
-        hits: AtomicUsize,
-        health: AtomicU16,
-        redirect: AtomicU16, // 0 = redirect to the session as expected, anything else = answer 200
+    pub(crate) struct Mock {
+        pub(crate) hits: AtomicUsize,
+        pub(crate) health: AtomicU16,
+        pub(crate) redirect: AtomicU16, // 0 = redirect to the session as expected, anything else = answer 200
     }
 
-    struct Fx {
-        dir: tempfile::TempDir,
-        root: PathBuf,
-        mock: Arc<Mock>,
-        port: u16,
-        secret: String,
+    pub(crate) struct Fx {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) root: PathBuf,
+        pub(crate) mock: Arc<Mock>,
+        pub(crate) port: u16,
+        pub(crate) secret: String,
     }
 
-    fn script(path: &Path, body: &str) {
+    pub(crate) fn script(path: &Path, body: &str) {
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -439,7 +449,7 @@ mod tests {
     }
 
     /// A staged install made by the installer itself, filled in like an operator would, with a database, a key, mock services and a stand-in systemctl.
-    async fn fixture() -> Fx {
+    pub(crate) async fn fixture() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(root.join("etc")).unwrap();
@@ -477,7 +487,7 @@ mod tests {
     }
 
     impl Fx {
-        fn doctor(&self) -> Doctor {
+        pub(crate) fn doctor(&self) -> Doctor {
             Doctor { root: self.root.clone(), exec: true, systemctl: self.dir.path().join("systemctl").display().to_string(), journalctl: self.dir.path().join("journalctl").display().to_string(), offline: false, public_override: Some(format!("http://127.0.0.1:{}", self.port)) }
         }
         fn env_path(&self) -> PathBuf {

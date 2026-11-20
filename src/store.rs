@@ -52,7 +52,7 @@ struct Change {
     destroyed: Vec<u64>,
 }
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 -- Setup state for the Cloudflare + Postmark wizard; `setup` is the JSON report of the last run.
 CREATE TABLE IF NOT EXISTS domains (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, cf_zone_id TEXT, pm_server_id INTEGER, pm_domain_id INTEGER,
@@ -495,6 +495,21 @@ impl Txn<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// A rollback runs the previous binary on a database the newer one has already opened, so every schema change must be additive.
+    #[test]
+    fn the_schema_only_adds_things_so_an_older_binary_can_still_open_it() {
+        let code: String = SCHEMA.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+        let up = code.to_uppercase();
+        for forbidden in ["DROP ", "ALTER ", "RENAME "] {
+            assert!(!up.contains(forbidden), "the schema must not contain {forbidden:?}");
+        }
+        // every statement is a CREATE ... IF NOT EXISTS (a trigger body ends in `; END`, which is the same statement)
+        for stmt in code.split(';').map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("END")) {
+            let head: String = stmt.chars().take(120).collect::<String>().to_uppercase();
+            assert!(head.starts_with("CREATE ") && head.contains(" IF NOT EXISTS "), "not additive: {stmt:.80}");
+        }
+    }
+
     use super::*;
 
     #[test]
