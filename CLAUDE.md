@@ -14,6 +14,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 ## Git
 - `origin` is the private repo `btafoya/postmarkapp2jmapserver`, branch `main`
 - Commit only after `cargo test` passes; terse bullet messages, author Brian Tafoya, no attribution lines
+- Background security-review findings: verify each against the code first; if valid fix it with a regression test and its own commit, if not say why (several were not exploitable as stated)
 - `docs/` is 27 MB of scraped third-party pages (incl. Stalwart's own `docs/rfc/CLAUDE.md`); keep it in its own commit
 
 ## Environment
@@ -41,6 +42,19 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - Anything that changes a password or disables an account must call `limiter.forget_verified()` and `revoke_sessions`, or cached logins keep working for 60 s
 - Queued mail re-checks the account and sending address at send time (`send_due`)
 
+## Sharing, calendar, recovery
+- Sharing (`sharing.rs`): every method still runs against ONE account; a request for another user's account goes through `sharing::call`, which re-reads rights per request. Rights must hold in EVERY mailbox a message is in; hidden things answer `notFound`, never `forbidden`/`invalidProperties` (no existence oracle). Mailbox ids named in filters are rewritten by `narrow_filter`
+- Same-domain only; principal ids are random (no enumeration); `principals:owner` is NOT advertised (Bulwark reads it as a Stalwart-1.0 marker)
+- iMIP inbound (`itip::process_itip`): sender must equal organizer/attendee, mail needs `DKIM_VALID_AU` in EVERY `X-Spam-Tests` copy, exactly one From address; `P2J_IMIP_AUTH=off` disables the check
+- Deleted mail is kept in `deleted_emails` (`P2J_RECOVERY_DAYS`, default 30, 0 = off), NOT counted in quota but capped at it; restore re-checks quota
+- Schema must stay additive (`CREATE ... IF NOT EXISTS` only): a test guards it because `upgrade` rollback runs the old binary on a newer database
+- Passkeys: a second factor carried in the `code` field as `passkey:<json>`; adding/removing one needs password AND the existing second factor; `assets/passkey.js` has never run in a real browser
+
+## Deploy commands (`install.rs`, `doctor.rs`, `init.rs`, `upgrade.rs`, `uninstall.rs`)
+- Static system user `postmark2jmap` (not DynamicUser); env file is 0600 root (systemd reads it as root); admin CLI runs as the service user via `runuser` so the DB is never root-owned
+- Never overwrite, `--dry-run` writes nothing, secrets never printed; `doctor` opens the DB `immutable=1` and reads only the STATUS of Postmark's `GET /server` (its body lists API tokens)
+- None has run on a real host; tests use a staged `--root` temp tree with stand-in `systemctl`/`useradd`/`runuser` scripts (`install::tests::fixture`, `doctor::tests::fixture`, `script()`); overrides `P2J_SYSTEMCTL|USERADD|USERDEL|RUNUSER|JOURNALCTL`
+
 ## Docs
 - `docs/compat/bulwark.md`: how to run the pinned Bulwark against the server (Docker + single-origin Caddy) and what it needs
 - `docs/external/{postmark,cloudflare,bulwark}`: Postmark/Bulwark pages are raw HTML (no pandoc; strip with `perl -0pe 's/<[^>]+>/ /g'`), Cloudflare pages are markdown via `<url>index.md`
@@ -55,7 +69,10 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - No TLS listener in the app (Caddy terminates inbound TLS); outbound HTTPS to Postmark/Cloudflare uses reqwest with rustls as normal
 - License is AGPL-3.0 (sieve-rs); project and dependencies must stay AGPL-compatible
 - Ids are hex with a type letter (e/m/t/b); one SQLite connection behind a mutex; schema in `src/store.rs`; blobs are fsynced files under `<data>/blobs/` written before the row that names them
-- CLI: `postmark2jmap account|password|client|token|serve`; `password` reads `P2J_PASSWORD` or stdin (never argv); `client [--first-party] <id> <redirect_uri>...` registers a public OIDC client (exact redirect match, PKCE S256 only; first-party is opt-in and a re-registration keeps the flag)
+- CLI: `serve|account|password|client|token|domain|alias|admin|quota|spam|sieve|reindex|backup|export|import|totp-reset|install|doctor|init|upgrade|uninstall`; `install|doctor|init|upgrade|uninstall` are dispatched in `main.rs` before `Store::open` so they never create a `data/` dir; `password` reads `P2J_PASSWORD` or stdin (never argv); `client [--first-party] <id> <redirect_uri>...` registers a public OIDC client (exact redirect match, PKCE S256 only; first-party is opt-in and a re-registration keeps the flag)
 - Auth: Basic is accepted but never advertised in `WWW-Authenticate` (a challenge makes browsers cache and replay credentials cross-site); `POST /jmap` requires `Content-Type: application/json`
 - Tests: store/ingest tests use `tempfile` stores; webhook tests drive the axum router with `tower::ServiceExt::oneshot`
+- Guards (access, ownership, quota, trust) get a mutation check: break the guard, confirm a named test fails (a survivor means the test is weak or the guard is redundant: say which). Software authenticator for passkey tests: `webauthn::tests::Authenticator`
+- `txn` closures hold the store lock: never call store methods or `read` inside one
+- Editing: perl replacement text with `$1{...}` is read as a hash subscript (use `${1}` or the Edit tool); askama escapes `<` as `&#60;`
 - Deviations from DESIGN.md are marked `ponytail:` in code; the plan lists them in `IMPLEMENTATION_PLAN.md`
