@@ -489,7 +489,9 @@ pub fn submission_get(s: &Store, acct: u32, args: &Value) -> M {
             .collect()
     });
     let all: Vec<Value> = s.read(|c| {
-        let mut st = c.prepare("SELECT * FROM submissions WHERE account_id=? ORDER BY id")?;
+        let mut st = c.prepare(
+            "SELECT * FROM submissions WHERE account_id=? AND status<>'gone' ORDER BY id",
+        )?;
         let r = st.query_map([acct], sub_json)?;
         Ok(r.collect::<std::result::Result<_, _>>()?)
     })?;
@@ -632,7 +634,7 @@ pub fn submission_query(s: &Store, acct: u32, args: &Value) -> M {
         Value::Null => "1".to_string(),
         f => sub_filter(f, &mut p, &s.identities(acct)?)?,
     };
-    let w = format!("account_id = ? AND {filt}");
+    let w = format!("account_id = ? AND status <> 'gone' AND {filt}");
     let col = match args["sort"][0]["property"].as_str() {
         None | Some("sentAt") => "send_at",
         Some("emailId") => "email_id",
@@ -852,10 +854,17 @@ pub fn submission_set(s: &Store, acct: u32, args: &Value) -> M {
         let n = parse_id('s', raw);
         let cancelled = s.txn(|t| {
             let Some(n) = n else { return Ok(false) };
-            let k = t.tx.execute(
+            let mut k = t.tx.execute(
                 "DELETE FROM submissions WHERE account_id=? AND id=? AND status='pending'",
                 params![acct, n as i64],
             )?;
+            if k == 0 {
+                // ponytail: a sent or failed submission is hidden ('gone'), not deleted: its Postmark message id still has to match a later bounce.
+                k = t.tx.execute(
+                    "UPDATE submissions SET status='gone' WHERE account_id=? AND id=? AND status IN ('sent','failed')",
+                    params![acct, n as i64],
+                )?;
+            }
             if k > 0 {
                 t.change(acct, TY_SUBM, n, Kind::Destroyed);
             }
@@ -1614,15 +1623,103 @@ mod tests {
             json!([["EmailSubmission/set", {"accountId": acc, "destroy": [sid3, sid]}, "x"]]),
         )
         .await;
+        // the pending one is cancelled, the sent one (sid) is only hidden; destroying it again is refused
+        assert_eq!(r[0][1]["destroyed"], json!([sid3, sid]));
+        let r = rpc(
+            &app,
+            &tok,
+            json!([["EmailSubmission/set", {"accountId": acc, "destroy": [sid]}, "x"]]),
+        )
+        .await;
         assert_eq!(
-            (
-                r[0][1]["destroyed"][0].as_str(),
-                r[0][1]["notDestroyed"][&sid]["type"].as_str()
-            ),
-            (Some(sid3.as_str()), Some("cannotUnsendSubmission"))
+            r[0][1]["notDestroyed"][&sid]["type"].as_str(),
+            Some("cannotUnsendSubmission")
         );
         assert_eq!(send_due(&store, &pm, now()).await, 0);
         assert_eq!(mock.seen.lock().unwrap().len(), before);
+    }
+
+    // Bulwark prunes old submissions. A sent one is hidden, not deleted: its Postmark id must still match a later bounce.
+    #[test]
+    fn a_destroyed_sent_submission_is_hidden_but_still_receives_its_bounce() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let bob = s.create_account("bob@example.com").unwrap();
+        let drafts = s.mailbox_by_role(bob, "drafts").unwrap().unwrap().id;
+        let d = json!({"mailboxIds": {id('m', drafts): true}, "from": [{"email": "bob@example.com"}], "to": [{"email": "z@y.org"}], "subject": "s", "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "t"}}});
+        let eid = create_draft(&s, bob, &d).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let args =
+            json!({"identityId": crate::directory::identity_id("bob@example.com"), "emailId": eid});
+        let sub = create_submission(&s, bob, &args, None).unwrap().0;
+        let (sid, n) = (
+            sub["id"].as_str().unwrap().to_string(),
+            parse_id('s', sub["id"].as_str().unwrap()).unwrap() as i64,
+        );
+        s.read(|c| Ok(c.execute("UPDATE submissions SET status='sent', undo_status='final', pm_message_id='pm-9' WHERE id=?", [n])?)).unwrap();
+
+        let r = submission_set(&s, bob, &json!({"accountId": "x", "destroy": [&sid]}))
+            .ok()
+            .unwrap();
+        assert_eq!(
+            (r["destroyed"].clone(), r["notDestroyed"].clone()),
+            (json!([sid]), json!({})),
+            "{r}"
+        );
+        let g = submission_get(&s, bob, &json!({"accountId": "x", "ids": [&sid]}))
+            .ok()
+            .unwrap();
+        assert_eq!(
+            (g["list"].clone(), g["notFound"].clone()),
+            (json!([]), json!([sid]))
+        );
+        assert_eq!(
+            submission_get(&s, bob, &json!({"accountId": "x"}))
+                .ok()
+                .unwrap()["list"],
+            json!([])
+        );
+        let q = submission_query(&s, bob, &json!({"accountId": "x", "calculateTotal": true}))
+            .ok()
+            .unwrap();
+        assert_eq!(
+            (q["ids"].clone(), q["total"].clone()),
+            (json!([]), json!(0))
+        );
+        assert!(
+            submission_changes(&s, bob, &json!({"accountId": "x", "sinceState": "1"}))
+                .ok()
+                .unwrap()["destroyed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(sid))
+        );
+        // destroying it again is refused, and a later bounce still reaches the hidden row
+        let r = submission_set(&s, bob, &json!({"accountId": "x", "destroy": [&sid]}))
+            .ok()
+            .unwrap();
+        assert_eq!(
+            r["notDestroyed"][&sid]["type"],
+            json!("cannotUnsendSubmission")
+        );
+        on_event(
+            &s,
+            "example.com",
+            &json!({"RecordType": "Delivery", "MessageID": "pm-9", "Recipient": "z@y.org"}),
+        )
+        .unwrap();
+        let delivery: String = s
+            .read(|c| {
+                Ok(
+                    c.query_row("SELECT delivery FROM submissions WHERE id=?", [n], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert!(delivery.contains("\"yes\""), "{delivery}");
     }
 
     #[test]
