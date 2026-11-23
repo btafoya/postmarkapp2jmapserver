@@ -198,6 +198,35 @@ fn pick(v: Value, props: &Option<Vec<&str>>) -> Value {
     }
 }
 
+// ponytail: sharing here is same-domain and immediate, so no ShareNotification object ever exists; the methods answer empty
+// because clients (Bulwark) call them on every page load. Add real objects if sharing ever needs an accept step.
+pub fn share_notification(name: &str, args: &Value) -> M {
+    let acct = &args["accountId"];
+    Ok(match name {
+        "ShareNotification/query" => {
+            json!({"accountId": acct, "queryState": "0", "canCalculateChanges": false, "position": 0, "ids": [], "total": 0})
+        }
+        "ShareNotification/get" => {
+            json!({"accountId": acct, "state": "0", "list": [], "notFound": args["ids"].as_array().cloned().unwrap_or_default()})
+        }
+        "ShareNotification/changes" => {
+            json!({"accountId": acct, "oldState": args["sinceState"], "newState": args["sinceState"], "hasMoreChanges": false, "created": [], "updated": [], "destroyed": []})
+        }
+        _ => {
+            let missing = |k: &str| -> Map<String, Value> {
+                args[k]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|i| (i.to_string(), json!({"type": "notFound"})))
+                    .collect()
+            };
+            json!({"accountId": acct, "oldState": "0", "newState": "0", "created": null, "updated": null, "destroyed": [], "notCreated": {}, "notUpdated": {}, "notDestroyed": missing("destroy")})
+        }
+    })
+}
+
 pub fn principal_get(s: &Store, who: u32, args: &Value) -> M {
     let props: Option<Vec<&str>> = args["properties"]
         .as_array()

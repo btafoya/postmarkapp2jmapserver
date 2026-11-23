@@ -1124,6 +1124,10 @@ pub fn call(s: &Store, acct: u32, name: &str, args: &Value) -> M {
         "Thread/changes" => changes(s, acct, TY_THREAD, 't', args),
         "Principal/get" => crate::sharing::principal_get(s, acct, args),
         "Principal/query" => crate::sharing::principal_query(s, acct, args),
+        "ShareNotification/query"
+        | "ShareNotification/get"
+        | "ShareNotification/changes"
+        | "ShareNotification/set" => crate::sharing::share_notification(name, args),
         "Identity/get" => identity_get(s, acct, args),
         "Identity/set" => crate::jmap_account::identity_set(s, acct, args),
         "Quota/get" => crate::jmap_account::quota_get(s, acct, args),
@@ -1198,5 +1202,61 @@ mod tests {
             parse_rfc3339("2025-11-11T05:00:00Z")
         );
         assert_eq!(parse_rfc3339("garbage"), None);
+    }
+
+    // Bulwark asks for these on every page load; nothing here ever creates a share notification.
+    #[test]
+    fn share_notifications_are_always_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = s.create_account("bob@example.com").unwrap();
+        let q = call(&s, a, "ShareNotification/query", &json!({"accountId": "x"}))
+            .ok()
+            .unwrap();
+        assert_eq!(q["ids"], json!([]));
+        assert_eq!(q["total"], json!(0));
+        let g = call(
+            &s,
+            a,
+            "ShareNotification/get",
+            &json!({"accountId": "x", "ids": null}),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(g["list"], json!([]));
+        let g = call(
+            &s,
+            a,
+            "ShareNotification/get",
+            &json!({"accountId": "x", "ids": ["n1"]}),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(g["notFound"], json!(["n1"]));
+        let st = call(
+            &s,
+            a,
+            "ShareNotification/set",
+            &json!({"accountId": "x", "destroy": ["n1"]}),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(st["notDestroyed"]["n1"]["type"], json!("notFound"));
+        let c = call(
+            &s,
+            a,
+            "ShareNotification/changes",
+            &json!({"accountId": "x", "sinceState": "0"}),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (
+                c["created"].clone(),
+                c["updated"].clone(),
+                c["destroyed"].clone()
+            ),
+            (json!([]), json!([]), json!([]))
+        );
     }
 }
