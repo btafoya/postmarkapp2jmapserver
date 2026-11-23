@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub struct Integrations {
     pub cf_base: String,
     pub pm_base: String,
+    /// Exchange protocols are on: each domain also gets `autodiscover.<domain>`, a CNAME to the mail host.
+    pub exchange: bool,
 }
 
 impl Default for Integrations {
@@ -22,6 +24,7 @@ impl Default for Integrations {
         Integrations {
             cf_base: crate::cloudflare::DEFAULT_BASE.into(),
             pm_base: crate::pm_admin::DEFAULT_BASE.into(),
+            exchange: false,
         }
     }
 }
@@ -233,8 +236,38 @@ fn events_url(env: &Env) -> String {
     format!("{}/hooks/events", env.public_base.trim_end_matches('/'))
 }
 
+/// The mail host an `autodiscover.<domain>` record points at, when Exchange protocols are on.
+fn autodiscover_target(env: &Env) -> Option<String> {
+    let host = env
+        .public_base
+        .split_once("://")
+        .map_or(env.public_base, |(_, h)| h)
+        .trim_end_matches('/');
+    (env.cfg.exchange && !host.is_empty()).then(|| host.to_string())
+}
+
 /// The DNS records this domain needs.
 fn desired_records(
+    d: &Dom,
+    dkim_host: &str,
+    dkim_value: &str,
+    return_path: &str,
+    return_cname: &str,
+    autodiscover: Option<&str>,
+) -> Vec<Desired> {
+    let mut want = records(d, dkim_host, dkim_value, return_path, return_cname);
+    if let Some(host) = autodiscover {
+        want.push(Desired {
+            kind: "CNAME".into(),
+            name: format!("autodiscover.{}", d.name),
+            content: host.into(),
+            priority: None,
+        });
+    }
+    want
+}
+
+fn records(
     d: &Dom,
     dkim_host: &str,
     dkim_value: &str,
@@ -416,6 +449,7 @@ async fn step_dns(env: &Env<'_>, d: &Dom) -> Out {
         &info.dkim_value,
         &info.return_path_domain,
         &info.return_path_cname,
+        autodiscover_target(env).as_deref(),
     );
     if want
         .iter()
@@ -629,6 +663,7 @@ pub async fn drift(env: &Env<'_>, domain_id: u32) -> Result<Vec<DriftRow>> {
         &info.dkim_value,
         &info.return_path_domain,
         &info.return_path_cname,
+        autodiscover_target(env).as_deref(),
     );
     let have = existing(&Cloudflare::new(&env.cfg.cf_base, &tok), &zone, &want)
         .await
@@ -725,6 +760,7 @@ mod tests {
         let cfg = Integrations {
             cf_base: cfm::serve(cf.clone()).await.base.clone(),
             pm_base: pmm::serve(pm.clone()).await,
+            ..Default::default()
         };
         if tokens {
             vault.put(&store, "cloudflare_token", "good-token").unwrap();
@@ -771,6 +807,54 @@ mod tests {
                 .contains("Cloudflare API token is not set")
         );
         assert!(r.pm.lock().unwrap().servers.is_empty() && r.cf.lock().unwrap().batches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exchange_adds_an_autodiscover_cname_and_never_overwrites_a_foreign_one() {
+        let mut r = rig(true).await;
+        // off: the three Postmark records only
+        run(&env(&r), r.id).await.unwrap();
+        assert_eq!(r.cf.lock().unwrap().records.len(), 3);
+        // on: one more, a CNAME to the mail host, owned by us
+        r.cfg.exchange = true;
+        run(&env(&r), r.id).await.unwrap();
+        {
+            let cf = r.cf.lock().unwrap();
+            assert!(
+                cf.records.iter().any(|x| x["type"] == "CNAME"
+                    && x["name"] == "autodiscover.example.com"
+                    && x["content"] == "mail.test"
+                    && x["comment"] == OWNER
+                    && x["proxied"] == false),
+                "{:?}",
+                cf.records
+            );
+            assert_eq!(cf.records.len(), 4);
+        }
+        // a second run changes nothing
+        run(&env(&r), r.id).await.unwrap();
+        assert_eq!(r.cf.lock().unwrap().records.len(), 4);
+        // somebody else's autodiscover record is reported and left alone
+        let r2 = rig(true).await;
+        r2.cf.lock().unwrap().records.push(serde_json::json!({"id": "x1", "type": "CNAME", "name": "autodiscover.example.com", "content": "elsewhere.example.net", "comment": "someone"}));
+        let mut r2 = r2;
+        r2.cfg.exchange = true;
+        let rep = run(&env(&r2), r2.id).await.unwrap();
+        assert!(
+            rep.steps
+                .iter()
+                .any(|s| s.status == Status::Blocked
+                    && s.message.contains("autodiscover.example.com")),
+            "{rep:?}"
+        );
+        assert!(
+            r2.cf
+                .lock()
+                .unwrap()
+                .records
+                .iter()
+                .any(|x| x["id"] == "x1" && x["content"] == "elsewhere.example.net")
+        );
     }
 
     #[tokio::test]

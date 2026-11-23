@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Exchange devices{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">Exchange devices <small class="text-body-secondary">Outlook, Apple, Android and Thunderbird accounts</small></h1>
+<p class="text-body-secondary">An Exchange account on a phone or in Outlook signs in with your email address and an app password made here, one per device. Your account password does not work for these clients, so two-factor accounts can use them and a lost device is cut off by deleting its password.</p>
+{% if let Some(s) = secret %}
+<div class="alert alert-success" role="alert">App password for <strong>{{ s.name }}</strong> (shown once, copy it now): <code class="user-select-all">{{ s.password }}</code></div>
+{% endif %}
+<div class="card mb-4"><div class="table-responsive"><table class="table align-middle mb-0">
+  <thead><tr><th>Device</th><th>Made</th><th>Last used</th><th></th></tr></thead><tbody>
+  {% for c in creds %}
+  <tr><td>{{ c.name }}</td><td>{{ c.created }}</td><td>{{ c.last_used }}</td>
+    <td class="text-end"><form method="post" action="/ui/exchange/delete"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="id" value="{{ c.id }}">
+      <button class="btn btn-sm btn-outline-danger" hx-confirm="Delete the app password for {{ c.name }}? That device is signed out.">Delete</button></form></td></tr>
+  {% endfor %}
+  {% if creds.is_empty() %}<tr><td colspan="4" class="text-body-secondary">No devices yet.</td></tr>{% endif %}
+  </tbody></table></div></div>
+<h2 class="h5">New app password</h2>
+<form class="row g-2 mb-4" method="post" action="/ui/exchange/create">
+  <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+  <div class="col-sm-5"><input class="form-control" name="name" maxlength="40" placeholder="device, e.g. Pixel 9" aria-label="Device name" required></div>
+  <div class="col-auto"><button class="btn btn-primary">Create</button></div>
+</form>
+<div class="card mb-4" style="max-width: 32rem" data-csrf="{{ ctx.csrf }}"><div class="card-body">
+  <h2 class="h5">Photo</h2>
+  <p class="small text-body-secondary">Shown in the address list of Outlook and other Exchange clients. JPEG or PNG, at most 256 KiB and 648 x 648 pixels.</p>
+  {% if has_photo %}<p><img src="/ui/me/photo" alt="Your photo" width="96" height="96" class="rounded"></p>{% endif %}
+  <input class="form-control mb-2" type="file" accept="image/jpeg,image/png" data-photo-file aria-label="Photo file">
+  {% if has_photo %}<form method="post" action="/ui/me/photo/clear"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-sm btn-outline-danger">Remove photo</button></form>{% endif %}
+  <p class="small text-danger mt-2 mb-0" data-photo-msg role="alert"></p>
+</div></div>
+{% endblock %}
+{% block scripts %}<script src="/ui/assets/photo.js"></script>{% endblock %}

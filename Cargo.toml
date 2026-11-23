@@ -28,8 +28,14 @@ libc = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
+# Wire formats for the Exchange protocols (EWS, ActiveSync, Autodiscover, MAPI): AGPL-3.0-only OR SEL, so AGPL-compatible. Not on crates.io.
+exchange-proto = { git = "https://github.com/stalwartlabs/stalwart", tag = "v1.2.0" }
+calcard = { git = "https://github.com/stalwartlabs/stalwart", tag = "v1.2.0" }
+
 [dev-dependencies]
 tempfile = "3"
+# A MAPI over HTTP client with its own codec (mapi-proto), the end-to-end test client of src/exchange/mapi; test code only.
+mapi-client = { version = "0.4.0", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 
 # Dependencies carry full DWARF by default and make target/ huge; line tables keep backtraces readable.

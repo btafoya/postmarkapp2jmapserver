@@ -4,6 +4,7 @@ mod cloudflare;
 mod contacts;
 mod directory;
 mod doctor;
+mod exchange;
 mod filenode;
 mod filter;
 mod icsparse;
@@ -21,6 +22,7 @@ mod mbox;
 mod oauth;
 mod outbound;
 mod passkeys;
+mod photos;
 mod pm_admin;
 mod push;
 mod recovery;
@@ -28,6 +30,7 @@ mod reminders;
 mod secrets;
 mod sharing;
 mod smtp;
+mod softdelete;
 mod store;
 mod totp;
 mod ui;
@@ -184,6 +187,10 @@ async fn run() -> store::Result<()> {
             store.two_factor_reset(store.account_by_email(email)?.ok_or("no such account")?)?;
             println!("two-factor authentication (authenticator and passkeys) is off for {email}");
         }
+        (Some("exchange"), Some(email)) => {
+            let name = args.get(2).ok_or("usage: exchange <email> <device name>")?;
+            println!("{}", store.exchange_credential_create(email, name)?);
+        }
         (Some("token"), Some(email)) => {
             let acct = store.account_by_email(email)?.ok_or("no such account")?;
             println!("{}", store.create_token(acct)?);
@@ -216,6 +223,11 @@ async fn run() -> store::Result<()> {
                             Err(e) => tracing::warn!("recovery purge: {e}"),
                             _ => {}
                         }
+                        match store.purge_kept(store::now()) {
+                            Ok(n) if n > 0 => tracing::info!("forgot {n} audit copy(ies) past their retention"),
+                            Err(e) => tracing::warn!("audit copy purge: {e}"),
+                            _ => {}
+                        }
                         tokio::time::sleep(Duration::from_secs(3600)).await;
                     }
                 }
@@ -223,6 +235,7 @@ async fn run() -> store::Result<()> {
             let integrations = wizard::Integrations {
                 cf_base: env::var("P2J_CLOUDFLARE_URL").unwrap_or_else(|_| cloudflare::DEFAULT_BASE.into()),
                 pm_base: env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| pm_admin::DEFAULT_BASE.into()),
+                exchange: env::var("P2J_EXCHANGE").is_ok_and(|v| v == "on"),
             };
             tokio::spawn(push::run(store.clone(), push::Pusher::new()));
             tokio::spawn(reminders::run(store.clone()));
@@ -250,10 +263,13 @@ async fn run() -> store::Result<()> {
                     }
                 }
             });
+            let j_exchange = j.clone();
             let app = webhook::router(webhook::Hooks { store: store.clone(), vault })
                 .merge(jmap::router(j.clone()))
                 .merge(ui::router(j.clone()))
                 .merge(oauth::router(oauth::Oauth::load(j)?));
+            // Exchange protocols (DESIGN-exchange.md): off unless asked for, and then the paths exist; off, they answer 404 like any unknown path.
+            let app = if env::var("P2J_EXCHANGE").is_ok_and(|v| v == "on") { app.merge(exchange::router(j_exchange)) } else { app };
             let app = app.layer(axum::middleware::from_fn(access_log));
             let listen = env::var("P2J_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
@@ -261,7 +277,7 @@ async fn run() -> store::Result<()> {
             notify_ready();
             axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
         }
-        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | uninstall [--dry-run] [--yes] [--purge [--backup|--no-backup]] | upgrade [--dry-run] [--yes] [--no-backup] [--force] [--from FILE] | init [--username NAME] | doctor [--offline] [--root DIR] | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT] [--smtp-listen ADDR:PORT[,ADDR:PORT...]] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email>".into()),
+        _ => return Err("usage: postmark2jmap [serve] | keygen <path> | domain <name> | account <email> | alias <address|*@domain> <account>... | admin <email> | password <email> | client [--first-party] <id> <redirect_uri>... | quota <email> <megabytes|-> | reindex | backup <empty-dir> | uninstall [--dry-run] [--yes] [--purge [--backup|--no-backup]] | upgrade [--dry-run] [--yes] [--no-backup] [--force] [--from FILE] | init [--username NAME] | doctor [--offline] [--root DIR] | install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT] [--smtp-listen ADDR:PORT[,ADDR:PORT...]] | export <email> <new-dir> | import <email> <mailbox> <file.mbox> | spam <domain> <junk|-> <discard|-> [days] | sieve <email> <file|-|off> | totp-reset <email> | token <email> | exchange <email> <device name>".into()),
     }
     Ok(())
 }

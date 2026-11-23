@@ -113,6 +113,41 @@ CREATE TABLE IF NOT EXISTS submissions (
   PRIMARY KEY (account_id, id));
 CREATE INDEX IF NOT EXISTS submissions_due ON submissions (status, next_try);
 CREATE INDEX IF NOT EXISTS submissions_pm ON submissions (pm_message_id);
+-- Audit copies of deleted events and contacts (softdelete.rs): a domain with a row here keeps them for `days`; no row = deletes are permanent.
+CREATE TABLE IF NOT EXISTS domain_retention (domain_id INTEGER PRIMARY KEY, days INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS deleted_objects (
+  account_id INTEGER NOT NULL, kind TEXT NOT NULL, id INTEGER NOT NULL, uid TEXT NOT NULL, deleted_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+  payload TEXT NOT NULL, PRIMARY KEY (account_id, kind, id));
+CREATE INDEX IF NOT EXISTS deleted_objects_expiry ON deleted_objects (expires_at);
+-- Account photo for the Exchange address lists (photos.rs): one JPEG or PNG, at most 256 KiB.
+CREATE TABLE IF NOT EXISTS account_photos (account_id INTEGER PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL, updated INTEGER NOT NULL);
+-- Exchange clients (exchange.rs): one app password per device, pinned to its account; the client signs in with the account's email and this password.
+CREATE TABLE IF NOT EXISTS exchange_credentials (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, name TEXT NOT NULL, password_hash TEXT NOT NULL,
+  created INTEGER NOT NULL, last_used INTEGER, UNIQUE (account_id, name));
+-- ActiveSync (exchange/eas): the sync key and JMAP watermark per device and folder (folder '' = the folder list, `state` then holds its snapshot), what each
+-- device holds (`eas_view`), the last Sync response (`eas_replay`, sent again when the client repeats a request whose answer was lost) and per-device settings.
+CREATE TABLE IF NOT EXISTS eas_sync (
+  account_id INTEGER NOT NULL, device_id TEXT NOT NULL, folder TEXT NOT NULL, key INTEGER NOT NULL, state TEXT NOT NULL, filter INTEGER NOT NULL DEFAULT 0,
+  updated INTEGER NOT NULL, PRIMARY KEY (account_id, device_id, folder));
+CREATE TABLE IF NOT EXISTS eas_view (
+  account_id INTEGER NOT NULL, device_id TEXT NOT NULL, folder TEXT NOT NULL, item TEXT NOT NULL,
+  PRIMARY KEY (account_id, device_id, folder, item)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS eas_replay (
+  account_id INTEGER NOT NULL, device_id TEXT NOT NULL, req TEXT NOT NULL, response BLOB NOT NULL, updated INTEGER NOT NULL,
+  PRIMARY KEY (account_id, device_id));
+CREATE TABLE IF NOT EXISTS eas_device (
+  account_id INTEGER NOT NULL, device_id TEXT NOT NULL, device_type TEXT NOT NULL, heartbeat INTEGER NOT NULL DEFAULT 0, ping_folders TEXT NOT NULL DEFAULT '',
+  first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, PRIMARY KEY (account_id, device_id));
+-- MAPI over HTTP (exchange/mapi): properties no JMAP field holds (reminder state, categories, client settings), per item and tag, deleted with the item
+-- (kind 'n' with id '' is the account's named-property map: `tag` is the assigned property id, `value` the canonical key); `mapi_state` is the last ICS state
+-- a client acknowledged for a folder, so a restart does not make cached mode download again.
+CREATE TABLE IF NOT EXISTS exchange_props (
+  account_id INTEGER NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, tag INTEGER NOT NULL, value BLOB NOT NULL,
+  PRIMARY KEY (account_id, kind, id, tag)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mapi_state (
+  account_id INTEGER NOT NULL, device_id TEXT NOT NULL, folder TEXT NOT NULL, idset BLOB NOT NULL, updated INTEGER NOT NULL,
+  PRIMARY KEY (account_id, device_id, folder)) WITHOUT ROWID;
 -- SMTP submission for local applications (smtp.rs): one login per app, pinned to a mailbox account and one From address; the log has one row per message that reached DATA.
 CREATE TABLE IF NOT EXISTS smtp_credentials (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, account_id INTEGER NOT NULL, from_email TEXT NOT NULL,

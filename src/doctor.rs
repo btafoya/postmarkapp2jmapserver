@@ -422,6 +422,37 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
         }
     }
 
+    // ---- Exchange protocols (only when switched on) ----
+    let exchange_on = var("P2J_EXCHANGE").as_deref() == Some("on");
+    if exchange_on && !d.offline {
+        let base = d
+            .public_override
+            .clone()
+            .or_else(|| public.clone().filter(|u| u.starts_with("https://")));
+        match base {
+            None => r.skipped("the Exchange paths are not checked until P2J_PUBLIC_URL is valid"),
+            Some(b) => {
+                // Any answer but 404 (401 and 405 are normal for an unauthenticated GET) means the proxy sends the path to this server.
+                for (path, what) in [
+                    (
+                        "/autodiscover/autodiscover.json?Email=doctor@example.org&Protocol=AutodiscoverV1",
+                        "Autodiscover",
+                    ),
+                    ("/Microsoft-Server-ActiveSync", "ActiveSync"),
+                    ("/EWS/Exchange.asmx", "EWS"),
+                    ("/mapi/emsmdb/", "MAPI over HTTP"),
+                    ("/mapi/nspi/", "the MAPI address book"),
+                ] {
+                    match client().get(format!("{}{path}", b.trim_end_matches('/'))).send().await {
+                        Ok(resp) if resp.status().as_u16() == 404 => r.problem(format!("{what}: {path} answered 404: send /mapi /EWS /Microsoft-Server-ActiveSync /autodiscover /Autodiscover /OAB to this server in the reverse proxy (prefix kept, long read timeout)")),
+                        Ok(_) => r.ok(format!("{what} reaches this server")),
+                        Err(_) => r.problem(format!("{what}: {path} cannot be reached")),
+                    }
+                }
+            }
+        }
+    }
+
     // ---- is there anything to sign in to ----
     let db = data.join("db.sqlite");
     if !db.exists() {
@@ -461,6 +492,26 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
                     }
                     (Ok(_), Ok(_)) => r.ok("a domain and a superadmin exist"),
                     _ => r.warn("the database has no tables yet: start the service once"),
+                }
+                // Exchange clients find the server at autodiscover.<domain>.
+                if exchange_on && !d.offline {
+                    let domains: Vec<String> = c
+                        .prepare("SELECT name FROM domains ORDER BY name")
+                        .and_then(|mut st| {
+                            st.query_map([], |row| row.get(0))
+                                .and_then(|rows| rows.collect())
+                        })
+                        .unwrap_or_default();
+                    for name in domains {
+                        let host = format!("autodiscover.{name}");
+                        let resolves = tokio::net::lookup_host((host.as_str(), 443))
+                            .await
+                            .is_ok_and(|mut a| a.next().is_some());
+                        match resolves {
+                            true => r.ok(format!("{host} resolves")),
+                            false => r.warn(format!("{host} does not resolve: Exchange clients find the server there; add a CNAME to the mail host (the Cloudflare setup does it) and give it a certificate")),
+                        }
+                    }
                 }
                 // Presence only: the tokens are encrypted and doctor never decrypts anything.
                 if count("SELECT COUNT(*) FROM domains").is_ok_and(|n| n > 0) {
@@ -980,6 +1031,55 @@ pub(crate) mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_exchange_paths_are_checked_only_when_switched_on() {
+        let fx = fixture().await;
+        let f = fx.check().await;
+        assert!(
+            !f.iter()
+                .any(|x| x.text.contains("Exchange") || x.text.contains("ActiveSync")),
+            "silent when it is off"
+        );
+        fx.append_env("P2J_EXCHANGE=on");
+        // the mock answers 404 for every Exchange path: the proxy is not sending them here
+        let f = fx.check().await;
+        assert!(
+            has(
+                &f,
+                Level::Problem,
+                "ActiveSync: /Microsoft-Server-ActiveSync answered 404"
+            ),
+            "{f:#?}"
+        );
+        // a server that answers them (405 for a GET is normal) is fine
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(
+                l,
+                Router::new().fallback(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .await
+            .unwrap()
+        });
+        let mut d = fx.doctor();
+        d.public_override = Some(format!("http://127.0.0.1:{port}"));
+        let f = check(&d).await;
+        assert!(
+            has(&f, Level::Ok, "EWS reaches this server")
+                && has(&f, Level::Ok, "MAPI over HTTP reaches this server"),
+            "{f:#?}"
+        );
+        // offline: nothing is called
+        d.offline = true;
+        assert!(
+            !check(&d)
+                .await
+                .iter()
+                .any(|x| x.text.contains("reaches this server"))
+        );
     }
 
     #[tokio::test]

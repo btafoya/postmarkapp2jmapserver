@@ -15,7 +15,8 @@
     <ul class="navbar-nav me-auto">
       <li class="nav-item"><a class="nav-link" href="/ui/domains">Domains</a></li>
       <li class="nav-item"><a class="nav-link" href="/ui/me">My account</a></li>
-      {% if ctx.is_super %}<li class="nav-item"><a class="nav-link" href="/ui/integrations">Integrations</a></li><li class="nav-item"><a class="nav-link" href="/ui/smtp">App mail</a></li>{% endif %}
+      <li class="nav-item"><a class="nav-link" href="/ui/exchange">Exchange devices</a></li>
+      {% if ctx.is_super %}<li class="nav-item"><a class="nav-link" href="/ui/integrations">Integrations</a></li><li class="nav-item"><a class="nav-link" href="/ui/smtp">App mail</a></li><li class="nav-item"><a class="nav-link" href="/ui/retention">Audit copies</a></li>{% endif %}
     </ul>
     <span class="navbar-text me-3">{{ ctx.email }}{% if ctx.is_super %} <span class="badge text-bg-danger">superadmin</span>{% endif %}</span>
     <form method="post" action="/ui/logout"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-outline-secondary btn-sm">Sign out</button></form>

@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Audit copies{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">Audit copies <small class="text-body-secondary">deleted events, contacts and tasks</small></h1>
+<p class="text-body-secondary">Off, a deleted event, contact or task is gone for good. Where the law requires a record, turn it on for the domain: the last stored version of everything deleted from its accounts, by any client, is kept for the number of days set. Only a superadmin can read the copies; nobody can restore or remove one before it expires. Seven years ({{ suggest }} days) is a common requirement.</p>
+<div class="card mb-4"><div class="table-responsive"><table class="table align-middle mb-0">
+  <thead><tr><th>Domain</th><th>Keep for (days, 30 to 3650; empty = off)</th><th></th></tr></thead><tbody>
+  {% for d in domains %}
+  <tr><td>{{ d.name }}</td>
+    <td><form class="d-flex gap-2" method="post" action="/ui/retention/save"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="domain" value="{{ d.id }}">
+      <input class="form-control form-control-sm" style="max-width: 10rem" name="days" type="number" min="30" max="3650" value="{{ d.days }}" aria-label="Days for {{ d.name }}" placeholder="off"><button class="btn btn-sm btn-primary">Save</button></form></td><td></td></tr>
+  {% endfor %}
+  </tbody></table></div></div>
+<h2 class="h5">Kept copies</h2>
+<p class="small text-body-secondary">Newest {{ kept.len() }} shown. Opening this page is written to the audit log.</p>
+<div class="card"><div class="table-responsive"><table class="table table-sm mb-0">
+  <thead><tr><th>Deleted (UTC)</th><th>Account</th><th>Kind</th><th>UID and content</th><th>Expires (UTC)</th></tr></thead><tbody>
+  {% for k in kept %}<tr><td class="text-nowrap">{{ k.deleted }}</td><td>{{ k.account }}</td><td>{{ k.kind }}</td><td class="text-break"><details><summary>{{ k.uid }}</summary><pre class="small mb-0">{{ k.payload }}</pre></details></td><td class="text-nowrap">{{ k.expires }}</td></tr>{% endfor %}
+  {% if kept.is_empty() %}<tr><td colspan="5" class="text-body-secondary">Nothing kept.</td></tr>{% endif %}
+  </tbody></table></div></div>
+{% endblock %}

@@ -26,7 +26,7 @@ pub fn verify_password(pw: &str, stored: &str) -> bool {
 }
 
 /// A real hash to verify against when the account does not exist, so unknown and known emails cost the same.
-fn dummy_hash() -> &'static str {
+pub(crate) fn dummy_hash() -> &'static str {
     static D: OnceLock<String> = OnceLock::new();
     D.get_or_init(|| hash_password("dummy password").expect("hash"))
 }

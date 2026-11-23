@@ -711,6 +711,7 @@ pub fn contact_set(s: &Store, acct: u32, args: &Value) -> M {
             let n = parse_id('k', raw);
             let gone = match n {
                 Some(n) => {
+                    crate::softdelete::keep(&t.tx, acct, "contact", n as i64, crate::store::now())?; // a no-op unless the domain keeps audit copies
                     t.tx.execute("DELETE FROM contact_books WHERE account_id=? AND contact_id=?", params![acct, n as i64])?;
                     t.tx.execute("DELETE FROM contacts WHERE account_id=? AND id=?", params![acct, n as i64])? > 0
                 }

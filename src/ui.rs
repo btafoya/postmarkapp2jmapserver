@@ -315,6 +315,8 @@ enum Out {
     Logout,
     /// A JSON answer to the page's own script (passkey ceremonies).
     Json(StatusCode, serde_json::Value),
+    /// An uploaded image of the signed-in user, served with its stored type.
+    Image(String, Vec<u8>),
 }
 
 fn json_response(st: StatusCode, v: serde_json::Value) -> Response {
@@ -414,6 +416,14 @@ async fn gate(
         Ok(Ok(Out::Go(to))) => Redirect::to(&to).into_response(),
         Ok(Ok(Out::Deny(st, m))) => deny(st, m),
         Ok(Ok(Out::Json(st, v))) => json_response(st, v),
+        Ok(Ok(Out::Image(ty, bytes))) => (
+            [
+                (header::CONTENT_TYPE, ty),
+                (header::CACHE_CONTROL, "no-store".into()),
+            ],
+            bytes,
+        )
+            .into_response(),
         Ok(Ok(Out::Logout)) => {
             let mut r = Redirect::to("/ui/login").into_response();
             r.headers_mut()
@@ -475,6 +485,13 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/smtp", get(smtp_page))
         .route("/ui/smtp/create", post(smtp_create))
         .route("/ui/smtp/delete", post(smtp_delete))
+        .route("/ui/exchange", get(exchange_page))
+        .route("/ui/exchange/create", post(exchange_create))
+        .route("/ui/exchange/delete", post(exchange_delete))
+        .route("/ui/me/photo", get(photo_get).post(photo_set))
+        .route("/ui/me/photo/clear", post(photo_clear))
+        .route("/ui/retention", get(retention_page))
+        .route("/ui/retention/save", post(retention_save))
         .route("/ui/me", get(me_page))
         .route("/ui/me/password", post(me_password))
         .route("/ui/me/2fa/start", post(totp_start))
@@ -526,6 +543,10 @@ async fn asset(Path(name): Path<String>) -> Response {
         ),
         "passkey.js" => (
             include_bytes!("../assets/passkey.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "photo.js" => (
+            include_bytes!("../assets/photo.js"),
             "text/javascript; charset=utf-8",
         ),
         _ => return StatusCode::NOT_FOUND.into_response(),
@@ -1499,6 +1520,255 @@ async fn smtp_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) 
             _ => set_flash(&j.store, a, false, "That login no longer exists."),
         }
         Ok(Out::Go("/ui/smtp".into()))
+    })
+    .await
+}
+
+// ---- Exchange devices, photo, audit copies ----
+
+struct ExDevice {
+    id: i64,
+    name: String,
+    created: String,
+    last_used: String,
+}
+
+#[derive(Template)]
+#[template(path = "exchange.html")]
+struct ExchangePage {
+    ctx: Ctx,
+    creds: Vec<ExDevice>,
+    secret: Option<NewLogin>,
+    has_photo: bool,
+}
+
+fn exchange_view(j: &Jmap, a: &Actor, secret: Option<NewLogin>) -> StoreResult<Out> {
+    let creds = j
+        .store
+        .exchange_credentials(a.acct)?
+        .into_iter()
+        .map(|(id, name, created, last)| ExDevice {
+            id,
+            name,
+            created: utc(created)[..10].to_string(),
+            last_used: last.map(utc).unwrap_or_else(|| "never".into()),
+        })
+        .collect();
+    render(ExchangePage {
+        ctx: a.ctx(),
+        creds,
+        secret,
+        has_photo: j.store.photo(a.acct)?.is_some(),
+    })
+}
+
+async fn exchange_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |j, a, _| exchange_view(j, a, None)).await
+}
+
+async fn exchange_create(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        let name = f
+            .get("name")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default();
+        match j.store.exchange_credential_create(&a.email, &name) {
+            Ok(password) => {
+                j.store
+                    .audit(&a.email, &format!("made the Exchange app password {name}")); // the password itself is never logged
+                exchange_view(j, a, Some(NewLogin { name, password }))
+            }
+            Err(m) => {
+                set_flash(&j.store, a, false, &m);
+                Ok(Out::Go("/ui/exchange".into()))
+            }
+        }
+    })
+    .await
+}
+
+async fn exchange_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        let id: i64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let name = j
+            .store
+            .exchange_credentials(a.acct)?
+            .into_iter()
+            .find(|c| c.0 == id)
+            .map(|c| c.1);
+        match (name, j.store.exchange_credential_delete(a.acct, id)?) {
+            (Some(name), true) => {
+                j.store.audit(
+                    &a.email,
+                    &format!("deleted the Exchange app password {name}"),
+                );
+                j.limiter.forget_verified();
+                set_flash(
+                    &j.store,
+                    a,
+                    true,
+                    &format!("The app password for {name} was deleted."),
+                );
+            }
+            _ => set_flash(&j.store, a, false, "That app password no longer exists."),
+        }
+        Ok(Out::Go("/ui/exchange".into()))
+    })
+    .await
+}
+
+async fn photo_get(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |j, a, _| {
+        Ok(match j.store.photo(a.acct)? {
+            Some((mime, bytes)) => Out::Image(mime, bytes),
+            None => Out::Deny(StatusCode::NOT_FOUND, "no photo"),
+        })
+    })
+    .await
+}
+
+async fn photo_set(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(f.get("data").map(String::as_str).unwrap_or(""))
+            .unwrap_or_default();
+        Ok(match j.store.set_photo(a.acct, &bytes) {
+            Ok(()) => {
+                set_flash(&j.store, a, true, "Photo saved.");
+                Out::Json(StatusCode::OK, serde_json::json!({"ok": true}))
+            }
+            Err(m) => Out::Json(StatusCode::BAD_REQUEST, serde_json::json!({"error": m})),
+        })
+    })
+    .await
+}
+
+async fn photo_clear(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, _| {
+        j.store.clear_photo(a.acct)?;
+        set_flash(&j.store, a, true, "Photo removed.");
+        Ok(Out::Go("/ui/exchange".into()))
+    })
+    .await
+}
+
+struct RetentionRow {
+    id: u32,
+    name: String,
+    days: String,
+}
+
+struct KeptRow {
+    deleted: String,
+    expires: String,
+    account: String,
+    kind: String,
+    uid: String,
+    payload: String,
+}
+
+#[derive(Template)]
+#[template(path = "retention.html")]
+struct RetentionPage {
+    ctx: Ctx,
+    domains: Vec<RetentionRow>,
+    kept: Vec<KeptRow>,
+    suggest: i64,
+}
+
+async fn retention_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |j, a, _| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, ONLY_SUPER));
+        }
+        let domains = j
+            .store
+            .domains()?
+            .into_iter()
+            .map(|d| {
+                Ok(RetentionRow {
+                    days: j
+                        .store
+                        .domain_retention(d.id)?
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                    id: d.id,
+                    name: d.name,
+                })
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+        let kept: Vec<KeptRow> = j
+            .store
+            .kept_objects(200)?
+            .into_iter()
+            .map(|k| KeptRow {
+                deleted: utc(k.deleted_at),
+                expires: utc(k.expires_at),
+                account: k.account,
+                kind: k.kind,
+                uid: k.uid,
+                payload: k.payload,
+            })
+            .collect();
+        j.store.audit(
+            &a.email,
+            &format!(
+                "read {} audit copy(ies) of deleted events and contacts",
+                kept.len()
+            ),
+        );
+        render(RetentionPage {
+            ctx: a.ctx(),
+            domains,
+            kept,
+            suggest: crate::softdelete::DEFAULT_DAYS,
+        })
+    })
+    .await
+}
+
+async fn retention_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
+    gated(j, h, Some(f), |j, a, f| {
+        if !a.is_super {
+            return Ok(Out::Deny(StatusCode::FORBIDDEN, ONLY_SUPER));
+        }
+        let domain: u32 = f.get("domain").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let Some(name) = j.store.domain_name(domain)? else {
+            set_flash(&j.store, a, false, "No such domain.");
+            return Ok(Out::Go("/ui/retention".into()));
+        };
+        let days = match f.get("days").map(|v| v.trim()).unwrap_or("") {
+            "" => None,
+            n => match n.parse::<i64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    set_flash(
+                        &j.store,
+                        a,
+                        false,
+                        "The number of days must be a whole number.",
+                    );
+                    return Ok(Out::Go("/ui/retention".into()));
+                }
+            },
+        };
+        match j.store.set_domain_retention(domain, days) {
+            Ok(()) => {
+                j.store.audit(
+                    &a.email,
+                    &match days {
+                        Some(d) => format!(
+                            "set audit copies of deleted events and contacts on {name} to {d} days"
+                        ),
+                        None => format!("turned off audit copies on {name}"),
+                    },
+                );
+                set_flash(&j.store, a, true, "Saved.");
+            }
+            Err(m) => set_flash(&j.store, a, false, &m),
+        }
+        Ok(Out::Go("/ui/retention".into()))
     })
     .await
 }
@@ -2963,6 +3233,7 @@ mod tests {
         let cfg = crate::wizard::Integrations {
             cf_base: cfm::serve(cf.clone()).await.base.clone(),
             pm_base: pmm::serve(pm.clone()).await,
+            ..Default::default()
         };
         let j = Jmap::new(store.clone(), ORIGIN, Default::default())
             .with_vault(vault)
@@ -3106,6 +3377,7 @@ mod tests {
         let cfg = crate::wizard::Integrations {
             cf_base: cfm::serve(cf.clone()).await.base.clone(),
             pm_base: pmm::serve(pm.clone()).await,
+            ..Default::default()
         };
         let j = Jmap::new(store.clone(), ORIGIN, Default::default())
             .with_vault(vault.clone())
@@ -3955,6 +4227,184 @@ mod tests {
                 .status,
             StatusCode::OK
         ); // and the genuine one still works
+    }
+
+    #[tokio::test]
+    async fn a_user_makes_and_deletes_only_their_own_exchange_app_passwords() {
+        let e = setup();
+        let (root, dan) = (
+            sign_in(&e, "root@d1.org", "root-password").await,
+            sign_in(&e, "dan@d1.org", "dan-password").await,
+        );
+        let r = dan
+            .post(&e, "/ui/exchange/create", &[("name", "Pixel 9")])
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let pw = r
+            .body
+            .split("user-select-all\">")
+            .nth(1)
+            .and_then(|s| s.split('<').next())
+            .unwrap()
+            .to_string();
+        let dan_id = e.store.account_by_email("dan@d1.org").unwrap().unwrap();
+        assert!(
+            matches!(crate::exchange::login(&e.store, &crate::auth::Limiter::default(), "dan@d1.org", &pw).unwrap(), crate::exchange::Login::Ok(a) if a == dan_id)
+        );
+        assert!(
+            !dan.get(&e, "/ui/exchange").await.body.contains(&pw),
+            "shown once"
+        );
+        // the same name twice is refused with a message, nothing new is made
+        let r = dan
+            .post(&e, "/ui/exchange/create", &[("name", "Pixel 9")])
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER);
+        assert_eq!(e.store.exchange_credentials(dan_id).unwrap().len(), 1);
+        // another account cannot delete it
+        let id = e.store.exchange_credentials(dan_id).unwrap()[0]
+            .0
+            .to_string();
+        root.post(&e, "/ui/exchange/delete", &[("id", &id)]).await;
+        assert_eq!(e.store.exchange_credentials(dan_id).unwrap().len(), 1);
+        dan.post(&e, "/ui/exchange/delete", &[("id", &id)]).await;
+        assert!(e.store.exchange_credentials(dan_id).unwrap().is_empty());
+        assert!(matches!(
+            crate::exchange::login(
+                &e.store,
+                &crate::auth::Limiter::default(),
+                "dan@d1.org",
+                &pw
+            )
+            .unwrap(),
+            crate::exchange::Login::Invalid
+        ));
+        // nobody signed in sees the page
+        let anon = send(
+            &e.app,
+            Request::get("/ui/exchange").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(anon.status, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn an_account_photo_is_uploaded_checked_served_and_removed() {
+        let e = setup();
+        let dan = sign_in(&e, "dan@d1.org", "dan-password").await;
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(64u32.to_be_bytes());
+        png.extend(64u32.to_be_bytes());
+        png.extend([8, 2, 0, 0, 0]);
+        assert_eq!(
+            dan.get(&e, "/ui/me/photo").await.status,
+            StatusCode::NOT_FOUND
+        );
+        let r = dan
+            .post(&e, "/ui/me/photo", &[("data", &B64.encode(&png))])
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let r = dan.get(&e, "/ui/me/photo").await;
+        assert_eq!(
+            (r.status, r.headers[header::CONTENT_TYPE].to_str().unwrap()),
+            (StatusCode::OK, "image/png")
+        );
+        // a script is refused and the old photo stays
+        let r = dan
+            .post(
+                &e,
+                "/ui/me/photo",
+                &[("data", &B64.encode(b"<script>alert(1)</script>"))],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(
+            e.store
+                .photo(e.store.account_by_email("dan@d1.org").unwrap().unwrap())
+                .unwrap()
+                .is_some()
+        );
+        // another origin cannot post one
+        assert_eq!(
+            dan.post_raw(
+                &e,
+                "/ui/me/photo",
+                &form_body(&[("data", &B64.encode(&png)), ("_csrf", &dan.csrf)]),
+                Some("https://evil.test")
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        dan.post(&e, "/ui/me/photo/clear", &[]).await;
+        assert_eq!(
+            dan.get(&e, "/ui/me/photo").await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_superadmin_sets_retention_and_reads_the_audit_copies_and_the_read_is_logged() {
+        let e = setup();
+        let (root, dan) = (
+            sign_in(&e, "root@d1.org", "root-password").await,
+            sign_in(&e, "dan@d1.org", "dan-password").await,
+        );
+        let dom = e.store.domain_id("d1.org").unwrap().unwrap().to_string();
+        assert_eq!(
+            dan.get(&e, "/ui/retention").await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            dan.post(
+                &e,
+                "/ui/retention/save",
+                &[("domain", &dom), ("days", "365")]
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            e.store.domain_retention(dom.parse().unwrap()).unwrap(),
+            None
+        );
+        // a bad number or an out-of-range one changes nothing
+        for bad in ["abc", "5", "99999"] {
+            root.post(&e, "/ui/retention/save", &[("domain", &dom), ("days", bad)])
+                .await;
+            assert_eq!(
+                e.store.domain_retention(dom.parse().unwrap()).unwrap(),
+                None,
+                "{bad}"
+            );
+        }
+        root.post(
+            &e,
+            "/ui/retention/save",
+            &[("domain", &dom), ("days", "365")],
+        )
+        .await;
+        assert_eq!(
+            e.store.domain_retention(dom.parse().unwrap()).unwrap(),
+            Some(365)
+        );
+        assert_eq!(root.get(&e, "/ui/retention").await.status, StatusCode::OK);
+        assert!(
+            e.store
+                .recent_audit(10)
+                .unwrap()
+                .iter()
+                .any(|a| a.1 == "root@d1.org" && a.2.contains("read 0 audit copy")),
+            "{:?}",
+            e.store.recent_audit(10).unwrap()
+        );
+        root.post(&e, "/ui/retention/save", &[("domain", &dom), ("days", "")])
+            .await;
+        assert_eq!(
+            e.store.domain_retention(dom.parse().unwrap()).unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
