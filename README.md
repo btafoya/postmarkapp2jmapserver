@@ -6,7 +6,7 @@ A single-binary mail server for people who already use [Postmark](https://postma
 
 ## What it is
 
-- **No MTA, no IMAP, no CalDAV, no external database.** Postmark is the only transport (apps on the same host can submit by SMTP, optionally). One process, one SQLite file (WAL, `synchronous=FULL`), content-addressed blob files on disk.
+- **No MTA, no IMAP, no CalDAV, no external database** (Exchange protocols are optional, see below). Postmark is the only transport (apps on the same host can submit by SMTP, optionally). One process, one SQLite file (WAL, `synchronous=FULL`), content-addressed blob files on disk.
 - **Multi-user, multi-domain.** Local accounts, aliases and distribution lists, per-domain catch-all, plus-addressing, per-domain spam thresholds.
 - **Domain-centric web UI** (`/ui`, server-rendered HTML + htmx, Bootstrap embedded in the binary) for superadmins, domain admins and users.
 - **Hands-off Postmark and DNS setup**: the setup wizard creates the Postmark server, domain, inbound settings and webhooks, and writes the DNS records through the Cloudflare API.
@@ -22,6 +22,8 @@ A single-binary mail server for people who already use [Postmark](https://postma
 | **Scheduling** | iMIP both ways: invitations, updates, cancellations and replies as real mail; calendar replies update the organizer's event and leave a notification; email reminders for single events |
 | **Sharing** | Per-mailbox sharing with other users of the same domain (read, add, remove, keywords, submit); send-as with a `Sender` header; deleted-item recovery; mbox import/export |
 | **Sign-in** | Password + TOTP or passkeys (WebAuthn), recovery codes, OIDC provider (code + PKCE) for JMAP clients, API tokens; superadmins must enrol a second factor |
+| **Exchange protocols** | Optional (`P2J_EXCHANGE=on`): Autodiscover (POX, SOAP, JSON), ActiveSync 14.1/16.1, EWS (2010 SP2 to 2016) and MAPI over HTTP (EMSMDB, NSPI, offline address book), on the same port, for classic Outlook, Apple, Android, Thunderbird and exchangelib. Devices sign in with the account's email and an app password; everything is a translator onto the JMAP layer, so JMAP behaves as before. See [Exchange protocols](#exchange-protocols) |
+| **Audit copies and photos** | Per-domain retention of deleted events and contacts (off by default, read by superadmins only, expires on its own); account photos uploaded on `/ui/exchange` |
 | **Push** | EventSource and push subscriptions |
 | **Operations** | `install`, `doctor`, `init`, `upgrade` (with backup and automatic rollback), `uninstall`; `/healthz`; online backup |
 
@@ -69,6 +71,17 @@ Then point Caddy at `127.0.0.1:8080`, run `doctor` again without `--offline`, an
 
 `install` never overwrites an existing file; a different unit or binary is reported and left alone. Later: `postmark2jmap upgrade` (backs up, swaps the binary, restarts, rolls back if the service is not healthy) and `postmark2jmap uninstall` (keeps your data unless `--purge`, which asks you to type the data path).
 
+## Exchange protocols
+
+Off unless `P2J_EXCHANGE=on` (then restart); off, every Exchange path answers 404. Design and the list of gaps: [`DESIGN-exchange.md`](DESIGN-exchange.md) and [`REQUIREMENTS-exchange.md`](REQUIREMENTS-exchange.md).
+
+1. **Proxy.** Send `/mapi /EWS /Microsoft-Server-ActiveSync /autodiscover /Autodiscover /OAB` to the app (prefix kept) with a read timeout of at least 15 minutes (Ping, EWS streaming and notification waits hold requests open). Each mail domain also needs its own proxy site, with its own TLS certificate, for `autodiscover.<domain>`; the setup wizard adds only its DNS record (a CNAME to the public host) and never overwrites a record it did not create.
+2. **App password.** Each device gets its own on `/ui/exchange`, or `postmark2jmap exchange <email> <device name>`. It is shown once and only works on the Exchange paths; the account password is refused there.
+3. **Client.** Add an Exchange account with the email address and the app password. Windows needs classic Outlook, not the "new Outlook". If Outlook goes to a Microsoft sign-in, set `ExcludeExplicitO365Endpoint=1`, `ExcludeLastKnownGoodUrl=1`, `ExcludeHttpsRootDomain=0` and `AlwaysUseMSOAuthForAutoDiscover=0` (DWORD) under `HKCU\Software\Microsoft\Office\16.0\Outlook\AutoDiscover`.
+4. **Check.** `postmark2jmap doctor` probes the paths and the `autodiscover.<domain>` DNS record. `RUST_LOG=info,postmark2jmap=debug` logs every MAPI operation and the failing ones.
+
+Audit copies of deleted events and contacts are set per domain on `/ui/retention` (30 to 3650 days, off by default).
+
 ## Configuration
 
 Environment only (the unit reads `/etc/postmark2jmap.env`, mode 600). See [`deploy/postmark2jmap.env.example`](deploy/postmark2jmap.env.example).
@@ -79,6 +92,7 @@ Environment only (the unit reads `/etc/postmark2jmap.env`, mode 600). See [`depl
 | `P2J_DATA` | Data directory (default `data`; the unit sets `/var/lib/postmark2jmap`) |
 | `P2J_LISTEN` | Listen address (default `127.0.0.1:8080`) |
 | `P2J_SMTP_LISTEN` | Optional. `ADDR:PORT[,ADDR:PORT...]` (conventionally port 2525) for SMTP submission by apps on this host (Docker stacks, local processes); loopback, private and link-local addresses only. Logins are made on `/ui/smtp`; containers need the host firewall to allow their subnet to that port and should each use their own compose network (see `DESIGN-smtp-submission.md`) |
+| `P2J_EXCHANGE` | `on` serves the Exchange protocols (Autodiscover, ActiveSync, EWS, MAPI over HTTP); anything else leaves them off |
 | `P2J_KEY_FILE` | Key for encrypting stored integration tokens (the unit passes it as a systemd credential; create with `keygen <path>`) |
 | `P2J_MIN_FREE_MB` | Refuse inbound mail (so Postmark retries) below this free disk (default 100) |
 | `P2J_MAX_UPLOAD_MB` | Upload size cap |
@@ -96,7 +110,7 @@ postmark2jmap domain <name> | account <email> | password <email> | admin <email>
 postmark2jmap alias <address|*@domain> <account>...   quota <email> <MB|->   spam <domain> <junk|-> <discard|-> [days]
 postmark2jmap sieve <email> <file|-|off>   client [--first-party] <id> <redirect_uri>...   token <email>
 postmark2jmap backup <empty-dir>   export <email> <new-dir>   import <email> <mailbox> <file.mbox>
-postmark2jmap keygen <path>   reindex   totp-reset <email>
+postmark2jmap keygen <path>   reindex   totp-reset <email>   exchange <email> <device name>
 ```
 
 Run any command with wrong arguments for its usage line.
@@ -112,6 +126,7 @@ Run any command with wrong arguments for its usage line.
 ## Known gaps
 
 - **Not verified in the field:** real Bulwark and MailCraft sessions, a real Postmark inbound payload (the iMIP trust check relies on `X-Spam-Tests`/`DKIM_VALID_AU`), the `Sender` header on delegated sends, Gmail/Outlook rendering of invitations, a real browser and authenticator for passkeys (`assets/passkey.js` has never run), and every deploy command on a real host.
+- **Exchange protocols are barely field-tested:** classic Outlook for Windows signs in and opens the mailbox over MAPI; mail, calendar and contact sync in Outlook, sending, and every other client (Android, iOS, macOS, Thunderbird, Evolution, eM Client) have not been run against a real server. Not built: public folders, rules other than on the Inbox, send-on-behalf for delegates, device policy and remote wipe, EWS push subscriptions, rules translated to Sieve for MAPI. Full list: section 15 of [`DESIGN-exchange.md`](DESIGN-exchange.md).
 - Recurring calendar series get no email reminders and recurrence is expanded by the client, not the server.
 - Calendar and contacts sharing, `ShareNotification`, and push for shared accounts are not built.
 - Postmark is the only transport: no inbound SMTP, no relay, no IMAP or CalDAV, by design. The one SMTP listener is submission-only for apps on the same host (`P2J_SMTP_LISTEN`); it queues into the Postmark send path, with no TLS because it never leaves the host.
