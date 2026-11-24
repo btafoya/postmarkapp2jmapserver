@@ -13,6 +13,9 @@ use crate::{
 use exchange_proto::mapi::ErrorCode;
 use serde_json::{Value, json};
 
+/// Folder numbers from here up name the folders of `mapi_folders` (the fixed ones stop at 10).
+pub const VIRTUAL_BASE: u64 = 1000;
+
 /// Rights bits of a folder as the owner sees them are all set; a shared mailbox has the sharing bits.
 pub const ALL: u32 = 0xFFFF;
 
@@ -184,6 +187,34 @@ impl<'a> Mb<'a> {
             });
         }
         if self.own() {
+            let rows: Vec<(i64, String, String)> = self
+                .j
+                .store
+                .read(|c| {
+                    let mut s = c.prepare(
+                        "SELECT id, parent, name FROM mapi_folders WHERE account_id=? ORDER BY id",
+                    )?;
+                    let r = s.query_map([self.owner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                    Ok(r.collect::<Result<_, _>>()?)
+                })
+                .map_err(|_| ErrorCode::ERROR)?;
+            for (id, parent, name) in rows {
+                let Some(p) =
+                    Oid::from_jmap(self.owner, &parent).filter(|p| out.iter().any(|f| f.oid == *p))
+                else {
+                    continue;
+                };
+                out.push(Fi {
+                    oid: Oid::fixed(self.owner, VIRTUAL_BASE + id as u64),
+                    parent: Some(p),
+                    name,
+                    kind: FKind::Fixed,
+                    role: None,
+                    rights: ALL,
+                    total: 0,
+                    unread: 0,
+                });
+            }
             for f in model::folders(&self.acct()).map_err(|e| ec(&e))? {
                 let kind = match f.kind {
                     Kind::Mail | Kind::Notes => continue,

@@ -2171,3 +2171,54 @@ async fn a_registered_client_is_told_of_new_mail_in_the_execute_after_the_wake_u
     let again = raw.exec(&[], &rg.handles).await;
     assert!(again.rops.is_empty(), "each change is announced once");
 }
+
+/// Outlook makes Conflicts and its kin below a mail folder and then writes the default-folder entry ids back: neither may be refused (the first
+/// real client stopped at "the set of folders cannot be opened"). The folders are MAPI-only, so JMAP still sees the same mailboxes.
+#[tokio::test]
+async fn folders_below_a_mail_folder_are_kept_apart_and_entry_ids_can_be_written_back() {
+    let r = rig().await;
+    let mailboxes = |r: &Rig| {
+        jmap(r, r.uma, "Mailbox/get", serde_json::json!({"ids": null}))["list"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = mailboxes(&r);
+    let mut raw = Raw::connect(r.raw_app(), "uma@d.org", &r.uma_pw, &ids::dn(r.uma)).await;
+    let d = raw.exec(&rop_logon(&ids::dn(r.uma), 0), &[NONE]).await;
+    let inbox = logon_fids(&d.rops)[4];
+    let o = raw
+        .exec(&rop_open_folder(0, 1, inbox), &[d.handles[0], NONE])
+        .await;
+    let create = |name: &str, existing: u8| {
+        let mut v = vec![0x1C, 0, 1, 2, 1, 1, existing, 0];
+        v.extend([utf16(name), vec![0, 0], vec![0, 0]].concat());
+        v
+    };
+    let h = [d.handles[0], o.handles[1], NONE];
+    assert_eq!(raw.exec(&create("Conflicts", 0), &h).await.err(), 0);
+    assert_eq!(
+        raw.exec(&create("Conflicts", 0), &h).await.err(),
+        0x8004_0604,
+        "ecDuplicateName"
+    );
+    assert_eq!(
+        raw.exec(&create("Conflicts", 1), &h).await.err(),
+        0,
+        "opened when it exists"
+    );
+    assert_eq!(mailboxes(&r), before, "JMAP never sees it");
+    // PidTagAdditionalRenEntryIds written back on the inbox: no property problem
+    let mut set = vec![0x0A, 0, 1];
+    let value = [0x02u8, 0x01, 0xD8, 0x36, 2, 0, 1, 2];
+    set.extend_from_slice(&((2 + value.len()) as u16).to_le_bytes());
+    set.extend_from_slice(&1u16.to_le_bytes());
+    set.extend_from_slice(&value);
+    let s = raw.exec(&set, &[d.handles[0], o.handles[1]]).await;
+    assert_eq!(s.err(), 0);
+    assert_eq!(
+        u16::from_le_bytes([s.rops[6], s.rops[7]]),
+        0,
+        "no property problems"
+    );
+}

@@ -292,9 +292,14 @@ impl<'a, 'o> Ctx<'a, 'o> {
             return Err(RopError::Code(ErrorCode::ACCESS_DENIED));
         }
         let p = self.folder(owner, &parent)?;
-        // folders are mailboxes, which JMAP keeps flat: they can be made under the top of the store only
+        tracing::debug!(name = %text_of(&r.display_name), parent = %p.name, kind = ?p.kind, folder_type = r.folder_type, "mapi create folder");
+        // folders are mailboxes, which JMAP keeps flat: real ones can be made under the top of the store only; below a mail folder (Outlook's
+        // Sync Issues\Conflicts) the folder is kept apart in mapi_folders and holds no items
         if !(p.kind == FKind::Fixed && p.oid.n == fixed::IPM_SUBTREE) {
-            return Err(RopError::Code(ErrorCode::NOT_SUPPORTED));
+            if !matches!(p.kind, FKind::Mail | FKind::Fixed) || r.folder_type == 2 {
+                return Err(RopError::Code(ErrorCode::NOT_SUPPORTED));
+            }
+            return self.create_virtual_folder(rop, r, owner, &p);
         }
         if r.folder_type == 2 {
             return Err(RopError::Code(ErrorCode::NOT_SUPPORTED));
@@ -342,6 +347,64 @@ impl<'a, 'o> Ctx<'a, 'o> {
             &CreateFolderResponse {
                 folder_id: oid.to_eid(self.me()),
                 existing: None,
+            },
+        )
+    }
+
+    fn create_virtual_folder(
+        &mut self,
+        rop: &DecodedRop<'_>,
+        r: &exchange_proto::mapi::rop::requests::CreateFolder<'_>,
+        owner: u32,
+        parent: &super::mbox::Fi,
+    ) -> RopResult {
+        let name = text_of(&r.display_name).trim().to_string();
+        if name.is_empty() || name.len() > 255 {
+            return Err(RopError::Code(ErrorCode::INVALID_PARAM));
+        }
+        let all = self.folders(owner)?.clone();
+        let existing = all
+            .iter()
+            .find(|f| f.parent == Some(parent.oid) && f.name.eq_ignore_ascii_case(&name))
+            .map(|f| f.oid);
+        let oid = match existing {
+            Some(_) if !r.open_existing => return Err(RopError::Code(ErrorCode::DUPLICATE_NAME)),
+            Some(o) => o,
+            None => {
+                // ponytail: 200 per account is Outlook's handful of Sync Issues folders with room to spare
+                let made = self.j.store.read(|c| {
+                    let n: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM mapi_folders WHERE account_id=?",
+                        [owner],
+                        |r| r.get(0),
+                    )?;
+                    if n >= 200 {
+                        return Ok(None);
+                    }
+                    c.execute(
+                        "INSERT INTO mapi_folders (account_id, parent, name) VALUES (?,?,?)",
+                        rusqlite::params![owner, parent.oid.jmap(), name],
+                    )?;
+                    Ok(Some(c.last_insert_rowid()))
+                });
+                let id = made
+                    .ok()
+                    .flatten()
+                    .ok_or(RopError::Code(ErrorCode::QUOTA_EXCEEDED))?;
+                self.forget_folders();
+                Oid::fixed(owner, super::mbox::VIRTUAL_BASE + id as u64)
+            }
+        };
+        self.set_output(r.output_handle_index, Obj::Folder(Fol { owner, oid }))?;
+        self.respond(
+            rop,
+            r.output_handle_index,
+            &CreateFolderResponse {
+                folder_id: oid.to_eid(self.me()),
+                existing: existing.map(|_| exchange_proto::mapi::rop::responses::ExistingFolder {
+                    has_rules: false,
+                    ghosted: None,
+                }),
             },
         )
     }
@@ -885,6 +948,8 @@ impl<'a, 'o> Ctx<'a, 'o> {
                             }
                         } else if tag.id().is_named()
                             || tag.id().0 >= 0x6600
+                            // 0x36xx: the default-folder entry ids Outlook writes back after it makes Sync Issues and the like
+                            || (0x3600..=0x36FF).contains(&tag.id().0)
                             || tag == tags::CONTAINER_CLASS
                             || tag == tags::ATTRIBUTE_HIDDEN
                         {
@@ -900,16 +965,8 @@ impl<'a, 'o> Ctx<'a, 'o> {
                     super::items::save_props(store, fo, 'f', &oid.jmap(), &bag);
                     Ok(())
                 }
-                Some(Obj::Logon { .. }) => {
-                    for (n, (tag, _)) in r.property_values.iter().enumerate() {
-                        problems.push(PropertyProblem {
-                            index: n as u16,
-                            tag,
-                            error: ErrorCode::ACCESS_DENIED,
-                        });
-                    }
-                    Ok(())
-                }
+                // ponytail: store-level settings Outlook writes are accepted and not kept (the store has no place for them)
+                Some(Obj::Logon { .. }) => Ok(()),
                 _ => Err(RopError::Code(ErrorCode::NOT_SUPPORTED)),
             }
         })();

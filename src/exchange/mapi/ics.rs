@@ -220,9 +220,10 @@ impl Ctx<'_, '_> {
             R::SynchronizationImportMessageChange(r) => self.import_message_change(rop, r),
             R::SynchronizationImportDeletes(r) => self.import_deletes(rop, index, r),
             R::SynchronizationImportReadStateChanges(r) => self.import_read_states(rop, index, r),
-            R::SynchronizationImportHierarchyChange(_) | R::SynchronizationImportMessageMove(_) => {
-                Err(RopError::Code(ErrorCode::NOT_SUPPORTED))
+            R::SynchronizationImportHierarchyChange(h) => {
+                self.import_hierarchy_change(rop, index, h)
             }
+            R::SynchronizationImportMessageMove(_) => Err(RopError::Code(ErrorCode::NOT_SUPPORTED)),
             R::FastTransferSourceCopyMessages(_)
             | R::FastTransferSourceCopyFolder(_)
             | R::FastTransferSourceCopyTo(_)
@@ -621,19 +622,25 @@ impl Ctx<'_, '_> {
 
     fn get_transfer_state(&mut self, rop: &DecodedRop<'_>, out: u8) -> RopResult {
         let h = self.input(rop.header.input_handle)?;
-        let Some(Obj::Sync(s)) = self.s.objs.get_mut(&h) else {
-            return Err(RopError::Code(ErrorCode::NOT_SUPPORTED));
+        let (mode, hier, state) = match self.s.objs.get_mut(&h) {
+            Some(Obj::Sync(s)) => (
+                s.enc.string_mode(),
+                s.hier,
+                if s.planned {
+                    s.next.clone()
+                } else {
+                    s.upload.state().clone()
+                },
+            ),
+            // a collector (an upload) reports the state the client sent
+            Some(Obj::Collector(c)) => (StringMode::Unicode, !c.contents, c.upload.state().clone()),
+            _ => return Err(RopError::Code(ErrorCode::NOT_SUPPORTED)),
         };
-        let mut enc = FxEncoder::new(s.enc.string_mode());
-        let kind = if s.hier {
+        let mut enc = FxEncoder::new(mode);
+        let kind = if hier {
             SyncKind::Hierarchy
         } else {
             SyncKind::Contents
-        };
-        let state = if s.planned {
-            s.next.clone()
-        } else {
-            s.upload.state().clone()
         };
         fx(enc.state(&state, kind))?;
         let data = enc.take(usize::MAX).0.to_vec();
@@ -650,6 +657,81 @@ impl Ctx<'_, '_> {
         }
         Oid::from_eid(self.me(), Eid::new(repl_id(owner, self.me()), g.counter))
             .filter(|o| o.owner == owner)
+    }
+
+    /// Outlook writes its default folders back (same source key, same name): a folder we already have is accepted as it is, a plain new one is made.
+    /// ponytail: no rename or move, no change-number bookkeeping; upload state is echoed back as sent.
+    fn import_hierarchy_change(
+        &mut self,
+        rop: &DecodedRop<'_>,
+        index: u8,
+        r: &exchange_proto::mapi::rop::requests::SynchronizationImportHierarchyChange<'_>,
+    ) -> RopResult {
+        let (owner, root) = match self.obj(rop.header.input_handle)? {
+            Obj::Collector(c) if !c.contents => (c.fol.owner, c.fol.oid),
+            _ => return Err(RopError::Code(ErrorCode::NOT_SUPPORTED)),
+        };
+        if owner != self.me() {
+            return Err(RopError::Code(ErrorCode::ACCESS_DENIED));
+        }
+        let (mut key, mut name) = (None, String::new());
+        for (tag, v) in r.hierarchy_values.iter() {
+            if tag.id() == tags::SOURCE_KEY.id() {
+                if let PropValue::Binary(b) = v {
+                    key = Some(b.to_vec());
+                }
+            } else if tag.id() == tags::DISPLAY_NAME.id() {
+                name = super::table::text_of_value(&v.to_owned_value());
+            }
+        }
+        let known = key
+            .as_deref()
+            .and_then(|k| self.source_to_oid(owner, k))
+            .and_then(|o| {
+                self.folders(owner)
+                    .ok()?
+                    .iter()
+                    .find(|f| f.oid == o)
+                    .cloned()
+            });
+        let oid = if let Some(f) = known {
+            f.oid
+        } else {
+            let mut class = String::new();
+            for (tag, v) in r.property_values.iter() {
+                if tag.id() == tags::CONTAINER_CLASS.id() {
+                    class = super::table::text_of_value(&v.to_owned_value());
+                }
+            }
+            let name = name.trim().to_string();
+            let plain = class.is_empty() || class.starts_with("IPF.Note");
+            if !plain || name.is_empty() || name.len() > 255 || root.n != ids::fixed::IPM_SUBTREE {
+                return Err(RopError::Code(ErrorCode::NOT_SUPPORTED));
+            }
+            let all = self.folders(owner)?.clone();
+            if let Some(e) = all
+                .iter()
+                .find(|f| f.parent == Some(root) && f.name.eq_ignore_ascii_case(&name))
+            {
+                e.oid
+            } else {
+                let res = self.mb(owner).call(
+                    "Mailbox/set",
+                    serde_json::json!({"create": {"n": {"name": name}}}),
+                )?;
+                let id = res["created"]["n"]["id"]
+                    .as_str()
+                    .ok_or(RopError::Code(ErrorCode::ERROR))?;
+                self.forget_folders();
+                Oid::from_jmap(owner, id).ok_or(RopError::Code(ErrorCode::ERROR))?
+            }
+        };
+        tracing::debug!(folder = %name, id = ?oid, "mapi hierarchy upload accepted");
+        self.respond(
+            rop,
+            index,
+            &exchange_proto::mapi::rop::responses::SynchronizationImportHierarchyChangeResponse,
+        )
     }
 
     fn import_message_change(

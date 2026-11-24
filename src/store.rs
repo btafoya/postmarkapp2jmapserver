@@ -145,6 +145,9 @@ CREATE TABLE IF NOT EXISTS eas_device (
 CREATE TABLE IF NOT EXISTS exchange_props (
   account_id INTEGER NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, tag INTEGER NOT NULL, value BLOB NOT NULL,
   PRIMARY KEY (account_id, kind, id, tag)) WITHOUT ROWID;
+-- Folders Outlook makes below a mail folder (Conflicts below Sync Issues and the like): JMAP mailboxes are flat, so they live here, hold no items, and are listed as MAPI folders only.
+CREATE TABLE IF NOT EXISTS mapi_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, parent TEXT NOT NULL, name TEXT NOT NULL, UNIQUE (account_id, parent, name));
 CREATE TABLE IF NOT EXISTS mapi_state (
   account_id INTEGER NOT NULL, device_id TEXT NOT NULL, folder TEXT NOT NULL, idset BLOB NOT NULL, updated INTEGER NOT NULL,
   PRIMARY KEY (account_id, device_id, folder)) WITHOUT ROWID;

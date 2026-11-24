@@ -492,6 +492,11 @@ pub fn execute(j: &Jmap, s: &mut Session, body: &[u8]) -> Outcome {
             let index = response_index(&rop);
             let previous = ctx.handle_at(index);
             let wmark = ctx.w.mark();
+            tracing::debug!(
+                rop = rop.header.id.name().unwrap_or("?"),
+                input = rop.header.input_handle,
+                "mapi rop"
+            );
             let code = match dispatch(&mut ctx, &rop, index) {
                 Ok(()) => None,
                 Err(RopError::Code(c)) => Some(c),
