@@ -216,7 +216,7 @@ async fn request_body_size_is_limited_after_sign_in() {
 #[tokio::test]
 async fn schema_versions_before_2010_sp2_and_impersonation_are_faults() {
     let e = setup();
-    for v in ["Exchange2007_SP1", "Exchange2010", "NotAVersion"] {
+    for v in ["NotAVersion"] {
         let (s, _, b) = raw(
             &e,
             "POST",
@@ -228,6 +228,8 @@ async fn schema_versions_before_2010_sp2_and_impersonation_are_faults() {
         assert!(b.contains("ErrorInvalidServerVersion"), "{v}: {b}");
     }
     for v in [
+        "Exchange2007_SP1",
+        "Exchange2010",
         "Exchange2010_SP2",
         "Exchange2013",
         "Exchange2013_SP1",

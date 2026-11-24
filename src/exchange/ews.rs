@@ -349,8 +349,9 @@ fn version_for(
     match requested {
         None => Ok(top),
         Some(r) => match r.known {
-            Some(v) if v >= ExchangeVersion::Exchange2010Sp2 => Ok(top.clamped(Some(v))),
-            _ => Err(
+            // Older known versions (Evolution asks for 2007_SP1) are answered in the 2010_SP2 schema, like a real 2016 server.
+            Some(v) => Ok(top.clamped(Some(v.max(ExchangeVersion::Exchange2010Sp2)))),
+            None => Err(
                 "The specified server version is not supported; use Exchange2010_SP2 to Exchange2016.",
             ),
         },
