@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub struct Integrations {
     pub cf_base: String,
     pub pm_base: String,
-    /// Exchange protocols are on: each domain also gets `autodiscover.<domain>`, a CNAME to the mail host.
+    /// Exchange protocols are on: each domain also gets `autodiscover.<domain>` and `exchange.<domain>`, CNAMEs to the mail host.
     pub exchange: bool,
 }
 
@@ -257,12 +257,15 @@ fn desired_records(
 ) -> Vec<Desired> {
     let mut want = records(d, dkim_host, dkim_value, return_path, return_cname);
     if let Some(host) = autodiscover {
-        want.push(Desired {
-            kind: "CNAME".into(),
-            name: format!("autodiscover.{}", d.name),
-            content: host.into(),
-            priority: None,
-        });
+        // exchange.<domain>: Evolution and others default to that name
+        for label in ["autodiscover", "exchange"] {
+            want.push(Desired {
+                kind: "CNAME".into(),
+                name: format!("{label}.{}", d.name),
+                content: host.into(),
+                priority: None,
+            });
+        }
     }
     want
 }
@@ -829,11 +832,14 @@ mod tests {
                 "{:?}",
                 cf.records
             );
-            assert_eq!(cf.records.len(), 4);
+            assert!(cf.records.iter().any(|x| x["type"] == "CNAME"
+                && x["name"] == "exchange.example.com"
+                && x["content"] == "mail.test"));
+            assert_eq!(cf.records.len(), 5);
         }
         // a second run changes nothing
         run(&env(&r), r.id).await.unwrap();
-        assert_eq!(r.cf.lock().unwrap().records.len(), 4);
+        assert_eq!(r.cf.lock().unwrap().records.len(), 5);
         // somebody else's autodiscover record is reported and left alone
         let r2 = rig(true).await;
         r2.cf.lock().unwrap().records.push(serde_json::json!({"id": "x1", "type": "CNAME", "name": "autodiscover.example.com", "content": "elsewhere.example.net", "comment": "someone"}));

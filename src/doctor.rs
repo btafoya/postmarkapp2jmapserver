@@ -502,8 +502,9 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
                                 .and_then(|rows| rows.collect())
                         })
                         .unwrap_or_default();
-                    for name in domains {
-                        let host = format!("autodiscover.{name}");
+                    for host in domains.iter().flat_map(|name| {
+                        ["autodiscover", "exchange"].map(|l| format!("{l}.{name}"))
+                    }) {
                         let resolves = tokio::net::lookup_host((host.as_str(), 443))
                             .await
                             .is_ok_and(|mut a| a.next().is_some());

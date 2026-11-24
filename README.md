@@ -85,11 +85,11 @@ Add `P2J_EXCHANGE=on` to `/etc/postmark2jmap.env` and `sudo systemctl restart po
 
 - Send these prefixes to the app, prefix kept (this is automatic if the proxy sends the whole host to the app, as [`deploy/Caddyfile`](deploy/Caddyfile) does): `/mapi`, `/EWS`, `/Microsoft-Server-ActiveSync`, `/autodiscover`, `/Autodiscover`, `/OAB` and `/oab`. If the proxy matches paths by prefix, list both spellings.
 - Read timeout of at least 15 minutes: ActiveSync Ping, EWS streaming and MAPI notification waits hold a request open. Caddy sets none; ServanaGo and nginx need it set.
-- **Give every mail domain its own site for `autodiscover.<domain>`** (same upstream, its own TLS certificate; the Caddyfile has a commented example). Outlook, iOS and Android look there first, and without a certificate the handshake fails.
+- **Give every mail domain its own sites for `autodiscover.<domain>` and `exchange.<domain>`** (same upstream, own TLS certificate; the Caddyfile has a commented example). Outlook, iOS and Android look at `autodiscover.` first, Evolution defaults to `exchange.` (`https://exchange.<domain>/EWS/Exchange.asmx`), and without a certificate the handshake fails.
 
 ### 3. DNS
 
-`autodiscover.<domain>` must be a CNAME to the mail host. With Exchange on, the domain's Setup page (Run setup, needs the Cloudflare token) adds it, and re-running setup on an existing domain adds only what is missing. The wizard never overwrites a record it did not create: a foreign `autodiscover` record is reported as a conflict and you remove it yourself. Without Cloudflare, create the CNAME by hand. `postmark2jmap doctor` checks the paths and the record.
+`autodiscover.<domain>` and `exchange.<domain>` must be CNAMEs to the mail host. With Exchange on, the domain's Setup page (Run setup, needs the Cloudflare token) adds both, and re-running setup on an existing domain adds only what is missing. The wizard never overwrites a record it did not create: a foreign `autodiscover` record is reported as a conflict and you remove it yourself. Without Cloudflare, create the CNAME by hand. `postmark2jmap doctor` checks the paths and the record.
 
 ### 4. One app password per device
 
