@@ -624,6 +624,11 @@ async fn mail_is_listed_read_changed_moved_and_deleted() {
         kw.get("$flagged").is_some() && kw.get("work").is_some(),
         "{kw}"
     );
+    // an extended property (Evolution writes the icon index) is accepted, not stored
+    let ext = format!(
+        r#"<m:UpdateItem ConflictResolution="AlwaysOverwrite"><m:ItemChanges><t:ItemChange><t:ItemId Id="{id}"/><t:Updates><t:SetItemField><t:ExtendedFieldURI PropertyTag="0x1080" PropertyType="Integer"/><t:Message><t:ExtendedProperty><t:ExtendedFieldURI PropertyTag="0x1080" PropertyType="Integer"/><t:Value>261</t:Value></t:ExtendedProperty></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#
+    );
+    ok(&ews(&e, &e.auth, &ext).await);
     // a received message's subject is read-only
     let subj = format!(
         r#"<m:UpdateItem ConflictResolution="AlwaysOverwrite"><m:ItemChanges><t:ItemChange><t:ItemId Id="{id}"/><t:Updates><t:SetItemField><t:FieldURI FieldURI="item:Subject"/><t:Message><t:Subject>Changed</t:Subject></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges></m:UpdateItem>"#

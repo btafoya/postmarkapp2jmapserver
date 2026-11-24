@@ -1174,6 +1174,12 @@ fn mail_patch(changes: &[&ItemChange<'_>]) -> R<serde_json::Map<String, Value>> 
             ItemChange::Delete(Path::Field(UnindexedField::ItemCategories)) => {
                 p.insert("categories".into(), json!([]));
             }
+            // ponytail: extended properties (Evolution writes icon index, last verb, its own flags) are accepted and not stored
+            ItemChange::Set {
+                path: Path::Extended(_),
+                ..
+            }
+            | ItemChange::Delete(Path::Extended(_)) => {}
             ItemChange::Set {
                 path: Path::Field(f),
                 ..
