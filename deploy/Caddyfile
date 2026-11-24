@@ -8,3 +8,12 @@ mail.example.com {
 		health_uri /healthz
 	}
 }
+
+# Only with P2J_EXCHANGE=on. Outlook, iOS and Android look for autodiscover.<domain> first: one site per mail domain, same upstream
+# (Caddy gets the certificate itself; the DNS record is a CNAME to mail.example.com, which the setup wizard adds). Everything under
+# mail.example.com above already reaches the Exchange paths; Caddy sets no read timeout, which Ping and EWS streaming need (15 minutes or more).
+#autodiscover.example.com {
+#	reverse_proxy 127.0.0.1:8080 {
+#		flush_interval -1
+#	}
+#}

@@ -75,12 +75,52 @@ Then point Caddy at `127.0.0.1:8080`, run `doctor` again without `--offline`, an
 
 Off unless `P2J_EXCHANGE=on` (then restart); off, every Exchange path answers 404. Design and the list of gaps: [`DESIGN-exchange.md`](DESIGN-exchange.md) and [`REQUIREMENTS-exchange.md`](REQUIREMENTS-exchange.md).
 
-1. **Proxy.** Send `/mapi /EWS /Microsoft-Server-ActiveSync /autodiscover /Autodiscover /OAB` to the app (prefix kept) with a read timeout of at least 15 minutes (Ping, EWS streaming and notification waits hold requests open). Each mail domain also needs its own proxy site, with its own TLS certificate, for `autodiscover.<domain>`; the setup wizard adds only its DNS record (a CNAME to the public host) and never overwrites a record it did not create.
-2. **App password.** Each device gets its own on `/ui/exchange`, or `postmark2jmap exchange <email> <device name>`. It is shown once and only works on the Exchange paths; the account password is refused there.
-3. **Client.** Add an Exchange account with the email address and the app password. Windows needs classic Outlook, not the "new Outlook". If Outlook goes to a Microsoft sign-in, set `ExcludeExplicitO365Endpoint=1`, `ExcludeLastKnownGoodUrl=1`, `ExcludeHttpsRootDomain=0` and `AlwaysUseMSOAuthForAutoDiscover=0` (DWORD) under `HKCU\Software\Microsoft\Office\16.0\Outlook\AutoDiscover`.
-4. **Check.** `postmark2jmap doctor` probes the paths and the `autodiscover.<domain>` DNS record. `RUST_LOG=info,postmark2jmap=debug` logs every MAPI operation and the failing ones.
+What you need first: a working install with at least one domain and one mailbox account (everything above), a public `https://` address, and a proxy you control. Nothing here changes JMAP, the UI or the hooks.
 
-Audit copies of deleted events and contacts are set per domain on `/ui/retention` (30 to 3650 days, off by default).
+### 1. Turn it on
+
+Add `P2J_EXCHANGE=on` to `/etc/postmark2jmap.env` and `sudo systemctl restart postmark2jmap`. Check from outside: `https://mail.example.com/autodiscover/autodiscover.json/v1.0/you@example.com?Protocol=ActiveSync` answers JSON, and `/Microsoft-Server-ActiveSync` answers 401 (it answers 404 while the switch is off).
+
+### 2. Proxy
+
+- Send these prefixes to the app, prefix kept (this is automatic if the proxy sends the whole host to the app, as [`deploy/Caddyfile`](deploy/Caddyfile) does): `/mapi`, `/EWS`, `/Microsoft-Server-ActiveSync`, `/autodiscover`, `/Autodiscover`, `/OAB` and `/oab`. If the proxy matches paths by prefix, list both spellings.
+- Read timeout of at least 15 minutes: ActiveSync Ping, EWS streaming and MAPI notification waits hold a request open. Caddy sets none; ServanaGo and nginx need it set.
+- **Give every mail domain its own site for `autodiscover.<domain>`** (same upstream, its own TLS certificate; the Caddyfile has a commented example). Outlook, iOS and Android look there first, and without a certificate the handshake fails.
+
+### 3. DNS
+
+`autodiscover.<domain>` must be a CNAME to the mail host. With Exchange on, the domain's Setup page (Run setup, needs the Cloudflare token) adds it, and re-running setup on an existing domain adds only what is missing. The wizard never overwrites a record it did not create: a foreign `autodiscover` record is reported as a conflict and you remove it yourself. Without Cloudflare, create the CNAME by hand. `postmark2jmap doctor` checks the paths and the record.
+
+### 4. One app password per device
+
+Sign in to `/ui`, open **Exchange devices** (`/ui/exchange`), name the device and create it; or on the host `sudo -u postmark2jmap env P2J_DATA=/var/lib/postmark2jmap postmark2jmap exchange you@example.com "Work laptop"`. The password is shown once and is stored hashed; it works on the Exchange paths only, and the account password is refused there. Delete it on the same page to revoke the device. A photo for the account (JPEG or PNG, up to 256 KiB and 648 by 648) is uploaded on that page too.
+
+### 5. Add the account on the device
+
+Use the full email address as the user name and the app password as the password. Only classic Outlook for Windows has been run against this server; the other rows are the clients' normal Exchange flows and may need adjusting. The server name is found by Autodiscover; if a client asks, it is `mail.example.com`.
+
+| Client | How |
+|---|---|
+| **Outlook for Windows** | Classic Outlook only (turn off "New Outlook"). File, Add Account (or Control Panel, Mail, E-mail Accounts, New), enter the address and the app password. If it goes to a Microsoft sign-in, set these DWORD values under `HKCU\Software\Microsoft\Office\16.0\Outlook\AutoDiscover` and restart Outlook: `ExcludeExplicitO365Endpoint=1`, `ExcludeLastKnownGoodUrl=1`, `ExcludeHttpsRootDomain=0`, `AlwaysUseMSOAuthForAutoDiscover=0`. It uses MAPI over HTTP, then EWS |
+| **iPhone, iPad** | Settings, Mail, Accounts, Add Account, Microsoft Exchange; email and password, then Configure Manually if asked and enter `mail.example.com` (ActiveSync) |
+| **Android** (Gmail, Samsung Email, Nine) | Add account, Exchange or "Exchange and Office 365"; email, app password; server `mail.example.com`, SSL on |
+| **Mac** (Mail, Calendar, Contacts) and **Outlook for Mac** | Add an Exchange account with the address and app password (EWS) |
+| **Thunderbird, Evolution, eM Client** | Exchange (EWS) account; Thunderbird calendars and contacts need TbSync (ActiveSync) |
+| **exchangelib** | `Credentials(email, app_password)` with `Configuration(service_endpoint="https://mail.example.com/EWS/Exchange.asmx", auth_type=BASIC)` |
+
+An address is answered only for the account's own address or an alias that delivers to it. Notes appear as a Notes folder (emails in a mailbox with role `notes`, made when a client first asks); tasks are the default calendar's tasks.
+
+### 6. Audit copies (optional)
+
+Where the law requires a record of deleted events and contacts, open **Audit copies** (`/ui/retention`) as a superadmin and set days for the domain (30 to 3650; 2555 is seven years; empty is off). The last stored version of everything deleted from the domain's accounts, by any client, is kept until it expires; only a superadmin can read it, each read is audited, and nobody can restore or remove a copy early. Deletions made before it was turned on leave nothing.
+
+### Troubleshooting
+
+- 404 on every path: `P2J_EXCHANGE` is not `on` or the service was not restarted. 401 on a path with a browser: normal, the client sends credentials.
+- TLS error on `autodiscover.<domain>`: no site or certificate for that host (step 2). Check with `curl -v https://autodiscover.<domain>/`.
+- A client signs in but shows nothing or an odd error: `RUST_LOG=info,postmark2jmap=debug` in a systemd drop-in logs every MAPI operation and the failing ones; the normal log shows only HTTP status codes.
+- The CLI says "No mailbox account has that address" for an account that exists: `P2J_DATA` was not set, so it opened an empty `./data`.
+- Status and gaps: [`DESIGN-exchange.md`](DESIGN-exchange.md) section 15 and the Known gaps below.
 
 ## Configuration
 
