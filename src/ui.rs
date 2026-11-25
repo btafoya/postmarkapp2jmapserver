@@ -2498,6 +2498,19 @@ mod tests {
                 && page.headers[header::CACHE_CONTROL] == "no-store"
         );
 
+        // htmx drops 4xx bodies by default, so a failed login showed no message; nav.js must swap them in
+        let nav = send(
+            &e.app,
+            Request::get("/ui/assets/nav.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            nav.body.contains("htmx:beforeSwap"),
+            "nav.js must swap 4xx HTML pages (login error banner)"
+        );
+
         // wrong password: no cookie; cross-origin login refused
         let bad = send(
             &e.app,
