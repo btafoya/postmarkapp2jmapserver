@@ -593,6 +593,7 @@ async fn asset(Path(name): Path<String>) -> Response {
             include_bytes!("../assets/photo.js"),
             "text/javascript; charset=utf-8",
         ),
+        "favicon.svg" => (include_bytes!("../assets/favicon.svg"), "image/svg+xml"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     // ponytail: our own assets change with each release and are small, so no day-long cache; the vendored ones keep it
@@ -2506,6 +2507,19 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        let icon = send(
+            &e.app,
+            Request::get("/ui/assets/favicon.svg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            icon.status == StatusCode::OK
+                && icon.headers[header::CONTENT_TYPE] == "image/svg+xml"
+                && page.body.contains(r#"href="/ui/assets/favicon.svg""#),
+            "favicon is served and linked"
+        );
         assert!(
             nav.body.contains("htmx:beforeSwap"),
             "nav.js must swap 4xx HTML pages (login error banner)"
