@@ -103,7 +103,7 @@ Use the full email address as the user name and the app password as the password
 |---|---|
 | **Outlook for Windows** | Classic Outlook only (turn off "New Outlook"). File, Add Account (or Control Panel, Mail, E-mail Accounts, New), enter the address and the app password. If it goes to a Microsoft sign-in, set these DWORD values under `HKCU\Software\Microsoft\Office\16.0\Outlook\AutoDiscover` and restart Outlook: `ExcludeExplicitO365Endpoint=1`, `ExcludeLastKnownGoodUrl=1`, `ExcludeHttpsRootDomain=0`, `AlwaysUseMSOAuthForAutoDiscover=0`. It uses MAPI over HTTP, then EWS |
 | **iPhone, iPad** | Settings, Mail, Accounts, Add Account, Microsoft Exchange; email and password, then Configure Manually if asked and enter `mail.example.com` (ActiveSync) |
-| **Android** (Gmail, Samsung Email, Nine) | Add account, Exchange or "Exchange and Office 365"; email, app password; server `mail.example.com`, SSL on |
+| **Android** (Gmail, Samsung Email, Nine) | Add account, Exchange or "Exchange and Office 365"; email, app password, then **Manual setup / Advanced settings**. User name is the full email address (`you@example.com`); the **Domain** field can stay empty (a `DOMAIN\user` sign-in is accepted too: `example.com\you` and `example.com\you@example.com` both mean `you@example.com`). Server `mail.example.com`, SSL on |
 | **Mac** (Mail, Calendar, Contacts) and **Outlook for Mac** | Add an Exchange account with the address and app password (EWS) |
 | **Thunderbird, Evolution, eM Client** | Exchange (EWS) account; Thunderbird calendars and contacts need TbSync (ActiveSync) |
 | **exchangelib** | `Credentials(email, app_password)` with `Configuration(service_endpoint="https://mail.example.com/EWS/Exchange.asmx", auth_type=BASIC)` |
@@ -119,6 +119,7 @@ Where the law requires a record of deleted events and contacts, open **Audit cop
 - 404 on every path: `P2J_EXCHANGE` is not `on` or the service was not restarted. 401 on a path with a browser: normal, the client sends credentials.
 - TLS error on `autodiscover.<domain>`: no site or certificate for that host (step 2). Check with `curl -v https://autodiscover.<domain>/`.
 - A client signs in but shows nothing or an odd error: `RUST_LOG=info,postmark2jmap=debug` in a systemd drop-in logs every MAPI operation and the failing ones; the normal log shows only HTTP status codes.
+- Android Exchange cannot sign in: open Advanced settings, set the user name to the full email address (Domain empty, or the mail domain) and use an app password, not the account password.
 - The CLI says "No mailbox account has that address" for an account that exists: `P2J_DATA` was not set, so it opened an empty `./data`.
 - Status and gaps: [`DESIGN-exchange.md`](DESIGN-exchange.md) section 15 and the Known gaps below.
 

@@ -151,6 +151,20 @@ pub fn login(store: &Store, lim: &Limiter, email: &str, pw: &str) -> Result<Logi
     Ok(Login::Invalid)
 }
 
+/// Clients with a Domain field (Android) send `DOMAIN\user`: the part after the backslash is the email, or a name that belongs to DOMAIN. Anything unusable stays as typed and fails the lookup.
+fn sign_in_name(user: &str) -> String {
+    match user.rsplit_once('\\') {
+        Some((d, u)) if !d.is_empty() && !u.is_empty() => {
+            if u.contains('@') {
+                u.to_string()
+            } else {
+                format!("{u}@{d}")
+            }
+        }
+        _ => user.to_string(),
+    }
+}
+
 /// The account behind a request's Basic header, or the response to send instead.
 pub(crate) fn gate(j: &Jmap, h: &HeaderMap) -> std::result::Result<u32, Response> {
     let deny = || {
@@ -169,7 +183,7 @@ pub(crate) fn gate(j: &Jmap, h: &HeaderMap) -> std::result::Result<u32, Response
     let Some((user, pw)) = cred.as_deref().and_then(|c| c.split_once(':')) else {
         return Err(deny());
     };
-    match login(&j.store, &j.limiter, user, pw) {
+    match login(&j.store, &j.limiter, &sign_in_name(user), pw) {
         Ok(Login::Ok(acct)) => Ok(acct),
         Ok(Login::Invalid) => Err(deny()),
         Ok(Login::Locked) => Err(StatusCode::TOO_MANY_REQUESTS.into_response()),
@@ -554,6 +568,33 @@ mod tests {
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         let (s, _, _) = send(&e, "POST", uri, Some(&basic("uma@d1.org", &app_pw)), &body).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn domain_backslash_user_forms_sign_in_as_the_email() {
+        let e = setup();
+        let pw =
+            e.j.store
+                .exchange_credential_create("uma@d1.org", "phone")
+                .unwrap();
+        let uri = "/autodiscover/autodiscover.xml";
+        let body = MOBILE.replace("EMAIL", "uma@d1.org");
+        let status = |user: &str| {
+            let (e, body, auth) = (&e, &body, basic(user, &pw));
+            async move { send(e, "POST", uri, Some(&auth), body).await.0 }
+        };
+        for ok in [
+            "uma@d1.org",
+            "d1.org\\uma@d1.org",
+            "d1.org\\uma",
+            "D1.ORG\\UMA",
+        ] {
+            assert_eq!(status(ok).await, StatusCode::OK, "{ok}");
+        }
+        // a bare name has no domain to resolve; another domain's prefix does not reach this mailbox
+        for bad in ["uma", "d2.org\\uma", "\\uma", "d1.org\\"] {
+            assert_eq!(status(bad).await, StatusCode::UNAUTHORIZED, "{bad}");
+        }
     }
 
     #[tokio::test]
