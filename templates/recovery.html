@@ -2,7 +2,7 @@
 {% block title %}Recovery codes{% endblock %}
 {% block content %}
 <h1 class="h3 mb-3">Two-factor authentication is on</h1>
-<div class="card mb-4" style="max-width: 32rem"><div class="card-body">
+<div class="card narrow mb-4"><div class="card-body">
   <p>Save these recovery codes now. Each works once if you lose your authenticator. They are not shown again.</p>
   <ul class="list-unstyled font-monospace">{% for c in codes %}<li>{{ c }}</li>{% endfor %}</ul>
   <a class="btn btn-primary" href="/ui/me">Done</a>

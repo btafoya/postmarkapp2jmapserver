@@ -6,6 +6,7 @@
   <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
   <title>{% block title %}{% endblock %} · postmark2jmap</title>
   <link rel="stylesheet" href="/ui/assets/bootstrap.min.css">
+  <link rel="stylesheet" href="/ui/assets/ui.css">
 </head>
 <body class="bg-body-tertiary" hx-boost="true" hx-headers='{"X-CSRF-Token": "{{ ctx.csrf }}"}'>
 {% if !ctx.email.is_empty() %}
@@ -18,7 +19,7 @@
       <li class="nav-item"><a class="nav-link" href="/ui/exchange">Exchange devices</a></li>
       {% if ctx.is_super %}<li class="nav-item"><a class="nav-link" href="/ui/integrations">Integrations</a></li><li class="nav-item"><a class="nav-link" href="/ui/smtp">App mail</a></li><li class="nav-item"><a class="nav-link" href="/ui/retention">Audit copies</a></li>{% endif %}
     </ul>
-    <span class="navbar-text me-3">{{ ctx.email }}{% if ctx.is_super %} <span class="badge text-bg-danger">superadmin</span>{% endif %}</span>
+    <span class="navbar-text me-3">{{ ctx.email }}{% if ctx.is_super %} <span class="badge text-bg-secondary">superadmin</span>{% endif %}</span>
     <form method="post" action="/ui/logout"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-outline-secondary btn-sm">Sign out</button></form>
   </div>
 </nav>
@@ -30,6 +31,7 @@
 </main>
 <script src="/ui/assets/bootstrap.bundle.min.js"></script>
 <script src="/ui/assets/htmx.min.js"></script>
+<script src="/ui/assets/nav.js"></script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

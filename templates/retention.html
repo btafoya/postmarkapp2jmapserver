@@ -8,7 +8,7 @@
   {% for d in domains %}
   <tr><td>{{ d.name }}</td>
     <td><form class="d-flex gap-2" method="post" action="/ui/retention/save"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="domain" value="{{ d.id }}">
-      <input class="form-control form-control-sm" style="max-width: 10rem" name="days" type="number" min="30" max="3650" value="{{ d.days }}" aria-label="Days for {{ d.name }}" placeholder="off"><button class="btn btn-sm btn-primary">Save</button></form></td><td></td></tr>
+      <input class="form-control form-control-sm field-sm" name="days" type="number" min="30" max="3650" value="{{ d.days }}" aria-label="Days for {{ d.name }}" placeholder="off"><button class="btn btn-sm btn-primary">Save</button></form></td><td></td></tr>
   {% endfor %}
   </tbody></table></div></div>
 <h2 class="h5">Kept copies</h2>

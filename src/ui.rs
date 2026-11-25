@@ -533,6 +533,14 @@ async fn asset(Path(name): Path<String>) -> Response {
             include_bytes!("../assets/bootstrap.min.css"),
             "text/css; charset=utf-8",
         ),
+        "nav.js" => (
+            include_bytes!("../assets/nav.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "ui.css" => (
+            include_bytes!("../assets/ui.css"),
+            "text/css; charset=utf-8",
+        ),
         "bootstrap.bundle.min.js" => (
             include_bytes!("../assets/bootstrap.bundle.min.js"),
             "text/javascript; charset=utf-8",

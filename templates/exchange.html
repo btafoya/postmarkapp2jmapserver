@@ -21,7 +21,7 @@
   <div class="col-sm-5"><input class="form-control" name="name" maxlength="40" placeholder="device, e.g. Pixel 9" aria-label="Device name" required></div>
   <div class="col-auto"><button class="btn btn-primary">Create</button></div>
 </form>
-<div class="card mb-4" style="max-width: 32rem" data-csrf="{{ ctx.csrf }}"><div class="card-body">
+<div class="card narrow mb-4" data-csrf="{{ ctx.csrf }}"><div class="card-body">
   <h2 class="h5">Photo</h2>
   <p class="small text-body-secondary">Shown in the address list of Outlook and other Exchange clients. JPEG or PNG, at most 256 KiB and 648 x 648 pixels.</p>
   {% if has_photo %}<p><img src="/ui/me/photo" alt="Your photo" width="96" height="96" class="rounded"></p>{% endif %}

@@ -26,7 +26,7 @@
   <thead><tr><th>Address</th><th>Status</th><th>Set password</th><th></th></tr></thead><tbody>
   {% for a in accounts %}
   <tr>
-    <td>{{ a.email }}{% if a.is_super %} <span class="badge text-bg-danger">superadmin</span>{% endif %}{% if a.is_admin %} <span class="badge text-bg-info">domain admin</span>{% endif %}</td>
+    <td>{{ a.email }}{% if a.is_super %} <span class="badge text-bg-secondary">superadmin</span>{% endif %}{% if a.is_admin %} <span class="badge text-bg-secondary">domain admin</span>{% endif %}</td>
     <td>{% if a.enabled %}<span class="badge text-bg-success">enabled</span>{% else %}<span class="badge text-bg-secondary">disabled</span>{% endif %}</td>
     <td>
       <form class="d-flex gap-2" method="post" action="/ui/domains/{{ id }}/accounts/{{ a.id }}/password">

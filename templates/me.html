@@ -2,7 +2,7 @@
 {% block title %}My account{% endblock %}
 {% block content %}
 <h1 class="h3 mb-3">My account</h1>
-<div class="card mb-4" style="max-width: 32rem"><div class="card-body">
+<div class="card narrow mb-4"><div class="card-body">
   <h2 class="h5">Change password</h2>
   <form method="post" action="/ui/me/password">
     <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
@@ -11,7 +11,7 @@
     <button class="btn btn-primary">Change password</button>
   </form>
 </div></div>
-<div class="card mb-4" style="max-width: 32rem"><div class="card-body">
+<div class="card narrow mb-4"><div class="card-body">
   <h2 class="h5">Two-factor authentication</h2>
   {% if must %}<div class="alert alert-warning">Superadmins must turn this on before using the admin pages.</div>{% endif %}
   {% if totp %}
@@ -37,7 +37,7 @@
   <form method="post" action="/ui/me/2fa/start"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-primary">Set up</button></form>
   {% endif %}
 </div></div>
-<div class="card mb-4" style="max-width: 32rem"><div class="card-body" data-csrf="{{ ctx.csrf }}" data-email="{{ ctx.email }}">
+<div class="card narrow mb-4"><div class="card-body" data-csrf="{{ ctx.csrf }}" data-email="{{ ctx.email }}">
   <h2 class="h5">Passkeys</h2>
   <p>A passkey (a security key, or the lock of your phone or computer) can be used at sign-in instead of an authenticator code.</p>
   {% if !passkeys.is_empty() %}
@@ -62,12 +62,12 @@
   <button type="button" class="btn btn-primary" data-passkey-add>Add a passkey</button>
   <p class="small text-danger mt-2 mb-0" data-passkey-msg role="alert"></p>
 </div></div>
-<div class="card mb-4" style="max-width: 32rem"><div class="card-body">
+<div class="card narrow mb-4"><div class="card-body">
   <h2 class="h5">Mail filter</h2>
   <p>Sort, flag, forward or auto-reply to incoming mail with Sieve scripts.</p>
   <a class="btn btn-outline-primary" href="/ui/me/sieve">Edit filters</a>
 </div></div>
-<div class="card mb-4" style="max-width: 32rem"><div class="card-body">
+<div class="card narrow mb-4"><div class="card-body">
   <h2 class="h5">Deleted mail</h2>
   <p>Restore messages you deleted by mistake.</p>
   <a class="btn btn-outline-primary" href="/ui/me/recover">Deleted mail</a>
