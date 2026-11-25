@@ -62,6 +62,7 @@
   <button type="button" class="btn btn-primary" data-passkey-add>Add a passkey</button>
   <p class="small text-danger mt-2 mb-0" data-passkey-msg role="alert"></p>
 </div></div>
+{% if !ctx.is_console %}
 <div class="card narrow mb-4"><div class="card-body">
   <h2 class="h5">Mail filter</h2>
   <p>Sort, flag, forward or auto-reply to incoming mail with Sieve scripts.</p>
@@ -73,5 +74,6 @@
   <a class="btn btn-outline-primary" href="/ui/me/recover">Deleted mail</a>
 </div></div>
 <p class="text-body-secondary">Sending addresses: {{ sending }}</p>
+{% endif %}
 {% endblock %}
 {% block scripts %}<script src="/ui/assets/passkey.js"></script>{% endblock %}

@@ -30,6 +30,12 @@ struct Ctx {
     email: String,
     csrf: String,
     is_super: bool,
+    /// Console admin: no mailbox, so no mail features.
+    is_console: bool,
+    /// Superadmin or domain admin: has a Domains page.
+    is_manager: bool,
+    /// Superadmin who has not turned on 2FA: only My account works.
+    locked: bool,
     ok: Option<String>,
     err: Option<String>,
 }
@@ -51,6 +57,14 @@ struct DomainRow {
 struct DomainsPage {
     ctx: Ctx,
     domains: Vec<DomainRow>,
+    /// First run (superadmin, no domains yet): what to do and in which order.
+    first_run: Option<[FirstStep; 3]>,
+}
+
+struct FirstStep {
+    text: &'static str,
+    href: &'static str,
+    done: bool,
 }
 
 struct AcctView {
@@ -195,6 +209,7 @@ struct Actor {
     token_hash: Vec<u8>,
     flash: Option<(bool, String)>,
     totp: bool,
+    console: bool,
 }
 
 impl Actor {
@@ -206,6 +221,9 @@ impl Actor {
             email: self.email.clone(),
             csrf: self.csrf.clone(),
             is_super: self.is_super,
+            is_console: self.console,
+            is_manager: self.is_super || !self.domains.is_empty(),
+            locked: self.is_super && !self.totp,
             ok: self.flash.clone().filter(|f| f.0).map(|f| f.1),
             err: self.flash.clone().filter(|f| !f.0).map(|f| f.1),
         }
@@ -274,6 +292,7 @@ fn load_actor(store: &Store, token: &str, take_flash: bool) -> StoreResult<Optio
             None
         },
         totp,
+        console: store.is_console(acct)?,
     }))
 }
 
@@ -349,6 +368,23 @@ async fn gated(
     f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static,
 ) -> Response {
     gate(j, h, form, false, f).await
+}
+
+/// Like `gated`, but for mailbox features: a console admin has no mailbox, so it gets 404.
+async fn gated_mail(
+    j: Jmap,
+    h: HeaderMap,
+    form: Option<Form_>,
+    f: impl FnOnce(&Jmap, &Actor, &Form_) -> StoreResult<Out> + Send + 'static,
+) -> Response {
+    gate(j, h, form, false, move |j, a, form| {
+        if a.console {
+            Ok(Out::Deny(StatusCode::NOT_FOUND, "not found"))
+        } else {
+            f(j, a, form)
+        }
+    })
+    .await
 }
 
 /// Like `gated`, but also for a superadmin who has not turned on 2FA yet (the account page, to enrol; sign-out).
@@ -451,7 +487,7 @@ fn render<T: Template>(t: T) -> StoreResult<Out> {
 
 pub fn router(j: Jmap) -> Router {
     Router::new()
-        .route("/ui", get(|| async { Redirect::to("/ui/domains") }))
+        .route("/ui", get(ui_home))
         .route("/ui/login", get(login_page).post(login_submit))
         .route("/ui/login/passkey", post(login_passkey))
         .route("/ui/login/passkey/options", post(login_passkey_options))
@@ -559,11 +595,14 @@ async fn asset(Path(name): Path<String>) -> Response {
         ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    // ponytail: our own assets change with each release and are small, so no day-long cache; the vendored ones keep it
+    let cache = if matches!(name.as_str(), "ui.css" | "nav.js") {
+        "no-cache"
+    } else {
+        "public, max-age=86400"
+    };
     (
-        [
-            (header::CONTENT_TYPE, ty),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
+        [(header::CONTENT_TYPE, ty), (header::CACHE_CONTROL, cache)],
         bytes,
     )
         .into_response()
@@ -576,6 +615,9 @@ fn login_html(msg: Option<&str>) -> Response {
         email: String::new(),
         csrf: String::new(),
         is_super: false,
+        is_console: false,
+        is_manager: false,
+        locked: false,
         ok: None,
         err: msg.map(String::from),
     };
@@ -589,7 +631,7 @@ async fn login_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
     if let Some(t) = cookie_value(&h, cookie_name(&j)) {
         let store = j.store.clone();
         if blocking(move || load_actor(&store, &t, false).ok().flatten().is_some()).await {
-            return Redirect::to("/ui/domains").into_response();
+            return Redirect::to("/ui").into_response();
         }
     }
     login_html(None)
@@ -629,7 +671,7 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
     .await;
     match res {
         Ok(Ok(token)) => {
-            let mut r = Redirect::to("/ui/domains").into_response();
+            let mut r = Redirect::to("/ui").into_response();
             r.headers_mut()
                 .insert(header::SET_COOKIE, set_cookie(&j, &token, SESSION_TTL));
             r
@@ -774,6 +816,21 @@ async fn logout(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Re
 
 // ---- domains ----
 
+/// Where /ui and sign-in land: admins on Domains, everyone else (and a superadmin still to enrol, via `gate`) on My account.
+async fn ui_home(State(j): State<Jmap>, h: HeaderMap) -> Response {
+    gated(j, h, None, |_, a, _| {
+        Ok(Out::Go(
+            if a.ctx().is_manager {
+                "/ui/domains"
+            } else {
+                "/ui/me"
+            }
+            .into(),
+        ))
+    })
+    .await
+}
+
 async fn domains_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
     gated(j, h, None, |j, a, _| {
         if !a.is_super && a.domains.is_empty() {
@@ -792,9 +849,34 @@ async fn domains_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
                 })
             })
             .collect::<StoreResult<Vec<_>>>()?;
+        let first_run = if a.is_super && domains.is_empty() {
+            let tokens = SECRET_INFO
+                .iter()
+                .all(|(n, ..)| crate::secrets::is_set(&j.store, n).unwrap_or(false));
+            Some([
+                FirstStep {
+                    text: "Add the Postmark and Cloudflare tokens",
+                    href: "/ui/integrations",
+                    done: tokens,
+                },
+                FirstStep {
+                    text: "Add your domain below",
+                    href: "#name",
+                    done: false,
+                },
+                FirstStep {
+                    text: "Open the domain and run setup",
+                    href: "#name",
+                    done: false,
+                },
+            ])
+        } else {
+            None
+        };
         render(DomainsPage {
             ctx: a.ctx(),
             domains,
+            first_run,
         })
     })
     .await
@@ -1571,11 +1653,11 @@ fn exchange_view(j: &Jmap, a: &Actor, secret: Option<NewLogin>) -> StoreResult<O
 }
 
 async fn exchange_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
-    gated(j, h, None, |j, a, _| exchange_view(j, a, None)).await
+    gated_mail(j, h, None, |j, a, _| exchange_view(j, a, None)).await
 }
 
 async fn exchange_create(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |j, a, f| {
+    gated_mail(j, h, Some(f), |j, a, f| {
         let name = f
             .get("name")
             .map(|v| v.trim().to_string())
@@ -1596,7 +1678,7 @@ async fn exchange_create(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form
 }
 
 async fn exchange_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |j, a, f| {
+    gated_mail(j, h, Some(f), |j, a, f| {
         let id: i64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
         let name = j
             .store
@@ -1626,7 +1708,7 @@ async fn exchange_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form
 }
 
 async fn photo_get(State(j): State<Jmap>, h: HeaderMap) -> Response {
-    gated(j, h, None, |j, a, _| {
+    gated_mail(j, h, None, |j, a, _| {
         Ok(match j.store.photo(a.acct)? {
             Some((mime, bytes)) => Out::Image(mime, bytes),
             None => Out::Deny(StatusCode::NOT_FOUND, "no photo"),
@@ -1636,7 +1718,7 @@ async fn photo_get(State(j): State<Jmap>, h: HeaderMap) -> Response {
 }
 
 async fn photo_set(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |j, a, f| {
+    gated_mail(j, h, Some(f), |j, a, f| {
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(f.get("data").map(String::as_str).unwrap_or(""))
@@ -1653,7 +1735,7 @@ async fn photo_set(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) ->
 }
 
 async fn photo_clear(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |j, a, _| {
+    gated_mail(j, h, Some(f), |j, a, _| {
         j.store.clear_photo(a.acct)?;
         set_flash(&j.store, a, true, "Photo removed.");
         Ok(Out::Go("/ui/exchange".into()))
@@ -2029,11 +2111,11 @@ fn recover_render(j: &Jmap, a: &Actor) -> StoreResult<Out> {
 }
 
 async fn recover_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
-    gated(j, h, None, |j, a, _| recover_render(j, a)).await
+    gated_mail(j, h, None, |j, a, _| recover_render(j, a)).await
 }
 
 async fn recover_restore(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |j, a, f| {
+    gated_mail(j, h, Some(f), |j, a, f| {
         let id: Option<u64> = f.get("id").and_then(|i| i.parse().ok());
         match id.map(|i| j.store.restore_deleted(a.acct, i)) {
             Some(Ok(true)) => set_flash(&j.store, a, true, "Message restored."),
@@ -2054,14 +2136,14 @@ async fn sieve_page(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let id = q.get("id").and_then(|i| i.parse().ok());
-    gated(j, h, None, move |j, a, _| {
+    gated_mail(j, h, None, move |j, a, _| {
         sieve_render(j, a, id, None, None)
     })
     .await
 }
 
 async fn sieve_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |j, a, f| {
+    gated_mail(j, h, Some(f), |j, a, f| {
         let name = f
             .get("name")
             .map(|n| n.trim().to_string())
@@ -2115,7 +2197,7 @@ async fn sieve_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -
 }
 
 async fn sieve_active(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |j, a, f| {
+    gated_mail(j, h, Some(f), |j, a, f| {
         let id: Option<u64> = f.get("id").and_then(|i| i.parse().ok());
         let name = j
             .store
@@ -2148,7 +2230,7 @@ async fn sieve_active(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
 }
 
 async fn sieve_delete(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) -> Response {
-    gated(j, h, Some(f), |j, a, f| {
+    gated_mail(j, h, Some(f), |j, a, f| {
         let id: Option<u64> = f.get("id").and_then(|i| i.parse().ok());
         if id.is_some_and(|i| j.store.delete_script(a.acct, i).unwrap_or(false)) {
             set_flash(&j.store, a, true, "Script deleted.");
@@ -3467,6 +3549,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_nav_and_landing_follow_the_role_and_2fa_state() {
+        let e = setup();
+        let nav = |body: &str, href: &str| body.contains(&format!("href=\"{href}\""));
+        // a plain user: no admin items, lands on My account
+        let uma = sign_in(&e, "uma@d1.org", "uma-password").await;
+        let r = uma.get(&e, "/ui").await;
+        assert_eq!(r.headers[header::LOCATION], "/ui/me");
+        let page = uma.get(&e, "/ui/me").await.body;
+        assert!(nav(&page, "/ui/me") && nav(&page, "/ui/exchange"));
+        assert!(!nav(&page, "/ui/domains") && !nav(&page, "/ui/integrations"));
+        // a domain admin: Domains, but none of the superadmin pages
+        let dan = sign_in(&e, "dan@d1.org", "dan-password").await;
+        assert_eq!(
+            dan.get(&e, "/ui").await.headers[header::LOCATION],
+            "/ui/domains"
+        );
+        let page = dan.get(&e, "/ui/domains").await.body;
+        assert!(nav(&page, "/ui/domains") && !nav(&page, "/ui/integrations"));
+        // a superadmin with 2FA: everything
+        let root = sign_in(&e, "root@d1.org", "root-password").await;
+        assert_eq!(
+            root.get(&e, "/ui").await.headers[header::LOCATION],
+            "/ui/domains"
+        );
+        let page = root.get(&e, "/ui/domains").await.body;
+        for p in [
+            "/ui/domains",
+            "/ui/integrations",
+            "/ui/smtp",
+            "/ui/retention",
+            "/ui/exchange",
+        ] {
+            assert!(nav(&page, p), "{p}");
+        }
+        // a superadmin who has not enrolled 2FA: only My account, and /ui lands there
+        e.store.create_account("boss@d1.org").unwrap();
+        e.store
+            .set_password("boss@d1.org", "boss-password")
+            .unwrap();
+        e.store.set_role("boss@d1.org", "superadmin").unwrap();
+        let boss = sign_in(&e, "boss@d1.org", "boss-password").await;
+        assert_eq!(
+            boss.get(&e, "/ui").await.headers[header::LOCATION],
+            "/ui/me"
+        );
+        let page = boss.get(&e, "/ui/me").await.body;
+        assert!(nav(&page, "/ui/me"));
+        for p in [
+            "/ui/domains",
+            "/ui/integrations",
+            "/ui/smtp",
+            "/ui/retention",
+            "/ui/exchange",
+        ] {
+            assert!(!nav(&page, p), "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_console_admin_has_no_mailbox_pages() {
+        let e = setup();
+        e.store.create_console_admin("ops").unwrap();
+        e.store.set_password("ops", "ops-password").unwrap();
+        enrol(&e.store, "ops");
+        let ops = sign_in(&e, "ops", "ops-password").await;
+        let page = ops.get(&e, "/ui/me").await.body;
+        assert!(page.contains("Change password") && page.contains("Passkeys"));
+        for gone in [
+            "Mail filter",
+            "Deleted mail",
+            "Sending addresses",
+            "href=\"/ui/exchange\"",
+        ] {
+            assert!(!page.contains(gone), "{gone}");
+        }
+        assert!(page.contains("href=\"/ui/integrations\""));
+        for p in [
+            "/ui/exchange",
+            "/ui/me/sieve",
+            "/ui/me/recover",
+            "/ui/me/photo",
+        ] {
+            assert_eq!(ops.get(&e, p).await.status, StatusCode::NOT_FOUND, "{p}");
+        }
+        for p in [
+            "/ui/exchange/create",
+            "/ui/exchange/delete",
+            "/ui/me/sieve/save",
+            "/ui/me/recover/restore",
+            "/ui/me/photo/clear",
+        ] {
+            assert_eq!(
+                ops.post(&e, p, &[("name", "x")]).await.status,
+                StatusCode::NOT_FOUND,
+                "{p}"
+            );
+        }
+        // a normal mailbox user still reaches them
+        let uma = sign_in(&e, "uma@d1.org", "uma-password").await;
+        assert_eq!(uma.get(&e, "/ui/exchange").await.status, StatusCode::OK);
+        assert_eq!(uma.get(&e, "/ui/me/sieve").await.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_first_run_superadmin_sees_a_checklist_until_a_domain_exists() {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        store.create_console_admin("root.admin").unwrap();
+        store.set_password("root.admin", "root-password").unwrap();
+        enrol(&store, "root.admin");
+        let key = dir.join("key");
+        crate::secrets::generate_key_file(&key).unwrap();
+        let vault = crate::secrets::Vault::from_file(&key).unwrap();
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default()).with_vault(vault.clone());
+        let e = Env {
+            app: router(j.clone()).merge(crate::jmap::router(j)),
+            store: store.clone(),
+        };
+        let root = sign_in(&e, "root.admin", "root-password").await;
+        let page = root.get(&e, "/ui/domains").await.body;
+        assert!(
+            page.contains("Get started") && !page.contains(">done<"),
+            "{page}"
+        );
+        for n in ["postmark_account_token", "cloudflare_token"] {
+            vault.put(&store, n, "t").unwrap();
+        }
+        assert!(root.get(&e, "/ui/domains").await.body.contains(">done<"));
+        root.post(&e, "/ui/domains", &[("name", "example.com")])
+            .await;
+        let page = root.get(&e, "/ui/domains").await.body;
+        assert!(!page.contains("Get started") && page.contains("example.com"));
+    }
+
+    #[tokio::test]
     async fn two_factor_enrol_sign_in_recovery_and_superadmin_rules() {
         let e = setup();
         let post = |fields: Vec<(&str, String)>| {
@@ -3543,6 +3760,9 @@ mod tests {
         assert_eq!(page.status, StatusCode::OK);
         let recovery: Vec<String> = page
             .body
+            .split("<main")
+            .nth(1)
+            .unwrap()
             .split("<li>")
             .skip(1)
             .map(|s| s.split("</li>").next().unwrap().to_string())

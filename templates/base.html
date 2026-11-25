@@ -7,19 +7,25 @@
   <title>{% block title %}{% endblock %} · postmark2jmap</title>
   <link rel="stylesheet" href="/ui/assets/bootstrap.min.css">
   <link rel="stylesheet" href="/ui/assets/ui.css">
+  <script src="/ui/assets/bootstrap.bundle.min.js" defer></script>
+  <script src="/ui/assets/htmx.min.js" defer></script>
 </head>
 <body class="bg-body-tertiary" hx-boost="true" hx-headers='{"X-CSRF-Token": "{{ ctx.csrf }}"}'>
 {% if !ctx.email.is_empty() %}
 <nav class="navbar navbar-expand bg-body border-bottom mb-4">
   <div class="container">
-    <a class="navbar-brand" href="/ui/domains">postmark2jmap</a>
+    <a class="navbar-brand" href="/ui">postmark2jmap</a>
     <ul class="navbar-nav me-auto">
-      <li class="nav-item"><a class="nav-link" href="/ui/domains">Domains</a></li>
-      <li class="nav-item"><a class="nav-link" href="/ui/me">My account</a></li>
-      <li class="nav-item"><a class="nav-link" href="/ui/exchange">Exchange devices</a></li>
-      {% if ctx.is_super %}<li class="nav-item"><a class="nav-link" href="/ui/integrations">Integrations</a></li><li class="nav-item"><a class="nav-link" href="/ui/smtp">App mail</a></li><li class="nav-item"><a class="nav-link" href="/ui/retention">Audit copies</a></li>{% endif %}
+      {% if ctx.is_manager && !ctx.locked %}<li class="nav-item"><a class="nav-link" href="/ui/domains">Domains</a></li>{% endif %}
+      {% if ctx.is_super && !ctx.locked %}<li class="nav-item"><a class="nav-link" href="/ui/integrations">Integrations</a></li><li class="nav-item"><a class="nav-link" href="/ui/smtp">App mail</a></li><li class="nav-item"><a class="nav-link" href="/ui/retention">Audit copies</a></li>{% endif %}
     </ul>
-    <span class="navbar-text me-3">{{ ctx.email }}{% if ctx.is_super %} <span class="badge text-bg-secondary">superadmin</span>{% endif %}</span>
+    <div class="dropdown me-3">
+      <a class="nav-link dropdown-toggle navbar-text" href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">{{ ctx.email }}{% if ctx.is_super %} <span class="badge text-bg-secondary">superadmin</span>{% endif %}</a>
+      <ul class="dropdown-menu dropdown-menu-end">
+        <li><a class="dropdown-item" href="/ui/me">My account</a></li>
+        {% if !ctx.is_console && !ctx.locked %}<li><a class="dropdown-item" href="/ui/exchange">Exchange devices</a></li>{% endif %}
+      </ul>
+    </div>
     <form method="post" action="/ui/logout"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-outline-secondary btn-sm">Sign out</button></form>
   </div>
 </nav>
@@ -29,8 +35,6 @@
   {% if let Some(m) = ctx.err %}<div class="alert alert-danger" role="alert">{{ m }}</div>{% endif %}
   {% block content %}{% endblock %}
 </main>
-<script src="/ui/assets/bootstrap.bundle.min.js"></script>
-<script src="/ui/assets/htmx.min.js"></script>
 <script src="/ui/assets/nav.js"></script>
 {% block scripts %}{% endblock %}
 </body>
