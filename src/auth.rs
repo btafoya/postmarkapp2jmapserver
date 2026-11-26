@@ -112,6 +112,13 @@ impl Limiter {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+    /// Keys (accounts, 2FA, SMTP and Exchange logins) locked out right now, for the Stats page.
+    pub fn locked_count(&self, t: i64) -> usize {
+        let m = self.tries.lock().unwrap_or_else(|e| e.into_inner());
+        m.values()
+            .filter(|(n, s)| *n >= MAX_FAILS && t - *s < WINDOW)
+            .count()
+    }
     pub fn clear(&self, key: &str) {
         self.tries
             .lock()
@@ -167,6 +174,8 @@ impl Limiter {
 pub enum Login {
     Ok(u32),
     Invalid,
+    /// Password right, authentication code wrong (from `login_2fa` only); callers answer it like `Invalid`.
+    BadCode,
     Locked(i64),
     /// All hashing slots are taken; nothing was counted against the account.
     Busy,
@@ -227,7 +236,7 @@ pub fn login_2fa(store: &Store, lim: &Limiter, email: &str, pw: &str, code: &str
         lim.clear(&key);
         Ok(l)
     } else {
-        Ok(Login::Invalid)
+        Ok(Login::BadCode)
     }
 }
 
@@ -361,7 +370,7 @@ fn authenticate_credentials(
                     Ok(id)
                 }
             }
-            Login::Invalid => Err(AuthFail::No),
+            Login::Invalid | Login::BadCode => Err(AuthFail::No),
             Login::Locked(w) => Err(AuthFail::Locked(w)),
             Login::Busy => Err(AuthFail::Busy),
         };

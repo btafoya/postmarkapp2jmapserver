@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Stats{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap align-items-baseline gap-3 mb-3">
+  <h1 class="h3 mb-0">Stats</h1>
+  <a href="/ui/log">Sign-in and mail log</a>
+</div>
+<p class="small text-body-secondary">Events are kept for 30 days and are collected only from when this version was deployed, so recent days fill in as mail moves.</p>
+
+<div class="card mb-4"><div class="card-body">
+  <form class="d-flex flex-wrap gap-2 align-items-center mb-3" method="get" action="/ui/stats">
+    <h2 class="h5 mb-0 me-auto">Mail volume, last 30 days</h2>
+    <label class="visually-hidden" for="domain">Domain</label>
+    <select class="form-select form-select-sm w-auto" id="domain" name="domain">
+      <option value="0">All domains</option>
+      {% for d in domains %}<option value="{{ d.id }}"{% if d.id == f_domain %} selected{% endif %}>{{ d.name }}</option>{% endfor %}
+    </select>
+    <button class="btn btn-sm btn-outline-secondary">Show</button>
+  </form>
+  <svg class="ch" viewBox="0 0 640 180" role="img" aria-label="Messages per day for the last 30 days">
+    {% for g in chart.gridlines %}<line class="ch-grid" x1="0" x2="640" y1="{{ g }}" y2="{{ g }}"/>{% endfor %}
+    {% for l in chart.lines %}{% if l.total > 0 %}<polyline class="{{ l.class }}" fill="none" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="{{ l.points }}"/>{% endif %}{% endfor %}
+  </svg>
+  <div class="d-flex justify-content-between small text-body-secondary font-monospace"><span>{{ chart.first }}</span><span>top of chart: {{ chart.max }} a day</span><span>{{ chart.last }}</span></div>
+  <ul class="list-inline small mt-2 mb-0">
+    {% for l in chart.lines %}<li class="list-inline-item me-3"><svg width="16" height="8" aria-hidden="true"><line class="{{ l.class }}" x1="0" x2="16" y1="4" y2="4" stroke-width="2"/></svg> {{ l.label }} <span class="tabular font-monospace">{{ l.total }}</span></li>{% endfor %}
+  </ul>
+</div></div>
+
+<div class="row g-3 mb-4">
+  <div class="col-md-6"><div class="card h-100"><div class="card-body">
+    <h2 class="h5">Outbound queue</h2>
+    <dl class="row mb-0 small">
+      <dt class="col-7 fw-normal text-body-secondary">Waiting to send</dt><dd class="col-5 tabular">{{ pending }}</dd>
+      <dt class="col-7 fw-normal text-body-secondary">Oldest waiting</dt><dd class="col-5 tabular">{{ oldest }}</dd>
+      <dt class="col-7 fw-normal text-body-secondary">Sent, last 24 h</dt><dd class="col-5 tabular">{{ sent_24h }}</dd>
+      <dt class="col-7 fw-normal text-body-secondary">Failed, last 24 h</dt><dd class="col-5 tabular">{{ failed_24h }}</dd>
+    </dl>
+    {% if !last_error.is_empty() %}<p class="small text-body-secondary mt-2 mb-0 text-break">Latest failure: {{ last_error }}</p>{% endif %}
+  </div></div></div>
+  <div class="col-md-6"><div class="card h-100"><div class="card-body">
+    <h2 class="h5">Accounts</h2>
+    <dl class="row mb-0 small">
+      <dt class="col-7 fw-normal text-body-secondary">Accounts</dt><dd class="col-5 tabular">{{ accounts_total }}</dd>
+      <dt class="col-7 fw-normal text-body-secondary">With 2FA or a passkey</dt><dd class="col-5 tabular">{{ with_second_factor }}</dd>
+      <dt class="col-7 fw-normal text-body-secondary">Failed sign-ins, last 24 h</dt><dd class="col-5 tabular">{{ fails_24h }}</dd>
+      {% if let Some((locked, size)) = global %}
+      <dt class="col-7 fw-normal text-body-secondary">Locked out now</dt><dd class="col-5 tabular">{{ locked }}</dd>
+      <dt class="col-7 fw-normal text-body-secondary">Database file</dt><dd class="col-5 tabular">{{ size }}</dd>
+      {% endif %}
+    </dl>
+  </div></div></div>
+</div>
+
+<h2 class="h5">Storage and sign-ins by account</h2>
+<p class="small text-body-secondary">Fullest {{ shown }} of {{ accounts_total }} shown.</p>
+<div class="card"><div class="table-responsive"><table class="table table-sm mb-0 align-middle">
+  <thead><tr><th>Account</th><th class="text-end">Used</th><th class="text-end">Quota</th><th>Last sign-in (UTC)</th><th class="text-end">Failed, 24 h</th><th>2FA</th></tr></thead><tbody>
+  {% for r in accounts %}
+  <tr><td class="text-break">{{ r.email }}</td><td class="text-end tabular">{{ r.used }}</td><td class="text-end tabular">{% if r.full %}<span class="text-danger">{{ r.quota }}, full</span>{% else %}{{ r.quota }}{% endif %}</td><td class="text-nowrap">{{ r.last_ok }}</td><td class="text-end tabular">{{ r.fails }}</td><td>{% if r.second_factor %}on{% else %}off{% endif %}</td></tr>
+  {% endfor %}
+  {% if accounts.is_empty() %}<tr><td colspan="6" class="text-body-secondary">No accounts.</td></tr>{% endif %}
+  </tbody></table></div></div>
+{% endblock %}

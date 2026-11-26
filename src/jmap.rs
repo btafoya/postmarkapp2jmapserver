@@ -148,8 +148,14 @@ pub(crate) async fn auth(j: &Jmap, h: &HeaderMap) -> Result<u32, Response> {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(String::from);
-    let (store, lim) = (j.store.clone(), j.limiter.clone());
-    match blocking(move || authenticate_header(&store, &lim, header.as_deref(), Need::Jmap)).await {
+    let (store, lim, ip) = (j.store.clone(), j.limiter.clone(), crate::events::ip_of(h));
+    let checked = blocking(move || {
+        let r = authenticate_header(&store, &lim, header.as_deref(), Need::Jmap);
+        crate::events::basic_signin(&store, crate::events::Via::Jmap, ip, header.as_deref(), &r);
+        r
+    })
+    .await;
+    match checked {
         Ok(a) => Ok(a),
         Err(AuthFail::No) => Err((
             StatusCode::UNAUTHORIZED,

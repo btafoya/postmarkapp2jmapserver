@@ -271,16 +271,20 @@ async fn authorize_form(
 
 async fn authorize_submit(
     State(o): State<Oauth>,
+    h: HeaderMap,
     Form(f): Form<HashMap<String, String>>,
 ) -> Response {
+    let ip = crate::events::ip_of(&h);
     let res = blocking(move || -> Result<Result<String, (StatusCode, String)>, String> {
         let p = parse_params(&o, &f).map_err(String::from)?;
         let (email, pw) = (f.get("email").cloned().unwrap_or_default(), f.get("password").cloned().unwrap_or_default());
         let otp = f.get("code").cloned().unwrap_or_default();
-        let acct = match login_2fa(&o.j.store, &o.j.limiter, &email, &pw, &otp).map_err(|e| e.to_string())? {
+        let l = login_2fa(&o.j.store, &o.j.limiter, &email, &pw, &otp).map_err(|e| e.to_string())?;
+        crate::events::signin(&o.j.store, crate::events::Via::Oauth, ip, &email, (&l).into());
+        let acct = match l {
             Login::Ok(a) if o.j.store.must_enrol(a).map_err(|e| e.to_string())? => return Ok(Err((StatusCode::FORBIDDEN, form(&p, Some("Superadmins must turn on two-factor authentication in the web UI first."))))),
             Login::Ok(a) => a,
-            Login::Invalid => return Ok(Err((StatusCode::UNAUTHORIZED, form(&p, Some("Incorrect email, password or authentication code."))))),
+            Login::Invalid | Login::BadCode => return Ok(Err((StatusCode::UNAUTHORIZED, form(&p, Some("Incorrect email, password or authentication code."))))),
             Login::Locked(w) => return Ok(Err((StatusCode::TOO_MANY_REQUESTS, format!("<p class=\"err\">Too many attempts. Try again in {} minutes.</p>", w / 60 + 1)))),
             Login::Busy => return Ok(Err((StatusCode::SERVICE_UNAVAILABLE, "<p class=\"err\">The server is busy. Please try again in a moment.</p>".to_string()))),
         };
@@ -468,15 +472,23 @@ async fn userinfo(State(o): State<Oauth>, h: HeaderMap) -> Response {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(String::from);
+    let ip = crate::events::ip_of(&h);
     let res = blocking(move || -> Result<Value, StatusCode> {
-        let acct = authenticate_header(&o.j.store, &o.j.limiter, header.as_deref(), Need::Userinfo)
-            .map_err(|e| match e {
-                AuthFail::No => StatusCode::UNAUTHORIZED,
-                AuthFail::Scope => StatusCode::FORBIDDEN,
-                AuthFail::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
-                AuthFail::Busy => StatusCode::SERVICE_UNAVAILABLE,
-                AuthFail::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            })?;
+        let auth = authenticate_header(&o.j.store, &o.j.limiter, header.as_deref(), Need::Userinfo);
+        crate::events::basic_signin(
+            &o.j.store,
+            crate::events::Via::Oauth,
+            ip,
+            header.as_deref(),
+            &auth,
+        );
+        let acct = auth.map_err(|e| match e {
+            AuthFail::No => StatusCode::UNAUTHORIZED,
+            AuthFail::Scope => StatusCode::FORBIDDEN,
+            AuthFail::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
+            AuthFail::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            AuthFail::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
         let email: String =
             o.j.store
                 .read(|c| {

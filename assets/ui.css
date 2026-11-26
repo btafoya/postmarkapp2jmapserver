@@ -144,3 +144,11 @@ code { font-size: .875em; }
 
 .dropdown-menu { --bs-dropdown-border-color: var(--p-line); --bs-dropdown-border-radius: 12px; --bs-dropdown-padding-x: 4px; --bs-dropdown-padding-y: 4px; --bs-dropdown-item-border-radius: 6px; --bs-dropdown-link-hover-bg: var(--bs-secondary-bg); --bs-dropdown-link-color: var(--bs-body-color); --bs-dropdown-link-hover-color: var(--bs-body-color); box-shadow: none; }
 .dropdown-item[aria-current="page"] { background: var(--bs-secondary-bg); }
+
+/* Stats chart: the accent leads, the other series are neutral and warning steps */
+.tabular { font-variant-numeric: tabular-nums; }
+.ch { width: 100%; height: auto; display: block; }
+.ch-grid { stroke: var(--p-line); stroke-width: 1; }
+.ch-in { stroke: var(--p-accent); }
+.ch-out { stroke: var(--bs-secondary-color); }
+.ch-bad { stroke: var(--p-bad); }

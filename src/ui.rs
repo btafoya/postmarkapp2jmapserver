@@ -17,6 +17,8 @@ use axum::{
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
+mod stats;
+
 const SESSION_TTL: i64 = 12 * 3600;
 const MIN_PASSWORD: usize = 8;
 /// argon2 time grows with input length; refuse absurd passwords instead of hashing them.
@@ -526,6 +528,8 @@ pub fn router(j: Jmap) -> Router {
         .route("/ui/exchange/delete", post(exchange_delete))
         .route("/ui/me/photo", get(photo_get).post(photo_set))
         .route("/ui/me/photo/clear", post(photo_clear))
+        .route("/ui/stats", get(stats::stats_page))
+        .route("/ui/log", get(stats::log_page))
         .route("/ui/retention", get(retention_page))
         .route("/ui/retention/save", post(retention_save))
         .route("/ui/me", get(me_page))
@@ -648,25 +652,26 @@ async fn login_submit(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>)
     );
     let jj = j.clone();
     let code = f.get("code").cloned().unwrap_or_default();
+    let ip = crate::events::ip_of(&h);
     let res = blocking(
         move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
-            Ok(
-                match login_2fa(&jj.store, &jj.limiter, &email, &pw, &code)? {
-                    Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
-                    Login::Invalid => Err((
-                        StatusCode::UNAUTHORIZED,
-                        "Incorrect email, password or authentication code.",
-                    )),
-                    Login::Locked(_) => Err((
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "Too many attempts. Try again later.",
-                    )),
-                    Login::Busy => Err((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "The server is busy. Please try again.",
-                    )),
-                },
-            )
+            let l = login_2fa(&jj.store, &jj.limiter, &email, &pw, &code)?;
+            crate::events::signin(&jj.store, crate::events::Via::Ui, ip, &email, (&l).into());
+            Ok(match l {
+                Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
+                Login::Invalid | Login::BadCode => Err((
+                    StatusCode::UNAUTHORIZED,
+                    "Incorrect email, password or authentication code.",
+                )),
+                Login::Locked(_) => Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many attempts. Try again later.",
+                )),
+                Login::Busy => Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The server is busy. Please try again.",
+                )),
+            })
         },
     )
     .await;
@@ -730,24 +735,25 @@ async fn login_passkey_finish(
     let get = |k: &str| f.get(k).cloned().unwrap_or_default();
     let payload = serde_json::json!({"cid": get("cid"), "id": get("id"), "clientDataJSON": get("clientDataJSON"), "authenticatorData": get("authenticatorData"), "signature": get("signature")}).to_string();
     let jj = j.clone();
+    let ip = crate::events::ip_of(&h);
     let res = blocking(
         move || -> StoreResult<Result<String, (StatusCode, &'static str)>> {
-            Ok(
-                match login_with_passkey(&jj.store, &jj.limiter, &payload)? {
-                    Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
-                    Login::Invalid => {
-                        Err((StatusCode::UNAUTHORIZED, "That passkey was not accepted."))
-                    }
-                    Login::Locked(_) => Err((
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "Too many attempts. Try again later.",
-                    )),
-                    Login::Busy => Err((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "The server is busy. Please try again.",
-                    )),
-                },
-            )
+            let l = login_with_passkey(&jj.store, &jj.limiter, &payload)?;
+            crate::events::signin(&jj.store, crate::events::Via::Passkey, ip, "", (&l).into());
+            Ok(match l {
+                Login::Ok(acct) => Ok(new_session(&jj.store, acct)?),
+                Login::Invalid | Login::BadCode => {
+                    Err((StatusCode::UNAUTHORIZED, "That passkey was not accepted."))
+                }
+                Login::Locked(_) => Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many attempts. Try again later.",
+                )),
+                Login::Busy => Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The server is busy. Please try again.",
+                )),
+            })
         },
     )
     .await;
@@ -778,8 +784,20 @@ async fn login_passkey(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>
         f.get("email").cloned().unwrap_or_default(),
         f.get("password").cloned().unwrap_or_default(),
     );
+    let ip = crate::events::ip_of(&h);
     let res = blocking(move || -> StoreResult<(StatusCode, serde_json::Value)> {
-        Ok(match login(&j.store, &j.limiter, &email, &pw)? {
+        let l = login(&j.store, &j.limiter, &email, &pw)?;
+        if !matches!(l, Login::Ok(_)) {
+            // the password step only; the sign-in itself is logged when the passkey is checked
+            crate::events::signin(
+                &j.store,
+                crate::events::Via::Passkey,
+                ip,
+                &email,
+                (&l).into(),
+            );
+        }
+        Ok(match l {
             Login::Ok(acct) => match j.store.passkey_auth_options(acct)? {
                 Some(o) => (StatusCode::OK, o),
                 None => (
@@ -787,7 +805,7 @@ async fn login_passkey(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>
                     serde_json::json!({"error": "This account has no passkey."}),
                 ),
             },
-            Login::Invalid => (
+            Login::Invalid | Login::BadCode => (
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({"error": "Incorrect email or password."}),
             ),
@@ -4596,6 +4614,115 @@ mod tests {
             dan.get(&e, "/ui/me/photo").await.status,
             StatusCode::NOT_FOUND
         );
+    }
+
+    async fn try_login(e: &Env, email: &str, pw: &str, code: &str, ip: &str) -> StatusCode {
+        send(
+            &e.app,
+            Request::post("/ui/login")
+                .header("origin", ORIGIN)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header(crate::events::IP_HEADER, ip)
+                .body(Body::from(form_body(&[
+                    ("email", email),
+                    ("password", pw),
+                    ("code", code),
+                ])))
+                .unwrap(),
+        )
+        .await
+        .status
+    }
+
+    #[tokio::test]
+    async fn the_log_and_stats_are_for_admins_and_a_domain_admin_sees_only_their_domains() {
+        let e = setup();
+        enrol(&e.store, "sam@d2.org"); // a plain user in the other domain, with 2FA on
+        let (root, dan, uma) = (
+            sign_in(&e, "root@d1.org", "root-password").await,
+            sign_in(&e, "dan@d1.org", "dan-password").await,
+            sign_in(&e, "uma@d1.org", "uma-password").await,
+        );
+        for (email, pw, code, ip) in [
+            ("uma@d1.org", "nope", "", "203.0.113.9"),
+            ("ghost@d1.org", "x", "", "203.0.113.9"),
+            ("sam@d2.org", "sam-password", "000000", "198.51.100.4"),
+        ] {
+            assert_eq!(
+                try_login(&e, email, pw, code, ip).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let (a, b) = (
+            e.store.account_by_email("uma@d1.org").unwrap().unwrap(),
+            e.store.account_by_email("sam@d2.org").unwrap().unwrap(),
+        );
+        crate::events::mail(&e.store, None, Some(a), "in_error", "d1-reason");
+        crate::events::mail(&e.store, None, Some(b), "in_error", "d2-reason");
+
+        // a plain user gets nothing and has no link; a visitor is sent to sign in
+        for path in ["/ui/stats", "/ui/log", "/ui/log?tab=mail"] {
+            assert_eq!(
+                uma.get(&e, path).await.status,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+            assert_eq!(
+                send(&e.app, Request::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .status,
+                StatusCode::SEE_OTHER,
+                "{path}"
+            );
+        }
+        assert!(!uma.get(&e, "/ui/me").await.body.contains("/ui/stats"));
+        assert!(dan.get(&e, "/ui/me").await.body.contains("/ui/stats"));
+
+        // the superadmin sees every domain, the failure reasons, the address, and the unknown-name counts
+        let all = root.get(&e, "/ui/log?tab=signin").await.body;
+        for want in [
+            "uma@d1.org",
+            "sam@d2.org",
+            "wrong_password",
+            "bad_code",
+            "203.0.113.9",
+            "198.51.100.4",
+            "Names that match no account",
+        ] {
+            assert!(all.contains(want), "root should see {want}");
+        }
+        assert!(
+            !all.contains("ghost@d1.org"),
+            "an unknown name is counted, never stored"
+        );
+        let narrowed = root.get(&e, "/ui/log?tab=signin&q=uma").await.body;
+        assert!(narrowed.contains("uma@d1.org") && !narrowed.contains("sam@d2.org"));
+
+        // the domain admin sees only d1
+        let mine = dan.get(&e, "/ui/log?tab=signin").await.body;
+        assert!(mine.contains("uma@d1.org") && mine.contains("wrong_password"));
+        for hidden in ["sam@d2.org", "198.51.100.4", "Names that match no account"] {
+            assert!(!mine.contains(hidden), "dan must not see {hidden}");
+        }
+        let mail_all = root.get(&e, "/ui/log?tab=mail").await.body;
+        assert!(mail_all.contains("d1-reason") && mail_all.contains("d2-reason"));
+        let mail_mine = dan.get(&e, "/ui/log?tab=mail").await.body;
+        assert!(mail_mine.contains("d1-reason") && !mail_mine.contains("d2-reason"));
+
+        // stats: the same scoping, and the process-wide numbers are the superadmin's
+        let s_root = root.get(&e, "/ui/stats").await;
+        let s_dan = dan.get(&e, "/ui/stats").await;
+        assert_eq!(
+            (s_root.status, s_dan.status),
+            (StatusCode::OK, StatusCode::OK)
+        );
+        assert!(s_root.body.contains("Database file") && s_root.body.contains("sam@d2.org"));
+        assert!(
+            !s_dan.body.contains("Database file")
+                && !s_dan.body.contains("sam@d2.org")
+                && s_dan.body.contains("uma@d1.org")
+        );
+        assert!(s_root.body.contains("<polyline"));
     }
 
     #[tokio::test]

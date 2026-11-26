@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Log{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap align-items-baseline gap-3 mb-3">
+  <h1 class="h3 mb-0">Log</h1>
+  <a href="/ui/stats">Stats</a>
+</div>
+<ul class="nav nav-tabs mb-3">
+  <li class="nav-item"><a class="nav-link{% if !mail %} active{% endif %}" href="/ui/log?tab=signin">Sign-ins</a></li>
+  <li class="nav-item"><a class="nav-link{% if mail %} active{% endif %}" href="/ui/log?tab=mail">Mail</a></li>
+</ul>
+<form class="row g-2 mb-3" method="get" action="/ui/log">
+  <input type="hidden" name="tab" value="{% if mail %}mail{% else %}signin{% endif %}">
+  <div class="col-sm-3"><label class="form-label small" for="domain">Domain</label>
+    <select class="form-select form-select-sm" id="domain" name="domain"><option value="0">All</option>
+      {% for d in domains %}<option value="{{ d.id }}"{% if d.id == f_domain %} selected{% endif %}>{{ d.name }}</option>{% endfor %}</select></div>
+  <div class="col-sm-3"><label class="form-label small" for="kind">{% if mail %}Kind{% else %}Result{% endif %}</label>
+    <select class="form-select form-select-sm" id="kind" name="kind"><option value="">All</option>
+      {% for (k, on) in kinds %}<option value="{{ k }}"{% if on %} selected{% endif %}>{{ k }}</option>{% endfor %}</select></div>
+  <div class="col-sm-3"><label class="form-label small" for="q">{% if mail %}Reason contains{% else %}Name contains{% endif %}</label>
+    <input class="form-control form-control-sm" id="q" name="q" value="{{ f_q }}" maxlength="100" autocapitalize="none" spellcheck="false"></div>
+  <div class="col-sm-2"><label class="form-label small" for="hours">Last</label>
+    <select class="form-select form-select-sm" id="hours" name="hours">
+      <option value="1"{% if f_hours == 1 %} selected{% endif %}>1 hour</option>
+      <option value="24"{% if f_hours == 24 %} selected{% endif %}>24 hours</option>
+      <option value="168"{% if f_hours == 168 %} selected{% endif %}>7 days</option>
+      <option value="720"{% if f_hours == 720 %} selected{% endif %}>30 days</option></select></div>
+  <div class="col-sm-1 d-flex align-items-end"><button class="btn btn-sm btn-primary w-100">Filter</button></div>
+</form>
+<div class="card mb-3"><div class="table-responsive"><table class="table table-sm mb-0 align-middle">
+  {% if mail %}
+  <thead><tr><th>Time (UTC)</th><th>Domain</th><th>Kind</th><th>Account</th><th>Reason</th></tr></thead><tbody>
+  {% for r in rows %}<tr><td class="text-nowrap">{{ r.when }}</td><td>{{ r.domain }}</td><td>{{ r.what }}</td><td class="text-break">{{ r.who }}</td><td class="text-break">{{ r.detail }}</td></tr>{% endfor %}
+  {% else %}
+  <thead><tr><th>Time (UTC)</th><th>Domain</th><th>Name</th><th>Result</th><th>Path</th><th>Address</th></tr></thead><tbody>
+  {% for r in rows %}<tr><td class="text-nowrap">{{ r.when }}</td><td>{{ r.domain }}</td><td class="text-break">{{ r.who }}</td><td>{{ r.what }}</td><td>{{ r.detail }}</td><td class="font-monospace">{{ r.ip }}</td></tr>{% endfor %}
+  {% endif %}
+  {% if rows.is_empty() %}<tr><td colspan="6" class="text-body-secondary">No events in this range yet. Logging starts when this version is deployed.</td></tr>{% endif %}
+  </tbody></table></div></div>
+{% if let Some(href) = older %}<p><a href="{{ href }}">Older</a></p>{% endif %}
+
+{% if !unknown.is_empty() %}
+<h2 class="h5 mt-4">Names that match no account</h2>
+<p class="small text-body-secondary">Counted per day, path and address; the names themselves are not kept.</p>
+<div class="card"><div class="table-responsive"><table class="table table-sm mb-0">
+  <thead><tr><th>Day (UTC)</th><th>Path</th><th>Address</th><th class="text-end">Attempts</th></tr></thead><tbody>
+  {% for u in unknown %}<tr><td>{{ u.day }}</td><td>{{ u.via }}</td><td class="font-monospace">{{ u.ip }}</td><td class="text-end tabular">{{ u.n }}</td></tr>{% endfor %}
+  </tbody></table></div></div>
+{% endif %}
+{% endblock %}

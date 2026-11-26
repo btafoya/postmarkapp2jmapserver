@@ -183,7 +183,19 @@ pub(crate) fn gate(j: &Jmap, h: &HeaderMap) -> std::result::Result<u32, Response
     let Some((user, pw)) = cred.as_deref().and_then(|c| c.split_once(':')) else {
         return Err(deny());
     };
-    match login(&j.store, &j.limiter, &sign_in_name(user), pw) {
+    let name = sign_in_name(user);
+    let res = login(&j.store, &j.limiter, &name, pw);
+    let ip = crate::events::ip_of(h);
+    let out = match &res {
+        Ok(Login::Ok(a)) => Some(crate::events::Outcome::Ok(*a)),
+        Ok(Login::Invalid) => Some(crate::events::Outcome::Rejected),
+        Ok(Login::Locked) => Some(crate::events::Outcome::Locked),
+        Err(_) => None,
+    };
+    if let Some(out) = out {
+        crate::events::signin(&j.store, crate::events::Via::Exchange, ip, &name, out);
+    }
+    match res {
         Ok(Login::Ok(acct)) => Ok(acct),
         Ok(Login::Invalid) => Err(deny()),
         Ok(Login::Locked) => Err(StatusCode::TOO_MANY_REQUESTS.into_response()),

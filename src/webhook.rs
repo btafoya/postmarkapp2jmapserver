@@ -144,15 +144,28 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
     let Ok(p) = serde_json::from_slice::<Inbound>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
+    let dom = h.store.domain_id(&domain).ok().flatten();
+    let log = {
+        let store = h.store.clone();
+        move |acct: Option<u32>, kind: &str, why: &str| {
+            crate::events::mail(&store, dom, acct, kind, why)
+        }
+    };
     let Some(raw) = p.raw_email else {
         tracing::error!(
             "inbound payload has no RawEmail: enable RawEmailEnabled on the Postmark server"
+        );
+        log(
+            None,
+            "in_error",
+            "RawEmail missing: enable RawEmailEnabled on the Postmark server",
         );
         return StatusCode::INTERNAL_SERVER_ERROR;
     };
     let rcpt = base_address(&p.original_recipient);
     // This domain's secret only delivers to this domain: a leaked one cannot inject mail into another.
     if !rcpt.ends_with(&format!("@{domain}")) {
+        log(None, "in_reject", "recipient is not in this hook's domain");
         return StatusCode::FORBIDDEN; // permanent: Postmark stops retrying
     }
     // A sender can add its own X-Spam-Score; take the highest so a forged low value never beats Postmark's.
@@ -172,15 +185,18 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
         .collect();
     let authentic = crate::itip::author_authenticated(&tests);
     let store = h.store.clone();
+    let log2 = log.clone();
     // SQLite is blocking; keep it off the async workers.
     let res = tokio::task::spawn_blocking(move || -> crate::store::Result<StatusCode> {
         if !store.has_space()? {
             tracing::error!("data disk is full: refusing inbound mail so Postmark retries");
+            log2(None, "in_error", "data disk is full");
             return Ok(StatusCode::SERVICE_UNAVAILABLE);
         }
         // The recipient is an account, an alias (one or more accounts) or the domain catch-all.
         let targets = store.resolve_recipient(&rcpt)?;
         if targets.is_empty() {
+            log2(None, "in_reject", "no such recipient");
             return Ok(StatusCode::FORBIDDEN); // permanent: Postmark stops retrying
         }
         let now = std::time::SystemTime::now()
@@ -191,6 +207,7 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
             let key = crate::store::hash(&[&p.message_id, &rcpt, &acct.to_string()]);
             // Stored by an earlier try: nothing to do, and it must not be judged against a quota it may itself have filled.
             if store.delivered(&key)? {
+                log2(Some(acct), "in_dup", "");
                 continue;
             }
             // One full mailbox must not hold back the other recipients of an alias. Transient on purpose: the owner can
@@ -198,6 +215,7 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
             if store.over_quota(acct)? {
                 tracing::warn!("account {acct} is over quota: deferring inbound mail");
                 deferred = true;
+                log2(Some(acct), "in_error", "over quota, Postmark will retry");
                 continue;
             }
             let (role, name) = store.spam_target(acct, spam)?;
@@ -209,8 +227,9 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
                 store.sieve_route(acct, raw.as_bytes(), spam, default, &rcpt, &p.message_id)?
             };
             let Some((mailbox_ids, keywords)) = routed else {
+                log2(Some(acct), "in_ok", "discarded by the Sieve script");
                 continue;
-            }; // the script discarded it
+            };
             let in_inbox = role == "inbox";
             // Per target, so a retry after a partial failure delivers only to the targets still missing.
             let stored = mail::deliver(
@@ -226,6 +245,11 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
                     dedupe: Some(key),
                 },
             )?;
+            if stored.is_some() {
+                log2(Some(acct), "in_ok", if role == "inbox" { "" } else { role });
+            } else {
+                log2(Some(acct), "in_dup", "already stored");
+            }
             // Calendar replies, updates and cancellations act on the calendar, once per message (not on a retry), never for spam or quarantined mail.
             // The mail is already stored, so a problem here is logged and does not make Postmark retry.
             if stored.is_some() && in_inbox {
@@ -245,6 +269,7 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
         Ok(Ok(code)) => code,
         Ok(Err(e)) => {
             tracing::error!("inbound failed: {e}");
+            log(None, "in_error", &e.to_string());
             StatusCode::INTERNAL_SERVER_ERROR // transient: Postmark retries
         }
         Err(e) => {
@@ -286,6 +311,40 @@ mod tests {
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn inbound_results_are_logged_for_the_admin_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        store.create_account("bob@example.com").unwrap();
+        let app = router(Hooks::test(&store));
+        post(&app, Some("pm:secret"), payload("nobody@example.com")).await;
+        post(&app, Some("pm:secret"), payload("bob@example.com")).await;
+        post(&app, Some("pm:secret"), payload("bob@example.com")).await; // the retry
+        post(&app, Some("pm:secret"), "{".into()).await; // not a payload: nothing to record
+        let f = crate::events::Filter {
+            domain: None,
+            q: String::new(),
+            kind: String::new(),
+            hours: 24,
+            before: None,
+        };
+        let mut got: Vec<(String, String)> =
+            crate::events::rows(&store, &crate::events::Scope(None), &f, true)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.via_or_kind, r.result))
+                .collect();
+        got.reverse();
+        assert_eq!(
+            got,
+            [
+                ("in_reject".to_string(), "no such recipient".to_string()),
+                ("in_ok".to_string(), String::new()),
+                ("in_dup".to_string(), String::new())
+            ]
+        );
     }
 
     #[tokio::test]

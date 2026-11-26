@@ -84,6 +84,18 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
 -- Who did what in the admin UI (credential changes, wizard steps).
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value BLOB NOT NULL);
+-- Admin Log and Stats pages (events.rs), kept 30 days. signin_events: names that match an account (via = ui|passkey|oauth|jmap|smtp|exchange);
+-- signin_unknown: names that match none, counted per day, path and IP so a flood cannot grow it; mail_events: inbound and outbound results.
+CREATE TABLE IF NOT EXISTS signin_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, via TEXT NOT NULL, account_id INTEGER NOT NULL, domain_id INTEGER,
+  name TEXT NOT NULL, result TEXT NOT NULL, ip TEXT);
+CREATE INDEX IF NOT EXISTS signin_at ON signin_events (at);
+CREATE INDEX IF NOT EXISTS signin_acct ON signin_events (account_id, at);
+CREATE TABLE IF NOT EXISTS signin_unknown (day INTEGER NOT NULL, via TEXT NOT NULL, ip TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, via, ip)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mail_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, domain_id INTEGER, account_id INTEGER, kind TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS mail_at ON mail_events (at);
+CREATE INDEX IF NOT EXISTS mail_dom ON mail_events (domain_id, at);
 CREATE TABLE IF NOT EXISTS counters (account_id INTEGER, kind INTEGER, next INTEGER NOT NULL, PRIMARY KEY (account_id, kind));
 CREATE TABLE IF NOT EXISTS mailboxes (
   account_id INTEGER, id INTEGER, name TEXT NOT NULL, role TEXT, PRIMARY KEY (account_id, id));

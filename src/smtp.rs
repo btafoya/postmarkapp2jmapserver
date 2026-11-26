@@ -445,7 +445,7 @@ async fn accept_loop(
         };
         let srv = srv.clone();
         tokio::spawn(async move {
-            session(&srv, sock).await;
+            session(&srv, sock, Some(peer.ip())).await;
             drop((permit, guard));
         });
     }
@@ -529,10 +529,11 @@ struct Sess {
     rcpts: Vec<String>,
     bad: u32,
     auth_fails: u32,
+    ip: Option<IpAddr>,
 }
 
 impl Sess {
-    fn new() -> Sess {
+    fn new(ip: Option<IpAddr>) -> Sess {
         Sess {
             started: Instant::now(),
             helo: false,
@@ -541,6 +542,7 @@ impl Sess {
             rcpts: vec![],
             bad: 0,
             auth_fails: 0,
+            ip,
         }
     }
 }
@@ -577,10 +579,10 @@ fn valid_addr(a: &str) -> bool {
 }
 
 /// One SMTP conversation. Generic over the stream so tests run it on an in-memory pipe.
-pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S) {
+pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S, peer: Option<IpAddr>) {
     let (rd, mut wr) = tokio::io::split(io);
     let mut rd = BufReader::new(rd);
-    let mut st = Sess::new();
+    let mut st = Sess::new(peer);
     if !say(&mut wr, "220 postmark2jmap ESMTP").await {
         return;
     }
@@ -742,8 +744,22 @@ async fn auth<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
         }
         _ => return say(wr, "504 5.5.4 mechanism not supported").await,
     };
-    let s2 = srv.clone();
-    match blocking(move || login_smtp(&s2.store, &s2.limiter, &user, &pass)).await {
+    let (s2, ip, name) = (srv.clone(), st.ip, user.clone());
+    let attempt = blocking(move || {
+        let r = login_smtp(&s2.store, &s2.limiter, &user, &pass);
+        let out = match &r {
+            Ok(SmtpLogin::Ok(c)) => Some(crate::events::Outcome::Ok(c.acct)),
+            Ok(SmtpLogin::Invalid) => Some(crate::events::Outcome::Rejected),
+            Ok(SmtpLogin::Locked) => Some(crate::events::Outcome::Locked),
+            Err(_) => None,
+        };
+        if let Some(out) = out {
+            crate::events::signin(&s2.store, crate::events::Via::Smtp, ip, &name, out);
+        }
+        r
+    })
+    .await;
+    match attempt {
         Ok(SmtpLogin::Ok(c)) => {
             st.cred = Some(c);
             say(wr, "235 2.7.0 authenticated").await
@@ -1021,7 +1037,7 @@ mod tests {
     fn connect(srv: &Server) -> Client {
         let (a, b) = tokio::io::duplex(1 << 20);
         let srv = srv.clone();
-        tokio::spawn(async move { session(&srv, b).await });
+        tokio::spawn(async move { session(&srv, b, None).await });
         let (rd, wr) = tokio::io::split(a);
         Client {
             rd: BufReader::new(rd),

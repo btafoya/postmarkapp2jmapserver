@@ -63,6 +63,13 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - Anything that changes a password or disables an account must call `limiter.forget_verified()` and `revoke_sessions`, or cached logins keep working for 60 s
 - Queued mail re-checks the account and sending address at send time (`send_due`)
 
+## Stats and log (`src/events.rs`, `src/ui/stats.rs`, `DESIGN-stats.md`)
+- `/ui/stats` and `/ui/log`: superadmin sees all, a domain admin only their domains (scope is applied in SQL via `events::Scope`), anyone else 404. Tables `signin_events`, `signin_unknown` (names with no account: counted per day, path and IP, never stored), `mail_events`; 30 days, pruned on every 256th insert
+- `events::signin` / `events::mail` are best effort and never fail the caller. Sign-in hooks sit at the call sites (ui login and passkey, oauth, `jmap::auth`, userinfo, `exchange::gate`, smtp AUTH), not inside `auth::login`; `Login::BadCode` is a password-right, code-wrong result that callers treat like `Invalid`
+- Client IP: `events::stamp` middleware sets the `x-p2j-client-ip` header (strips any client-sent copy) from the peer, or from the LAST `X-Forwarded-For` entry when the peer is loopback; read it with `events::ip_of(&headers)`. Tests have no middleware, so they set the header themselves
+- Inline SVG and `<style>` in served assets are blocked by the CSP (`style-src 'self'`): use presentation attributes plus classes in `ui.css`; no inline `on*` handlers either
+- A plain form POST arrives with `Origin: null` (Referrer-Policy no-referrer), so `hx-boost` on login is what makes `same_origin` pass; `nav.js` swaps 4xx HTML bodies in so failed sign-ins show their message
+
 ## Sharing, calendar, recovery
 - Sharing (`sharing.rs`): every method still runs against ONE account; a request for another user's account goes through `sharing::call`, which re-reads rights per request. Rights must hold in EVERY mailbox a message is in; hidden things answer `notFound`, never `forbidden`/`invalidProperties` (no existence oracle). Mailbox ids named in filters are rewritten by `narrow_filter`
 - Same-domain only; principal ids are random (no enumeration); `principals:owner` is NOT advertised (Bulwark reads it as a Stalwart-1.0 marker)

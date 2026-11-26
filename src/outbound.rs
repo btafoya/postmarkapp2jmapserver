@@ -772,7 +772,7 @@ fn enqueue(
         })
         .collect();
     let t = now();
-    s.txn(|t_| {
+    let queued = s.txn(|t_| {
         let n = t_.next_id(acct, TY_SUBM)?;
         t_.tx.execute(
             "INSERT INTO submissions (account_id, id, email_id, thread_id, from_email, rcpts, status, undo_status, next_try, send_at, delivery) VALUES (?,?,?,?,?,?,'pending','pending',?,?,?)",
@@ -783,7 +783,9 @@ fn enqueue(
             t_.tx.execute("INSERT INTO submission_senders VALUES (?,?,?,?)", params![acct, n as i64, who, sender])?;
         }
         Ok(n)
-    })
+    })?;
+    crate::events::mail(s, None, Some(acct), "out_queued", "");
+    Ok(queued)
 }
 
 /// Queue a server-generated message (Sieve vacation or redirect) from the account's own address to one recipient.
@@ -1081,7 +1083,11 @@ fn record(
         t.change(acct, TY_SUBM, sid, Kind::Updated);
         Ok(())
     })?;
+    if matches!(outcome, Outcome::Sent(_)) {
+        crate::events::mail(s, None, Some(acct), "out_sent", "");
+    }
     if let Some(reason) = dsn {
+        crate::events::mail(s, None, Some(acct), "out_failed", &reason);
         send_failure_notice(s, acct, sid, &format!("fail-{sid}"), &reason)?;
     }
     Ok(())
@@ -1598,6 +1604,16 @@ mod tests {
         assert_eq!(send_due(&store, &pm, now()).await, 0); // backing off
         assert_eq!(send_due(&store, &pm, now() + 31).await, 1);
         assert_eq!(attempts(&sid2), (2, "failed".to_string()));
+        // the Stats page counts the terminal failure with Postmark's reason, once; the transient 429 is not an event
+        let failed: Vec<String> = store
+            .read(|c| {
+                let mut st = c.prepare("SELECT detail FROM mail_events WHERE kind='out_failed'")?;
+                let r = st.query_map([], |r| r.get(0))?;
+                Ok(r.collect::<std::result::Result<_, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("Inactive recipient"), "{failed:?}");
         let r = rpc(
             &app,
             &tok,
@@ -2207,6 +2223,17 @@ mod tests {
             ["tok-example"]
         );
         assert_eq!(state(bob, sb).0, "sent");
+        let kinds: Vec<String> = s
+            .read(|c| {
+                let mut st = c.prepare("SELECT kind FROM mail_events ORDER BY id")?;
+                let r = st.query_map([], |r| r.get(0))?;
+                Ok(r.collect::<std::result::Result<_, _>>()?)
+            })
+            .unwrap();
+        assert!(
+            kinds.iter().any(|k| k == "out_queued") && kinds.iter().any(|k| k == "out_sent"),
+            "{kinds:?}"
+        );
         // a delivery event counts only from the hook of the domain the mail was sent from
         let delivery = || -> String {
             s.read(|c| {
