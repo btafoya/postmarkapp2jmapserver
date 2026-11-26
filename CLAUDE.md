@@ -5,6 +5,8 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 ## Commands
 - `cargo test` - all tests (inline `#[cfg(test)]`, tempdir stores)
 - `cargo build` - a full clean build takes about 1 min; `target/` stays around 350 MB
+- Local server to click through: `P2J_DATA=<dir> P2J_KEY_FILE=<dir>/key P2J_PUBLIC_URL=http://127.0.0.1:18111 P2J_LISTEN=127.0.0.1:18111 target/debug/postmark2jmap serve` (`keygen`, then `domain <name>`, `account <email>`, `P2J_PASSWORD=.. password <email>` first). Superadmins cannot reach the admin pages without enrolling 2FA, so test those as a domain admin: `sqlite3 <dir>/db.sqlite "INSERT INTO domain_admins SELECT id, domain_id FROM accounts WHERE email='..'"`
+- Browser checks (Playwright): assets are served `max-age=86400`, so re-check a changed asset with `?v=2`; a failed login swaps in a fresh form with the email field empty
 
 ## Gotchas
 - mail-parser 1.x: addresses via `AddressList::mailboxes()` (`name()`/`address()`), `In-Reply-To`/`References` are `Option<TextList>` (`.iter()`), attachments via `attachments().len()`; there is no `MimeHeaders`
@@ -14,6 +16,8 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 ## Git
 - `origin` is the private repo `btafoya/postmarkapp2jmapserver`, branch `main`
 - Commit only after `cargo test` passes; terse bullet messages, author Brian Tafoya, no attribution lines
+- After `cargo fmt` reflows a file, re-read it before an `Edit` that spans reflowed lines (the match fails otherwise)
+- Mutation checks: mark the break with `// MUTATION`, then `grep -rn MUTATION src/` before committing
 - Background security-review findings: verify each against the code first; if valid fix it with a regression test and its own commit, if not say why (several were not exploitable as stated)
 - `docs/` is 27 MB of scraped third-party pages (incl. Stalwart's own `docs/rfc/CLAUDE.md`); keep it in its own commit
 
@@ -23,6 +27,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - Machine (bee): 16 cores, 30 GB RAM, `/home` ~78% full; `.cargo/config.toml` still has `jobs = 2` from an older 2-core box (a release build takes about 40 s with it)
 - Piping cargo into `tail` hides its exit status; capture `$?` or `set -o pipefail`
 - Long cargo runs: use `run_in_background`; the editor's rust-analyzer `cargo check` also holds the target lock, so builds queue behind it
+- The sandbox refuses `rm -f "$VAR/..."`; write `"${VAR:?}/..."` or a literal path. A quoted `*.db` in `sqlite3` creates a file with that literal name
 - Never `pkill -f cargo` (the pattern matches the shell running it); kill by PID or anchored `pgrep -f '^/.*bin/cargo test$'`
 
 ## Postmark inbound (verified in `docs/external/postmark/`)
@@ -83,7 +88,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - Never overwrite, `--dry-run` writes nothing, secrets never printed; `doctor` opens the DB `immutable=1` and reads only the STATUS of Postmark's `GET /server` (its body lists API tokens)
 - All have run on a real host (v1, Ubuntu 24.04) except the `upgrade` rollback path, which is covered only by tests: never run it against the live service
 - Real-host quirks: systemd hands a `User=` service its credential as 0440 root:root plus an ACL (no 0600 check on that path); `P2J_LISTEN` in the env file overrides the unit's `Environment=` (use `install --listen` when 8080 is taken); `doctor` opens the DB with `mode=ro` when `-wal`/`-shm` exist (a live service), `immutable=1` only when stopped; `upgrade --force` goes past health-check problems
-- Production: v1 runs it at `mail.tafoya.id` (127.0.0.1:18097) with Bulwark in `/opt/stacks/bulwark` (127.0.0.1:18098) behind one ServanaGo site whose `extra_routes` send `/jmap /oauth /ui /hooks /.well-known/{jmap,openid-configuration,oauth-authorization-server}` to the app (the prefix is not stripped). Deploy = build on bee, `scp` to `v1:/tmp/postmark2jmap.new`, `sudo /tmp/postmark2jmap.new upgrade --yes`, then `sudo postmark2jmap doctor`. Secret steps (`init` password, Bulwark `.env`) are the owner's; `init` needs a real terminal (`ssh -t` from a shell, not the `!` prefix)
+- Production: v1 runs it at `mail.tafoya.id` (127.0.0.1:18097) with Bulwark in `/opt/stacks/bulwark` (127.0.0.1:18098) behind one ServanaGo site whose `extra_routes` send `/jmap /oauth /ui /hooks /.well-known/{jmap,openid-configuration,oauth-authorization-server}` to the app (the prefix is not stripped). Deploy = `cargo +1.100.0 build --release`, `scp` to `v1:/tmp/postmark2jmap.new`, then `ssh v1 'chmod +x /tmp/postmark2jmap.new && sudo /tmp/postmark2jmap.new upgrade --yes; sudo postmark2jmap doctor'` (no tty needed; `doctor` shows 32 Exchange DNS warnings and 0 problems, 0 problems is the pass mark). Secret steps (`init` password, Bulwark `.env`) are the owner's; `init` needs a real terminal (`ssh -t` from a shell, not the `!` prefix)
 - Tests use a staged `--root` temp tree with stand-in `systemctl`/`useradd`/`runuser` scripts (`install::tests::fixture`, `doctor::tests::fixture`, `script()`); overrides `P2J_SYSTEMCTL|USERADD|USERDEL|RUNUSER|JOURNALCTL`
 
 ## Docs
