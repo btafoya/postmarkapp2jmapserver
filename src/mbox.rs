@@ -151,7 +151,7 @@ pub fn import(s: &Store, acct: u32, mailbox: &str, file: &Path) -> Result<Import
                 spam_score: None,
                 keywords: vec!["$seen".into()],
                 new_mail: false,
-                dedupe: Some(key),
+                dedupe: Some(vec![key]),
             },
         ) {
             Ok(Some(_)) => out.added += 1,

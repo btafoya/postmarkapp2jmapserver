@@ -188,74 +188,41 @@ async fn inbound(State(h): State<Hooks>, headers: HeaderMap, body: Bytes) -> Sta
     let log2 = log.clone();
     // SQLite is blocking; keep it off the async workers.
     let res = tokio::task::spawn_blocking(move || -> crate::store::Result<StatusCode> {
-        if !store.has_space()? {
-            tracing::error!("data disk is full: refusing inbound mail so Postmark retries");
-            log2(None, "in_error", "data disk is full");
-            return Ok(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        // The recipient is an account, an alias (one or more accounts) or the domain catch-all.
-        let targets = store.resolve_recipient(&rcpt)?;
-        if targets.is_empty() {
-            log2(None, "in_reject", "no such recipient");
-            return Ok(StatusCode::FORBIDDEN); // permanent: Postmark stops retrying
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs() as i64;
+        let outcomes = crate::ingest::deliver(
+            &store,
+            &crate::ingest::Inbound {
+                rcpt: &rcpt,
+                raw: raw.as_bytes(),
+                source_id: &p.message_id,
+                spam,
+                authentic,
+                via: crate::ingest::Via::Postmark,
+                body_key: None,
+            },
+        )?;
         let mut deferred = false;
-        for acct in targets {
-            let key = crate::store::hash(&[&p.message_id, &rcpt, &acct.to_string()]);
-            // Stored by an earlier try: nothing to do, and it must not be judged against a quota it may itself have filled.
-            if store.delivered(&key)? {
-                log2(Some(acct), "in_dup", "");
-                continue;
-            }
-            // One full mailbox must not hold back the other recipients of an alias. Transient on purpose: the owner can
-            // free space and Postmark's retries (about 10 hours) then succeed; a permanent 403 would end them at once.
-            if store.over_quota(acct)? {
-                tracing::warn!("account {acct} is over quota: deferring inbound mail");
-                deferred = true;
-                log2(Some(acct), "in_error", "over quota, Postmark will retry");
-                continue;
-            }
-            let (role, name) = store.spam_target(acct, spam)?;
-            let default = store.mailbox_id_or_create(acct, role, name)?;
-            // Quarantined mail skips Sieve: a script may file or flag mail, never resurrect it (F6a).
-            let routed = if role == "quarantine" {
-                Some((vec![default], vec![]))
-            } else {
-                store.sieve_route(acct, raw.as_bytes(), spam, default, &rcpt, &p.message_id)?
-            };
-            let Some((mailbox_ids, keywords)) = routed else {
-                log2(Some(acct), "in_ok", "discarded by the Sieve script");
-                continue;
-            };
-            let in_inbox = role == "inbox";
-            // Per target, so a retry after a partial failure delivers only to the targets still missing.
-            let stored = mail::deliver(
-                &store,
-                mail::Delivery {
-                    acct,
-                    raw: raw.as_bytes(),
-                    mailbox_ids,
-                    received_at: now,
-                    spam_score: spam,
-                    keywords,
-                    new_mail: true,
-                    dedupe: Some(key),
-                },
-            )?;
-            if stored.is_some() {
-                log2(Some(acct), "in_ok", if role == "inbox" { "" } else { role });
-            } else {
-                log2(Some(acct), "in_dup", "already stored");
-            }
-            // Calendar replies, updates and cancellations act on the calendar, once per message (not on a retry), never for spam or quarantined mail.
-            // The mail is already stored, so a problem here is logged and does not make Postmark retry.
-            if stored.is_some() && in_inbox {
-                if let Err(e) = store.process_itip(acct, raw.as_bytes(), authentic) {
-                    tracing::warn!("scheduling mail: {e}");
+        for (acct, o) in outcomes {
+            use crate::ingest::Outcome::*;
+            let a = Some(acct);
+            match o {
+                DiskFull => {
+                    tracing::error!("data disk is full: refusing inbound mail so Postmark retries");
+                    log2(None, "in_error", "data disk is full");
+                    return Ok(StatusCode::SERVICE_UNAVAILABLE);
                 }
+                NoSuchRcpt => {
+                    log2(None, "in_reject", "no such recipient");
+                    return Ok(StatusCode::FORBIDDEN); // permanent: Postmark stops retrying
+                }
+                // Transient on purpose: the owner can free space and Postmark's retries (about 10 hours) then succeed.
+                OverQuota => {
+                    tracing::warn!("account {acct} is over quota: deferring inbound mail");
+                    deferred = true;
+                    log2(a, "in_error", "over quota, Postmark will retry");
+                }
+                Dup => log2(a, "in_dup", ""),
+                Discarded => log2(a, "in_ok", "discarded by the Sieve script"),
+                Stored(role) => log2(a, "in_ok", if role == "inbox" { "" } else { role }),
             }
         }
         Ok(if deferred {
@@ -294,7 +261,27 @@ mod tests {
         .to_string()
     }
 
-    async fn post(app: &Router, auth: Option<&str>, body: String) -> StatusCode {
+    async fn post(app: &Router, auth: Option<&str>, mut body: String) -> StatusCode {
+        // Postmark's MessageID is unique per mail and so is the Message-ID header; the tests reuse one raw
+        // message under many MessageIDs, so make the header follow the id (the header is a dedupe key too).
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&body) {
+            let id = v["MessageID"].as_str().unwrap_or_default().to_string();
+            if let Some(raw) = v["RawEmail"].as_str() {
+                let raw = raw
+                    .split("\r\n")
+                    .map(|l| {
+                        if l.starts_with("Message-ID:") {
+                            format!("Message-ID: <{id}@x.org>")
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                v["RawEmail"] = raw.into();
+                body = v.to_string();
+            }
+        }
         let mut r = Request::post("/hooks/inbound");
         if let Some(a) = auth {
             // "pm:" stands for the domain these tests deliver to

@@ -1141,7 +1141,7 @@ fn send_failure_notice(
             spam_score: None,
             keywords: vec![],
             new_mail: true,
-            dedupe: Some(hash(&["dsn", dedupe, &email])),
+            dedupe: Some(vec![hash(&["dsn", dedupe, &email])]),
         },
     )?;
     Ok(())

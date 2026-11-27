@@ -39,7 +39,8 @@ pub struct Delivery<'a> {
     /// Only this raises the EmailDelivery state that push notifications follow.
     pub new_mail: bool,
     /// Checked and recorded in the same transaction as the message, so a retry can never duplicate it.
-    pub dedupe: Option<Vec<u8>>,
+    /// Several keys: a message seen under any of them is a duplicate (Postmark id and Message-ID, section 5 of DESIGN-mail-dns.md).
+    pub dedupe: Option<Vec<Vec<u8>>>,
 }
 
 fn addrs(a: Option<mail_parser::AddressList>) -> Vec<Addr> {
@@ -116,14 +117,16 @@ pub fn deliver(store: &Store, d: Delivery) -> Result<Option<u64>> {
     let (body, people) = search_fields(&msg);
 
     store.txn(|t| {
-        if let Some(k) = &d.dedupe {
-            if t.tx.execute(
+        // Every key is recorded even when an earlier one was a duplicate, so the other path's key is known next time.
+        let mut seen = false;
+        for k in d.dedupe.iter().flatten() {
+            seen |= t.tx.execute(
                 "INSERT OR IGNORE INTO dedupe VALUES (?,?)",
                 params![k, d.received_at],
-            )? == 0
-            {
-                return Ok(None);
-            }
+            )? == 0;
+        }
+        if seen {
+            return Ok(None);
         }
         let id = t.next_id(d.acct, TY_EMAIL)?;
         let mut thread = None;

@@ -9,6 +9,7 @@ mod exchange;
 mod filenode;
 mod filter;
 mod icsparse;
+mod ingest;
 mod init;
 mod install;
 mod itip;
