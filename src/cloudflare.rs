@@ -1,11 +1,10 @@
 //! Cloudflare DNS: find a zone, list records, apply a batch. Records this app creates carry an ownership
-//! comment, and anything without it is never modified or deleted.
+//! comment (`dnsmgr::Owner`), and records without it are never modified or deleted.
+use crate::dnsmgr::{Own, Owner};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub const DEFAULT_BASE: &str = "https://api.cloudflare.com/client/v4";
-/// Tag on every record we create; the only records we will ever change or delete.
-pub const OWNER: &str = "managed by postmark2jmap";
 
 #[derive(Debug, PartialEq)]
 pub enum CfError {
@@ -49,10 +48,16 @@ pub struct Record {
     pub comment: Option<String>,
 }
 
-impl Record {
-    pub fn ours(&self) -> bool {
-        self.comment.as_deref() == Some(OWNER)
-    }
+/// How a desired record finds its existing counterpart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    /// One record per type and name (CNAME, DKIM TXT, the Postmark MX): other content there is changed if ours, a conflict if not.
+    Name,
+    /// A set of records at one name (MX with several priorities, CAA): the record is found by exact content.
+    /// Foreign records of that type at the name, with none of ours, block it (never mixed into someone else's set).
+    Set,
+    /// One TXT per name that starts with this token (`v=spf1`, `v=DMARC1`); other TXT records there are invisible.
+    Prefix(&'static str),
 }
 
 /// A record we want to exist.
@@ -62,6 +67,24 @@ pub struct Desired {
     pub name: String,
     pub content: String,
     pub priority: Option<u16>,
+    pub key: Key,
+}
+
+impl Desired {
+    pub fn new(kind: &str, name: &str, content: &str, priority: Option<u16>) -> Desired {
+        Desired {
+            kind: kind.into(),
+            name: name.into(),
+            content: content.into(),
+            priority,
+            key: Key::Name,
+        }
+    }
+
+    pub fn key(mut self, key: Key) -> Desired {
+        self.key = key;
+        self
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -83,6 +106,8 @@ pub enum Drift {
     Missing,
     /// Ours, but with other content.
     Changed(String),
+    /// Right content, but the record still carries the old host-less comment (id): only the comment is patched.
+    Adopt(String),
     /// Something we do not own already sits at this name and type.
     Conflict(String),
 }
@@ -98,25 +123,88 @@ fn same(d: &Desired, r: &Record) -> bool {
     norm(&r.kind) == norm(&d.kind) && norm(&r.name) == norm(&d.name)
 }
 
-/// How each desired record compares with what exists (the drift view).
-pub fn compare(desired: &[Desired], existing: &[Record]) -> Vec<(Desired, Drift)> {
+fn exact(d: &Desired, r: &Record) -> bool {
+    norm(&r.content) == norm(&d.content)
+        && r.priority == d.priority.or(r.priority.filter(|_| d.priority.is_none()))
+}
+
+/// The existing records this desired one is about, by its key.
+fn candidates<'a>(d: &Desired, existing: &'a [Record]) -> Vec<&'a Record> {
+    existing
+        .iter()
+        .filter(|r| same(d, r))
+        .filter(|r| match d.key {
+            Key::Prefix(p) => norm(&r.content).starts_with(&p.to_lowercase()),
+            _ => true,
+        })
+        .collect()
+}
+
+/// The record `plan` patches for a `Changed` or `Adopt` state.
+fn owned_target<'a>(owner: &Owner, d: &Desired, existing: &'a [Record]) -> Option<&'a Record> {
+    let c = candidates(d, existing);
+    c.iter()
+        .find(|r| exact(d, r) && owner.owns(r.comment.as_deref()))
+        .or_else(|| c.iter().find(|r| owner.owns(r.comment.as_deref())))
+        .copied()
+}
+
+fn blocked_by(owner: &Owner, r: &Record) -> String {
+    match owner.classify(r.comment.as_deref()) {
+        Own::Other(h) => format!("{} {} is owned by {h}", r.kind, r.name),
+        Own::Servanago => format!("{} {} is written by ServanaGo", r.kind, r.name),
+        _ => format!(
+            "{} {} already exists with another value ({})",
+            r.kind, r.name, r.content
+        ),
+    }
+}
+
+/// How each desired record compares with what exists (the drift view). `existing` must list every record at
+/// the wanted names, of any type: a CNAME cannot share its name with anything else (RFC 1034).
+pub fn compare(owner: &Owner, desired: &[Desired], existing: &[Record]) -> Vec<(Desired, Drift)> {
     desired
         .iter()
         .map(|d| {
-            let here: Vec<&Record> = existing.iter().filter(|r| same(d, r)).collect();
-            let exact = here.iter().any(|r| {
-                norm(&r.content) == norm(&d.content)
-                    && r.priority == d.priority.or(r.priority.filter(|_| d.priority.is_none()))
+            let want_cname = norm(&d.kind) == "cname";
+            let clash = existing.iter().find(|r| {
+                norm(&r.name) == norm(&d.name)
+                    && norm(&r.kind) != norm(&d.kind)
+                    && (want_cname || norm(&r.kind) == "cname")
             });
-            let state = if exact {
-                Drift::Ok
-            } else if let Some(o) = here.iter().find(|r| r.ours()) {
+            if let Some(r) = clash {
+                return (
+                    d.clone(),
+                    Drift::Conflict(format!(
+                        "{} {} cannot share a name with a {} record",
+                        r.kind, r.name, d.kind
+                    )),
+                );
+            }
+            let here = candidates(d, existing);
+            let matched = here.iter().find(|r| exact(d, r));
+            let state = if matches!(d.key, Key::Prefix(_)) && here.len() > 1 {
+                // An RFC violation for SPF and DMARC; never guess which one to keep.
+                Drift::Conflict(format!("two {} records at {}: remove one", d.kind, d.name))
+            } else if let Some(r) = matched {
+                if owner.classify(r.comment.as_deref()) == Own::Legacy {
+                    Drift::Adopt(r.id.clone())
+                } else {
+                    Drift::Ok
+                }
+            } else if d.key == Key::Set {
+                // Foreign records and none of ours: someone else's set, left alone.
+                match (
+                    here.iter().any(|r| owner.owns(r.comment.as_deref())),
+                    here.first(),
+                ) {
+                    (false, Some(o)) => Drift::Conflict(blocked_by(owner, o)),
+                    _ => Drift::Missing,
+                }
+            } else if let Some(o) = owned_target(owner, d, existing) {
                 Drift::Changed(o.content.clone())
             } else if let Some(o) = here.first() {
-                Drift::Conflict(format!(
-                    "{} {} already exists with another value ({})",
-                    o.kind, o.name, o.content
-                ))
+                Drift::Conflict(blocked_by(owner, o))
             } else {
                 Drift::Missing
             };
@@ -126,11 +214,11 @@ pub fn compare(desired: &[Desired], existing: &[Record]) -> Vec<(Desired, Drift)
 }
 
 /// The batch that makes the desired records exist, plus anything that blocks it. Never touches records we do not own.
-pub fn plan(desired: &[Desired], existing: &[Record]) -> (Batch, Vec<String>) {
+pub fn plan(owner: &Owner, desired: &[Desired], existing: &[Record]) -> (Batch, Vec<String>) {
     let (mut b, mut conflicts) = (Batch::default(), vec![]);
-    for (d, state) in compare(desired, existing) {
+    for (d, state) in compare(owner, desired, existing) {
         let body = |id: Option<&str>| {
-            let mut v = json!({"type": d.kind, "name": d.name, "content": d.content, "ttl": 1, "comment": OWNER});
+            let mut v = json!({"type": d.kind, "name": d.name, "content": d.content, "ttl": 1, "comment": owner.tag});
             if d.kind == "CNAME" {
                 v["proxied"] = json!(false); // the Postmark return-path CNAME must resolve directly
             }
@@ -146,13 +234,13 @@ pub fn plan(desired: &[Desired], existing: &[Record]) -> (Batch, Vec<String>) {
             Drift::Ok => {}
             Drift::Missing => b.posts.push(body(None)),
             Drift::Changed(_) => {
-                let id = existing
-                    .iter()
-                    .find(|r| same(&d, r) && r.ours())
+                let id = owned_target(owner, &d, existing)
                     .map(|r| r.id.clone())
                     .unwrap_or_default();
                 b.patches.push(body(Some(&id)));
             }
+            // Only the comment changes: content and TTL stay as they are.
+            Drift::Adopt(id) => b.patches.push(json!({"id": id, "comment": owner.tag})),
             Drift::Conflict(m) => conflicts.push(m),
         }
     }
@@ -436,31 +524,33 @@ pub(crate) mod tests {
     async fn existing(cf: &Cloudflare) -> Vec<Record> {
         let mut all = vec![];
         for d in desired() {
-            all.extend(cf.records("zone1", &d.kind, &d.name).await.unwrap());
+            all.extend(cf.records("zone1", "", &d.name).await.unwrap());
         }
         all
     }
 
+    /// The owner tag these tests run under.
+    const OWNER: &str = "managed by postmark2jmap @ test.example";
+    fn owner() -> Owner {
+        Owner::new("test.example").unwrap()
+    }
+    fn plan(d: &[Desired], e: &[Record]) -> (Batch, Vec<String>) {
+        super::plan(&owner(), d, e)
+    }
+    fn compare(d: &[Desired], e: &[Record]) -> Vec<(Desired, Drift)> {
+        super::compare(&owner(), d, e)
+    }
+
     fn desired() -> Vec<Desired> {
         vec![
-            Desired {
-                kind: "MX".into(),
-                name: "example.com".into(),
-                content: "inbound.postmarkapp.com".into(),
-                priority: Some(10),
-            },
-            Desired {
-                kind: "TXT".into(),
-                name: "20250101._domainkey.example.com".into(),
-                content: "k=rsa; p=ABC".into(),
-                priority: None,
-            },
-            Desired {
-                kind: "CNAME".into(),
-                name: "pm-bounces.example.com".into(),
-                content: "pm.mtasv.net".into(),
-                priority: None,
-            },
+            Desired::new("MX", "example.com", "inbound.postmarkapp.com", Some(10)),
+            Desired::new(
+                "TXT",
+                "20250101._domainkey.example.com",
+                "k=rsa; p=ABC",
+                None,
+            ),
+            Desired::new("CNAME", "pm-bounces.example.com", "pm.mtasv.net", None),
         ]
     }
 
@@ -545,6 +635,137 @@ pub(crate) mod tests {
         assert!(conflicts[0].contains("mail.google.com"));
         assert!(matches!(
             compare(&desired(), &have)[0].1,
+            Drift::Conflict(_)
+        ));
+    }
+
+    fn state(d: Desired, have: &[Record]) -> Drift {
+        compare(&[d], have).pop().unwrap().1
+    }
+
+    #[test]
+    fn a_legacy_comment_is_adopted_by_patching_the_comment_only() {
+        let have = vec![rec(
+            "1",
+            "CNAME",
+            "pm-bounces.example.com",
+            "pm.mtasv.net",
+            Some("managed by postmark2jmap"),
+        )];
+        let d = Desired::new("CNAME", "pm-bounces.example.com", "pm.mtasv.net", None);
+        assert_eq!(state(d.clone(), &have), Drift::Adopt("1".into()));
+        let (b, c) = plan(&[d], &have);
+        assert!(c.is_empty() && b.posts.is_empty() && b.deletes.is_empty());
+        // nothing but the id and the new comment: content and TTL are untouched
+        assert_eq!(b.patches, [json!({"id": "1", "comment": OWNER})]);
+    }
+
+    #[test]
+    fn records_of_another_host_or_servanago_are_named_and_never_changed() {
+        let d = Desired::new("CNAME", "x.example.com", "new.example.net", None);
+        for (comment, said) in [
+            (
+                "managed by postmark2jmap @ other.example",
+                "owned by other.example",
+            ),
+            ("managed by servanago", "written by ServanaGo"),
+        ] {
+            let have = vec![rec(
+                "1",
+                "CNAME",
+                "x.example.com",
+                "old.example.net",
+                Some(comment),
+            )];
+            match state(d.clone(), &have) {
+                Drift::Conflict(m) => assert!(m.contains(said), "{m}"),
+                s => panic!("{s:?}"),
+            }
+            assert!(plan(&[d.clone()], &have).0.patches.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cname_never_shares_a_name_with_another_type() {
+        let cname = Desired::new("CNAME", "a.example.com", "h.example.net", None);
+        let txt = vec![rec("1", "TXT", "a.example.com", "v=foo", Some(OWNER))];
+        assert!(matches!(state(cname.clone(), &txt), Drift::Conflict(_)));
+        let a = Desired::new("A", "a.example.com", "192.0.2.1", None);
+        let cn = vec![rec(
+            "2",
+            "CNAME",
+            "a.example.com",
+            "h.example.net",
+            Some(OWNER),
+        )];
+        assert!(matches!(state(a, &cn), Drift::Conflict(_)));
+        assert!(plan(&[cname], &txt).0.is_empty()); // blocked, not written
+    }
+
+    #[test]
+    fn prefix_keys_see_only_their_own_txt_and_refuse_two() {
+        let spf = Desired::new(
+            "TXT",
+            "example.com",
+            "v=spf1 include:spf.mtasv.net ~all",
+            None,
+        )
+        .key(Key::Prefix("v=spf1"));
+        // a verification token at the apex is not an SPF conflict: SPF is simply missing
+        let tok = vec![rec(
+            "1",
+            "TXT",
+            "example.com",
+            "google-site-verification=abc",
+            None,
+        )];
+        assert_eq!(state(spf.clone(), &tok), Drift::Missing);
+        // a foreign SPF is a conflict (the proposal flow decides), ours with other content is patched
+        let foreign = vec![rec("2", "TXT", "example.com", "v=spf1 -all", None)];
+        assert!(matches!(state(spf.clone(), &foreign), Drift::Conflict(_)));
+        let ours = vec![
+            rec("2", "TXT", "example.com", "v=spf1 -all", Some(OWNER)),
+            tok[0].clone(),
+        ];
+        assert_eq!(
+            state(spf.clone(), &ours),
+            Drift::Changed("v=spf1 -all".into())
+        );
+        assert_eq!(plan(&[spf.clone()], &ours).0.patches[0]["id"], "2");
+        // two SPF records are an error even when one is exactly right
+        let two = vec![
+            rec(
+                "3",
+                "TXT",
+                "example.com",
+                "v=spf1 include:spf.mtasv.net ~all",
+                Some(OWNER),
+            ),
+            rec("4", "TXT", "example.com", "v=spf1 -all", None),
+        ];
+        assert!(matches!(state(spf, &two), Drift::Conflict(m) if m.contains("two TXT")));
+    }
+
+    #[test]
+    fn set_keys_coexist_with_ours_and_stop_at_a_foreign_set() {
+        let mx = |c: &str, p| Desired::new("MX", "example.com", c, Some(p)).key(Key::Set);
+        let ours = vec![rec(
+            "1",
+            "MX",
+            "example.com",
+            "mail.example.com",
+            Some(OWNER),
+        )]; // priority 10
+        assert_eq!(state(mx("mail.example.com", 10), &ours), Drift::Ok);
+        // a second member next to ours is posted, never patched over the first
+        assert_eq!(
+            state(mx("inbound.postmarkapp.com", 20), &ours),
+            Drift::Missing
+        );
+        // someone else's MX and none of ours: left alone
+        let foreign = vec![rec("2", "MX", "example.com", "mail.google.com", None)];
+        assert!(matches!(
+            state(mx("mail.example.com", 10), &foreign),
             Drift::Conflict(_)
         ));
     }

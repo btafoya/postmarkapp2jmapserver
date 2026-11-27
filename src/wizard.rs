@@ -17,6 +17,8 @@ pub struct Integrations {
     pub pm_base: String,
     /// Exchange protocols are on: each domain also gets `autodiscover.<domain>` and `exchange.<domain>`, CNAMEs to the mail host.
     pub exchange: bool,
+    /// Comment on every DNS record this server creates (`P2J_HOSTNAME`).
+    pub owner: crate::dnsmgr::Owner,
 }
 
 impl Default for Integrations {
@@ -25,6 +27,7 @@ impl Default for Integrations {
             cf_base: crate::cloudflare::DEFAULT_BASE.into(),
             pm_base: crate::pm_admin::DEFAULT_BASE.into(),
             exchange: false,
+            owner: Default::default(),
         }
     }
 }
@@ -259,12 +262,12 @@ fn desired_records(
     if let Some(host) = autodiscover {
         // exchange.<domain>: Evolution and others default to that name
         for label in ["autodiscover", "exchange"] {
-            want.push(Desired {
-                kind: "CNAME".into(),
-                name: format!("{label}.{}", d.name),
-                content: host.into(),
-                priority: None,
-            });
+            want.push(Desired::new(
+                "CNAME",
+                &format!("{label}.{}", d.name),
+                host,
+                None,
+            ));
         }
     }
     want
@@ -278,35 +281,24 @@ fn records(
     return_cname: &str,
 ) -> Vec<Desired> {
     vec![
-        Desired {
-            kind: "MX".into(),
-            name: d.inbound_name.clone(),
-            content: "inbound.postmarkapp.com".into(),
-            priority: Some(10),
-        },
-        Desired {
-            kind: "TXT".into(),
-            name: dkim_host.into(),
-            content: dkim_value.into(),
-            priority: None,
-        },
-        Desired {
-            kind: "CNAME".into(),
-            name: return_path.into(),
-            content: return_cname.into(),
-            priority: None,
-        },
+        Desired::new("MX", &d.inbound_name, "inbound.postmarkapp.com", Some(10)),
+        Desired::new("TXT", dkim_host, dkim_value, None),
+        Desired::new("CNAME", return_path, return_cname, None),
     ]
 }
 
+/// Every record at the wanted names, of any type, listed once per name (a CNAME clash needs the other types).
 async fn existing(
     cf: &Cloudflare,
     zone: &str,
     want: &[Desired],
 ) -> std::result::Result<Vec<crate::cloudflare::Record>, CfError> {
+    let mut names: Vec<String> = want.iter().map(|d| d.name.to_lowercase()).collect();
+    names.sort();
+    names.dedup();
     let mut all = vec![];
-    for d in want {
-        all.extend(cf.records(zone, &d.kind, &d.name).await?);
+    for n in names {
+        all.extend(cf.records(zone, "", &n).await?);
     }
     Ok(all)
 }
@@ -465,7 +457,7 @@ async fn step_dns(env: &Env<'_>, d: &Dom) -> Out {
         Ok(h) => h,
         Err(e) => return cf_fail(e),
     };
-    let (batch, conflicts) = plan(&want, &have);
+    let (batch, conflicts) = plan(&env.cfg.owner, &want, &have);
     if !conflicts.is_empty() {
         // Never overwritten: the operator decides (remove the old record, or use an inbound subdomain).
         return Out::Stop(
@@ -671,10 +663,15 @@ pub async fn drift(env: &Env<'_>, domain_id: u32) -> Result<Vec<DriftRow>> {
     let have = existing(&Cloudflare::new(&env.cfg.cf_base, &tok), &zone, &want)
         .await
         .map_err(|e| e.to_string())?;
-    for (w, state) in compare(&want, &have) {
+    for (w, state) in compare(&env.cfg.owner, &want, &have) {
         let label = format!("DNS {} {}", w.kind, w.name);
         out.push(match state {
             Drift::Ok => row(&label, true, "as expected"),
+            Drift::Adopt(_) => row(
+                &label,
+                true,
+                "right value; the comment is re-tagged on the next run",
+            ),
             Drift::Missing => row(&label, false, "missing"),
             Drift::Changed(c) => row(&label, false, &format!("changed (now {c})")),
             Drift::Conflict(m) => row(&label, false, &m),
@@ -737,10 +734,9 @@ pub async fn drift(env: &Env<'_>, domain_id: u32) -> Result<Vec<DriftRow>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        cloudflare::{OWNER, tests as cfm},
-        pm_admin::tests as pmm,
-    };
+    use crate::{cloudflare::tests as cfm, pm_admin::tests as pmm};
+    /// The default owner of `Integrations` in these tests.
+    const OWNER: &str = "managed by postmark2jmap @ localhost";
     use serde_json::json;
 
     struct Rig {

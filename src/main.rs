@@ -3,6 +3,7 @@ mod calendar;
 mod cloudflare;
 mod contacts;
 mod directory;
+mod dnsmgr;
 mod doctor;
 mod events;
 mod exchange;
@@ -238,6 +239,14 @@ async fn run() -> store::Result<()> {
                 cf_base: env::var("P2J_CLOUDFLARE_URL").unwrap_or_else(|_| cloudflare::DEFAULT_BASE.into()),
                 pm_base: env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| pm_admin::DEFAULT_BASE.into()),
                 exchange: env::var("P2J_EXCHANGE").is_ok_and(|v| v == "on"),
+                owner: {
+                    let url = var("P2J_PUBLIC_URL")?;
+                    let host = env::var("P2J_HOSTNAME").unwrap_or_else(|_| {
+                        let h = url.split_once("://").map_or(url.as_str(), |(_, h)| h);
+                        h.split(['/', ':']).next().unwrap_or(h).to_string()
+                    });
+                    dnsmgr::Owner::new(&host)?
+                },
             };
             tokio::spawn(push::run(store.clone(), push::Pusher::new()));
             tokio::spawn(reminders::run(store.clone()));
