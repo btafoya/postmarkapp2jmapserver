@@ -5,6 +5,7 @@
 //! lines and messages are bounded, and no header we vouch for survives from the sender.
 
 mod tls;
+pub mod verdict;
 pub use tls::Tls;
 
 use crate::{
@@ -86,6 +87,8 @@ pub struct Server {
     pub limits: Limits,
     /// STARTTLS is offered when there is a certificate.
     pub tls: Option<Tls>,
+    /// SPF, DKIM and DMARC are checked when there is a resolver.
+    pub dns: Option<Arc<verdict::Dns>>,
     data_budget: Arc<Semaphore>,
 }
 
@@ -98,6 +101,7 @@ impl Server {
             timeouts: Timeouts::default(),
             limits: Limits::default(),
             tls: None,
+            dns: None,
             data_budget: Arc::new(Semaphore::new(DATA_BUDGET_KIB)),
         }
     }
@@ -583,20 +587,50 @@ async fn accept(
     let clean = strip_untrusted(&body, &srv.hostname);
     let mut raw = format!("Return-Path: <{from}>\r\n").into_bytes();
     raw.extend_from_slice(received(srv, st, qid, &rcpts).as_bytes());
+    // What the message proves about itself, written by us after the sender's copies were removed.
+    let verdict = match (&srv.dns, st.ip) {
+        (Some(dns), Some(ip)) => {
+            let v = verdict::evaluate(
+                dns,
+                &srv.hostname,
+                ip,
+                st.helo.as_deref().unwrap_or(""),
+                from,
+                &clean,
+            )
+            .await;
+            match &v.action {
+                verdict::Action::Reject(r) | verdict::Action::TempFail(r) => return r.clone(),
+                verdict::Action::Accept => {}
+            }
+            raw.extend_from_slice(verdict::stamp(&v, &srv.hostname).as_bytes());
+            Some(v)
+        }
+        _ => None,
+    };
     raw.extend_from_slice(&clean);
     let (store, source) = (srv.store.clone(), format!("smtp:{qid}"));
     let outcomes = blocking(move || -> crate::store::Result<Vec<Outcome>> {
         let mut all = vec![];
         for r in &rcpts {
             let rcpt = crate::webhook::base_address(r);
+            // A DMARC quarantine policy puts the mail in the recipient domain's Junk tier, never above its own score.
+            let spam = match &verdict {
+                Some(v) if v.quarantine => store
+                    .junk_threshold(&rcpt)?
+                    .map(|j| j.max(v.score))
+                    .or(Some(v.score)),
+                Some(v) => Some(v.score),
+                None => None,
+            };
             for (_, o) in ingest::deliver(
                 &store,
                 &Inbound {
                     rcpt: &rcpt,
                     raw: &raw,
                     source_id: &source,
-                    spam: None,
-                    authentic: false,
+                    spam,
+                    authentic: verdict.as_ref().is_some_and(|v| v.authentic),
                     via: Via::Smtp,
                     body_key: Some(&body_key),
                 },
@@ -947,6 +981,190 @@ mod tls_tests {
         assert!(
             !out.contains("250-STARTTLS") && out.contains("502 5.5.1 not available"),
             "{out}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::tests::{MSG, envelope, rig, talk};
+    use super::verdict::{Caches, Dns};
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    use mail_auth::{crypto::Ed25519Key, dkim::DkimSigner, headers::HeaderWriter};
+
+    /// The sender's domain x.org has no DKIM/DMARC unless a test adds them; names the checks walk to are "not found".
+    fn dns(f: impl FnOnce(&Caches)) -> Arc<Dns> {
+        let c = Caches::default();
+        for n in ["client.x.org", "_dmarc.x.org", "_dmarc.org", "x.org"] {
+            c.nx(n);
+        }
+        f(&c);
+        Arc::new(Dns::with_caches(c))
+    }
+
+    fn stored(store: &Store, role: &str) -> Vec<String> {
+        let a = store.resolve_recipient("bob@example.com").unwrap()[0];
+        let Some(mb) = store.mailbox_by_role(a, role).unwrap() else {
+            return vec![];
+        };
+        crate::mail::query_mailbox(store, a, mb.id)
+            .unwrap()
+            .iter()
+            .map(|id| {
+                let m = crate::mail::email(store, a, *id).unwrap().unwrap();
+                String::from_utf8(store.blob(&m.blob_id).unwrap().unwrap()).unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_verdict_is_written_as_headers_and_a_spf_pass_scores_nothing() {
+        let (_d, store, mut srv) = rig();
+        srv.dns = Some(dns(|c| c.spf("x.org", "v=spf1 ip4:192.0.2.9 -all")));
+        let out = talk(
+            &srv,
+            &format!("{}{MSG}QUIT\r\n", envelope("bob@example.com")),
+        )
+        .await;
+        assert!(out.contains("250 2.0.0 ok "), "{out}");
+        let raw = &stored(&store, "inbox")[0];
+        assert!(raw.contains("Authentication-Results: mx.example.net; spf=pass smtp.mailfrom=x.org; dkim=none; dmarc=none header.from=x.org\r\n"), "{raw}");
+        assert!(
+            raw.contains("X-Spam-Score: 0.0\r\n") && raw.contains("X-Spam-Tests: SPF_PASS\r\n"),
+            "{raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dmarc_reject_policy_refuses_a_failing_message_and_stores_nothing() {
+        let (_d, store, mut srv) = rig();
+        srv.dns = Some(dns(|c| {
+            c.spf("x.org", "v=spf1 ip4:203.0.113.1 -all"); // not the client
+            c.dmarc("_dmarc.x.org", "v=DMARC1; p=reject");
+        }));
+        let out = talk(
+            &srv,
+            &format!("{}{MSG}QUIT\r\n", envelope("bob@example.com")),
+        )
+        .await;
+        assert!(
+            out.contains("550 5.7.1 rejected by the DMARC policy of x.org"),
+            "{out}"
+        );
+        assert!(stored(&store, "inbox").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_aligned_dkim_signature_passes_dmarc_and_marks_the_author_authentic() {
+        let (_d, store, mut srv) = rig();
+        let pkcs8 = Ed25519Key::generate_pkcs8().unwrap();
+        let key = Ed25519Key::from_pkcs8_der(&pkcs8).unwrap();
+        let public = B64.encode(key.public_key());
+        let msg = "From: ann@x.org\r\nTo: bob@example.com\r\nSubject: hi\r\nMessage-ID: <s1@x.org>\r\n\r\nhello\r\n";
+        let sig = DkimSigner::from_key(key)
+            .domain("x.org")
+            .selector("s1")
+            .headers(["From", "To", "Subject"])
+            .sign(msg.as_bytes())
+            .unwrap()
+            .to_header();
+        srv.dns = Some(dns(|c| {
+            c.spf("x.org", "v=spf1 -all"); // SPF fails: only DKIM can carry DMARC
+            c.dmarc("_dmarc.x.org", "v=DMARC1; p=reject");
+            c.dkim_key(
+                "s1._domainkey.x.org",
+                &format!("v=DKIM1; k=ed25519; p={public}"),
+            );
+        }));
+        let data = format!("{sig}{msg}.\r\n");
+        let out = talk(
+            &srv,
+            &format!("{}{data}QUIT\r\n", envelope("bob@example.com")),
+        )
+        .await;
+        assert!(out.contains("250 2.0.0 ok "), "{out}");
+        let raw = &stored(&store, "inbox")[0];
+        assert!(
+            raw.contains("dkim=pass") && raw.contains("dmarc=pass"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("X-Spam-Tests: SPF_FAIL,DKIM_VALID,DKIM_VALID_AU,DMARC_PASS\r\n"),
+            "{raw}"
+        );
+        // a message that claims the same From without the signature is not authentic and is refused
+        let out = talk(
+            &srv,
+            &format!("{}{msg}.\r\nQUIT\r\n", envelope("bob@example.com")),
+        )
+        .await;
+        assert!(out.contains("550 5.7.1"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_dmarc_quarantine_policy_files_the_failing_message_in_junk() {
+        let (_d, store, mut srv) = rig();
+        store.set_spam("example.com", Some(3.0), None, 30).unwrap();
+        srv.dns = Some(dns(|c| {
+            c.spf("x.org", "v=spf1 -all");
+            c.dmarc("_dmarc.x.org", "v=DMARC1; p=quarantine");
+        }));
+        talk(
+            &srv,
+            &format!("{}{MSG}QUIT\r\n", envelope("bob@example.com")),
+        )
+        .await;
+        assert!(stored(&store, "inbox").is_empty());
+        assert_eq!(stored(&store, "junk").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::tests::{envelope, rig, talk};
+    use super::verdict::{Caches, Dns};
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    use mail_auth::{crypto::Ed25519Key, dkim::DkimSigner, headers::HeaderWriter};
+
+    #[tokio::test]
+    async fn a_valid_signature_from_another_domain_is_not_the_author() {
+        let (_d, store, mut srv) = rig();
+        let key = Ed25519Key::from_pkcs8_der(&Ed25519Key::generate_pkcs8().unwrap()).unwrap();
+        let public = B64.encode(key.public_key());
+        let msg = "From: ann@x.org\r\nTo: bob@example.com\r\nSubject: hi\r\nMessage-ID: <a1@x.org>\r\n\r\nhello\r\n";
+        // signed by other.org, which is not the From domain
+        let sig = DkimSigner::from_key(key)
+            .domain("other.org")
+            .selector("s1")
+            .headers(["From", "To", "Subject"])
+            .sign(msg.as_bytes())
+            .unwrap()
+            .to_header();
+        let c = Caches::default();
+        for n in ["client.x.org", "_dmarc.x.org", "_dmarc.org", "x.org"] {
+            c.nx(n);
+        }
+        c.dkim_key(
+            "s1._domainkey.other.org",
+            &format!("v=DKIM1; k=ed25519; p={public}"),
+        );
+        srv.dns = Some(Arc::new(Dns::with_caches(c)));
+        let out = talk(
+            &srv,
+            &format!("{}{sig}{msg}.\r\nQUIT\r\n", envelope("bob@example.com")),
+        )
+        .await;
+        assert!(out.contains("250 2.0.0 ok "), "{out}");
+        let a = store.resolve_recipient("bob@example.com").unwrap()[0];
+        let mb = store.mailbox_by_role(a, "inbox").unwrap().unwrap();
+        let id = crate::mail::query_mailbox(&store, a, mb.id).unwrap()[0];
+        let m = crate::mail::email(&store, a, id).unwrap().unwrap();
+        let raw = String::from_utf8(store.blob(&m.blob_id).unwrap().unwrap()).unwrap();
+        assert!(
+            raw.contains("DKIM_VALID") && !raw.contains("DKIM_VALID_AU"),
+            "{raw}"
         );
     }
 }

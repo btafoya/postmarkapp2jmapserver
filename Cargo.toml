@@ -37,6 +37,7 @@ tokio-rustls = "0.26"
 rustls-pki-types = { version = "1", features = ["std"] }
 # Checks that the certificate covers P2J_MX_HOSTNAME (already linked by rustls). ISC.
 rustls-webpki = "0.103"
+mail-auth = { version = "0.16", default-features = false, features = ["rust-crypto", "dns-hickory", "arc"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -294,6 +294,7 @@ async fn run() -> store::Result<()> {
                 let tls = mx::Tls::start(cert.into(), key.into(), host.clone()).map_err(|e| format!("P2J_MX_CERT/P2J_MX_KEY: {e}"))?;
                 let mut srv = mx::Server::new(store.clone(), &host, mb.clamp(1, 150) << 20);
                 srv.tls = Some(tls);
+                srv.dns = Some(Arc::new(mx::verdict::Dns::system()?));
                 tokio::spawn(mx::run(srv, addrs));
             }
             // Setup runs that were waiting on DNS are retried every five minutes.

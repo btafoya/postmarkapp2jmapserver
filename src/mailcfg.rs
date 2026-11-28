@@ -110,6 +110,22 @@ impl Store {
         Ok(row.unwrap_or_default())
     }
 
+    /// The Junk threshold of the domain an address belongs to, when it has one.
+    pub fn junk_threshold(&self, address: &str) -> Result<Option<f64>> {
+        let Some((_, domain)) = address.rsplit_once('@') else {
+            return Ok(None);
+        };
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT junk FROM spam_settings WHERE domain_id=(SELECT id FROM domains WHERE name=?)",
+                [domain],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .optional()?
+            .flatten())
+        })
+    }
+
     pub fn set_domain_mail(&self, domain_id: u32, m: &DomainMail) -> Result<()> {
         m.check()?;
         self.read(|c| {
