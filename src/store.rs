@@ -127,6 +127,39 @@ CREATE INDEX IF NOT EXISTS submissions_due ON submissions (status, next_try);
 CREATE INDEX IF NOT EXISTS submissions_pm ON submissions (pm_message_id);
 -- Audit copies of deleted events and contacts (softdelete.rs): a domain with a row here keeps them for `days`; no row = deletes are permanent.
 CREATE TABLE IF NOT EXISTS domain_retention (domain_id INTEGER PRIMARY KEY, days INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS domain_mail (
+  domain_id INTEGER PRIMARY KEY,
+  mode TEXT NOT NULL DEFAULT 'postmark',
+  spf_all TEXT NOT NULL DEFAULT '~all',
+  dmarc_policy TEXT NOT NULL DEFAULT 'none',
+  dmarc_pct INTEGER NOT NULL DEFAULT 100,
+  dmarc_sp TEXT,
+  mtasts_mode TEXT NOT NULL DEFAULT 'testing',
+  mtasts_max_age INTEGER NOT NULL DEFAULT 86400,
+  report_account INTEGER,
+  caa_manage INTEGER NOT NULL DEFAULT 1,
+  greylist INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS dns_proposals (
+  id INTEGER PRIMARY KEY, domain_id INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+  record_id TEXT, current TEXT, record_hash BLOB, proposed TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS dmarc_reports (
+  id INTEGER PRIMARY KEY, domain_id INTEGER NOT NULL, org TEXT NOT NULL, report_id TEXT NOT NULL,
+  begin_at INTEGER NOT NULL, end_at INTEGER NOT NULL, received_at INTEGER NOT NULL,
+  UNIQUE (domain_id, org, report_id));
+CREATE TABLE IF NOT EXISTS dmarc_rows (
+  report INTEGER NOT NULL, source_ip TEXT NOT NULL, count INTEGER NOT NULL,
+  disposition TEXT NOT NULL, dkim TEXT NOT NULL, spf TEXT NOT NULL, header_from TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS dmarc_rows_report ON dmarc_rows(report);
+CREATE TABLE IF NOT EXISTS tlsrpt_reports (
+  id INTEGER PRIMARY KEY, domain_id INTEGER NOT NULL, org TEXT NOT NULL, report_id TEXT NOT NULL,
+  begin_at INTEGER NOT NULL, end_at INTEGER NOT NULL, received_at INTEGER NOT NULL,
+  UNIQUE (domain_id, org, report_id));
+CREATE TABLE IF NOT EXISTS tlsrpt_rows (
+  report INTEGER NOT NULL, policy_type TEXT NOT NULL, policy_domain TEXT NOT NULL,
+  success INTEGER NOT NULL, failure INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS tlsrpt_rows_report ON tlsrpt_rows(report);
+CREATE TABLE IF NOT EXISTS mx_stats (day INTEGER, domain_id INTEGER, kind TEXT, n INTEGER, PRIMARY KEY (day, domain_id, kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS deleted_objects (
   account_id INTEGER NOT NULL, kind TEXT NOT NULL, id INTEGER NOT NULL, uid TEXT NOT NULL, deleted_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
   payload TEXT NOT NULL, PRIMARY KEY (account_id, kind, id));

@@ -21,6 +21,7 @@ mod jmap_mail;
 mod jmap_mailbox;
 mod jmap_sieve;
 mod mail;
+mod mailcfg;
 mod mbox;
 mod oauth;
 mod outbound;
