@@ -254,7 +254,7 @@ pub fn mail(store: &Store, domain: Option<u32>, acct: Option<u32>, kind: &str, d
 pub struct Scope(pub Option<Vec<u32>>);
 
 impl Scope {
-    fn sql(&self, col: &str) -> String {
+    pub(crate) fn sql(&self, col: &str) -> String {
         match &self.0 {
             None => "1=1".into(),
             Some(d) if d.is_empty() => "0".into(),

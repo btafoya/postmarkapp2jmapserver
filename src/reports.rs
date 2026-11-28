@@ -224,6 +224,60 @@ impl Store {
     }
 }
 
+/// What other servers say they saw, last 30 days. Figures are as reported by those servers, not verified by us.
+#[derive(Debug, Default, PartialEq)]
+pub struct Summary {
+    /// (domain, messages that passed DMARC, messages that failed it)
+    pub dmarc: Vec<(String, i64, i64)>,
+    /// Sources with the most failing messages: (ip, domain, count)
+    pub failing: Vec<(String, String, i64)>,
+    /// (policy type, successful sessions, failed sessions)
+    pub tls: Vec<(String, i64, i64)>,
+    pub last: Option<i64>,
+}
+
+/// Counts for the domains in `scope`. A message passes DMARC when DKIM or SPF passed in the report row.
+pub fn summary(store: &Store, scope: &crate::events::Scope) -> Result<Summary> {
+    let cut = now() - KEEP_SECS;
+    let dom_d = scope.sql("r.domain_id");
+    store.read(|c| {
+        let mut s = Summary::default();
+        let mut q = c.prepare(&format!(
+            "SELECT d.name, SUM(CASE WHEN w.dkim='pass' OR w.spf='pass' THEN w.count ELSE 0 END), SUM(CASE WHEN w.dkim='pass' OR w.spf='pass' THEN 0 ELSE w.count END)
+             FROM dmarc_rows w JOIN dmarc_reports r ON r.id=w.report JOIN domains d ON d.id=r.domain_id
+             WHERE r.received_at>=? AND {dom_d} GROUP BY d.name ORDER BY d.name"
+        ))?;
+        s.dmarc = q
+            .query_map([cut], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut q = c.prepare(&format!(
+            "SELECT w.source_ip, d.name, SUM(w.count) AS n
+             FROM dmarc_rows w JOIN dmarc_reports r ON r.id=w.report JOIN domains d ON d.id=r.domain_id
+             WHERE r.received_at>=? AND NOT (w.dkim='pass' OR w.spf='pass') AND {dom_d}
+             GROUP BY w.source_ip, d.name ORDER BY n DESC LIMIT 10"
+        ))?;
+        s.failing = q
+            .query_map([cut], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut q = c.prepare(&format!(
+            "SELECT w.policy_type, SUM(w.success), SUM(w.failure)
+             FROM tlsrpt_rows w JOIN tlsrpt_reports r ON r.id=w.report
+             WHERE r.received_at>=? AND {dom_d} GROUP BY w.policy_type ORDER BY w.policy_type"
+        ))?;
+        s.tls = q
+            .query_map([cut], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        s.last = c.query_row(
+            &format!(
+                "SELECT MAX(t) FROM (SELECT MAX(received_at) AS t FROM dmarc_reports r WHERE {dom_d} UNION ALL SELECT MAX(received_at) FROM tlsrpt_reports r WHERE {dom_d})"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(s)
+    })
+}
+
 fn prune(tx: &rusqlite::Transaction) -> Result<()> {
     let cut = now() - KEEP_SECS;
     for (rows, reports) in [
@@ -422,6 +476,41 @@ mod tests {
             unpack(&w.finish().unwrap().into_inner())
                 .unwrap_err()
                 .contains("exactly one")
+        );
+    }
+
+    #[test]
+    fn the_summary_counts_pass_and_fail_and_respects_the_domain_scope() {
+        use crate::events::Scope;
+        let (_d, s, a) = rig();
+        let b = s.create_domain("other.org").unwrap();
+        let rep = parse_dmarc(XML.as_bytes()).unwrap(); // 3 pass (dkim), 1 fail
+        s.add_dmarc_report(a, &rep).unwrap();
+        let mut o = parse_dmarc(XML.as_bytes()).unwrap();
+        o.org = "yahoo".into();
+        o.rows[0].count = 7;
+        s.add_dmarc_report(b, &o).unwrap();
+        s.add_tls_report(a, &parse_tlsrpt(TLS.as_bytes()).unwrap())
+            .unwrap();
+
+        let all = summary(&s, &Scope(None)).unwrap();
+        assert_eq!(
+            all.dmarc,
+            [
+                ("example.com".to_string(), 3, 1),
+                ("other.org".to_string(), 7, 1)
+            ]
+        );
+        assert_eq!(all.failing[0].0, "203.0.113.9");
+        assert_eq!(all.tls, [("sts".to_string(), 10, 2)]);
+        assert!(all.last.is_some());
+        // a domain admin sees only their own domain; with no domains, nothing
+        let mine = summary(&s, &Scope(Some(vec![b]))).unwrap();
+        assert_eq!(mine.dmarc, [("other.org".to_string(), 7, 1)]);
+        assert!(mine.tls.is_empty());
+        assert_eq!(
+            summary(&s, &Scope(Some(vec![]))).unwrap(),
+            Summary::default()
         );
     }
 

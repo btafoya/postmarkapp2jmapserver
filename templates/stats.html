@@ -52,6 +52,28 @@
   </div></div></div>
 </div>
 
+<h2 class="h5">What other servers report about your mail</h2>
+<p class="small text-body-secondary">From the DMARC and TLS-RPT reports mailed to dmarc@ and tlsrpt@, last 30 days. These are the senders' own figures, not checked by this server. Newest report: {{ last_report }}.</p>
+<div class="row g-3 mb-4">
+  <div class="col-md-6"><div class="card h-100"><div class="table-responsive"><table class="table table-sm mb-0 align-middle">
+    <thead><tr><th>Domain</th><th class="text-end">Passed DMARC</th><th class="text-end">Failed</th></tr></thead><tbody>
+    {% for r in reports.dmarc %}<tr><td class="text-break">{{ r.0 }}</td><td class="text-end tabular">{{ r.1 }}</td><td class="text-end tabular">{{ r.2 }}</td></tr>{% endfor %}
+    {% if reports.dmarc.is_empty() %}<tr><td colspan="3" class="text-body-secondary">No DMARC reports yet.</td></tr>{% endif %}
+    </tbody></table></div></div></div>
+  <div class="col-md-6"><div class="card h-100"><div class="table-responsive"><table class="table table-sm mb-0 align-middle">
+    <thead><tr><th>TLS policy</th><th class="text-end">Sessions ok</th><th class="text-end">Failed</th></tr></thead><tbody>
+    {% for r in reports.tls %}<tr><td>{{ r.0 }}</td><td class="text-end tabular">{{ r.1 }}</td><td class="text-end tabular">{{ r.2 }}</td></tr>{% endfor %}
+    {% if reports.tls.is_empty() %}<tr><td colspan="3" class="text-body-secondary">No TLS reports yet.</td></tr>{% endif %}
+    </tbody></table></div></div></div>
+</div>
+{% if !reports.failing.is_empty() %}
+<h3 class="h6">Sources whose mail failed DMARC</h3>
+<div class="card mb-4"><div class="table-responsive"><table class="table table-sm mb-0 align-middle">
+  <thead><tr><th>Source address</th><th>Domain</th><th class="text-end">Messages</th></tr></thead><tbody>
+  {% for r in reports.failing %}<tr><td class="font-monospace">{{ r.0 }}</td><td class="text-break">{{ r.1 }}</td><td class="text-end tabular">{{ r.2 }}</td></tr>{% endfor %}
+  </tbody></table></div></div>
+{% endif %}
+
 <h2 class="h5">Storage and sign-ins by account</h2>
 <p class="small text-body-secondary">Fullest {{ shown }} of {{ accounts_total }} shown.</p>
 <div class="card"><div class="table-responsive"><table class="table table-sm mb-0 align-middle">

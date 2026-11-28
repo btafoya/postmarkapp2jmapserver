@@ -320,6 +320,9 @@ struct StatsPage {
     global: Option<(usize, String)>,
     accounts: Vec<AcctView>,
     shown: usize,
+    reports: crate::reports::Summary,
+    /// When the newest report arrived, for the panel's footnote.
+    last_report: String,
 }
 
 const ACCOUNT_ROWS: usize = 50;
@@ -367,7 +370,10 @@ pub async fn stats_page(
         } else {
             None
         };
+        let reports = crate::reports::summary(&j.store, &scope)?;
         render(StatsPage {
+            last_report: reports.last.map_or("none yet".into(), when),
+            reports,
             ctx: a.ctx(),
             chart: chart(&days),
             domains: domain_options(j, a)?,
