@@ -315,6 +315,11 @@ async fn run() -> store::Result<()> {
                 .merge(jmap::router(j.clone()))
                 .merge(ui::router(j.clone()))
                 .merge(oauth::router(oauth::Oauth::load(j)?));
+            // MTA-STS policies (served on mta-sts.<domain>) exist only while the MX listener is on; off, the path answers 404.
+            let app = match (env::var("P2J_MX_LISTEN"), env::var("P2J_MX_HOSTNAME")) {
+                (Ok(_), Ok(mx_host)) => app.merge(mtasts::router(mtasts::Policies { store: store.clone(), mx_host })),
+                _ => app,
+            };
             // Exchange protocols (DESIGN-exchange.md): off unless asked for, and then the paths exist; off, they answer 404 like any unknown path.
             let app = if env::var("P2J_EXCHANGE").is_ok_and(|v| v == "on") { app.merge(exchange::router(j_exchange)) } else { app };
             let app = app
