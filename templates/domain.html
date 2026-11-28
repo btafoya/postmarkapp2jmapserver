@@ -14,6 +14,7 @@
   <div class="d-flex flex-wrap gap-2 align-items-center">
     <form method="post" action="/ui/domains/{{ id }}/setup/run"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-primary">{% if steps.is_empty() %}Run setup{% else %}Run again{% endif %}</button></form>
     <a class="btn btn-outline-secondary" href="/ui/domains/{{ id }}/drift">Check for drift</a>
+    <a class="btn btn-outline-secondary" href="/ui/domains/{{ id }}/mail">Inbound mail and DNS</a>
     <form class="d-flex gap-2 ms-auto" method="post" action="/ui/domains/{{ id }}/setup/inbound-name"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
       <input class="form-control" name="name" value="{{ inbound_name }}" aria-label="Inbound mail name"><button class="btn btn-outline-secondary">Set inbound name</button></form>
   </div>

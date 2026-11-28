@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}{{ name }} inbound mail and DNS{% endblock %}
+{% block content %}
+<nav aria-label="breadcrumb"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="/ui/domains">Domains</a></li><li class="breadcrumb-item"><a href="/ui/domains/{{ id }}">{{ name }}</a></li><li class="breadcrumb-item active">Inbound mail and DNS</li></ol></nav>
+<h1 class="h4 mb-3">Inbound mail and DNS for {{ name }}</h1>
+
+<h2 class="h5">Settings</h2>
+<div class="card mb-4"><div class="card-body">
+<form method="post" action="/ui/domains/{{ id }}/mail/settings" class="row g-3">
+  <input type="hidden" name="_csrf" value="{{ ctx.csrf }}">
+  <div class="col-md-4"><label class="form-label" for="mode">Where mail arrives</label>
+    <select class="form-select" id="mode" name="mode">
+      <option value="postmark"{% if mail.mode == "postmark" %} selected{% endif %}>Postmark only</option>
+      <option value="direct"{% if mail.mode == "direct" %} selected{% endif %}>Directly on this server (port 25)</option>
+      <option value="both"{% if mail.mode == "both" %} selected{% endif %}>Both (Postmark is the backup)</option>
+    </select></div>
+  <div class="col-md-4"><label class="form-label" for="spf_all">SPF ends with</label>
+    <select class="form-select" id="spf_all" name="spf_all"><option value="~all"{% if mail.spf_all == "~all" %} selected{% endif %}>~all (soft fail)</option><option value="-all"{% if mail.spf_all == "-all" %} selected{% endif %}>-all (hard fail)</option></select></div>
+  <div class="col-md-4"><label class="form-label" for="dmarc_policy">DMARC policy</label>
+    <select class="form-select" id="dmarc_policy" name="dmarc_policy"><option value="none"{% if mail.dmarc_policy == "none" %} selected{% endif %}>none (watch only)</option><option value="quarantine"{% if mail.dmarc_policy == "quarantine" %} selected{% endif %}>quarantine</option><option value="reject"{% if mail.dmarc_policy == "reject" %} selected{% endif %}>reject</option></select></div>
+  <div class="col-md-4"><label class="form-label" for="mtasts_mode">MTA-STS</label>
+    <select class="form-select" id="mtasts_mode" name="mtasts_mode"><option value="testing"{% if mail.mtasts_mode == "testing" %} selected{% endif %}>testing</option><option value="enforce"{% if mail.mtasts_mode == "enforce" %} selected{% endif %}>enforce</option><option value="none"{% if mail.mtasts_mode == "none" %} selected{% endif %}>off</option></select>
+    <div class="form-text">Enforce is not allowed while Postmark is the backup.</div></div>
+  <div class="col-md-4"><label class="form-label" for="report">Reports go to (account)</label>
+    <input class="form-control" id="report" name="report_account" value="{{ report_email }}" placeholder="user@{{ name }}"><div class="form-text">Receives dmarc@ and tlsrpt@.</div></div>
+  <div class="col-md-4 d-flex align-items-end"><div class="form-check"><input class="form-check-input" type="checkbox" id="grey" name="greylist" value="on"{% if mail.greylist %} checked{% endif %}><label class="form-check-label" for="grey">Greylist first-time senders</label></div></div>
+  <div class="col-12"><button class="btn btn-primary">Save</button> <span class="text-body-secondary small ms-2">Run the setup again on the domain page to publish the DNS.</span></div>
+</form></div></div>
+
+<h2 class="h5">Records that need your decision</h2>
+<div class="card mb-4"><div class="card-body">
+  {% if proposals.is_empty() %}<p class="text-body-secondary mb-0">None.</p>{% endif %}
+  {% for p in proposals %}
+  <div class="border rounded p-3 mb-3">
+    <div class="fw-semibold">{{ p.kind }} at {{ p.name }}</div>
+    <div class="small text-body-secondary">Now (not created by this app)</div><pre class="mb-2 text-break" style="white-space:pre-wrap">{{ p.current }}</pre>
+    <form method="post" action="/ui/domains/{{ id }}/dns/adopt"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="pid" value="{{ p.id }}">
+      <label class="small text-body-secondary" for="t{{ p.id }}">Proposed (edit it if you want something else)</label>
+      <textarea class="form-control font-monospace mb-2" id="t{{ p.id }}" name="text" rows="3">{{ p.proposed }}</textarea>
+      <button class="btn btn-primary btn-sm">Adopt</button></form>
+    <form class="mt-2" method="post" action="/ui/domains/{{ id }}/dns/skip"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="pid" value="{{ p.id }}"><button class="btn btn-outline-secondary btn-sm">Leave it as it is</button></form>
+  </div>
+  {% endfor %}
+</div></div>
+
+{% if !takeover.is_empty() %}
+<h2 class="h5">Records tagged by another server name</h2>
+<div class="card mb-4"><div class="card-body">
+  <p>These records carry the comment of an older host name, or the old comment without one. Taking over changes only their comment to this server's.</p>
+  <ul>{% for r in takeover %}<li class="text-break">{{ r.kind }} {{ r.name }} <code>{{ r.content }}</code> <span class="text-body-secondary">({{ r.comment }})</span></li>{% endfor %}</ul>
+  <form method="post" action="/ui/domains/{{ id }}/dns/takeover"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><button class="btn btn-outline-primary btn-sm">Take over {{ takeover.len() }} record(s)</button></form>
+</div></div>
+{% endif %}
+
+<h2 class="h5">Clean up</h2>
+<div class="card mb-4"><div class="card-body">
+  {% if !dns_note.is_empty() %}<div class="alert alert-warning">{{ dns_note }}</div>{% endif %}
+  {% if cleanup.is_empty() %}<p class="text-body-secondary mb-0">Nothing this server owns is left over.</p>{% else %}
+  <p>Records this server created that the current settings no longer need. Nothing is deleted until you press its button; records without this server's comment are never listed.</p>
+  <div class="table-responsive"><table class="table align-middle"><tbody>
+  {% for r in cleanup %}<tr><td>{{ r.kind }}</td><td class="text-break">{{ r.name }}</td><td class="text-break"><code>{{ r.content }}</code></td>
+    <td><form method="post" action="/ui/domains/{{ id }}/dns/cleanup"><input type="hidden" name="_csrf" value="{{ ctx.csrf }}"><input type="hidden" name="rid" value="{{ r.id }}"><button class="btn btn-outline-danger btn-sm">Delete</button></form></td></tr>{% endfor %}
+  </tbody></table></div>{% endif %}
+</div></div>
+{% endblock %}

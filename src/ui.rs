@@ -518,6 +518,12 @@ pub fn router(j: Jmap) -> Router {
             post(setup_inbound_name),
         )
         .route("/ui/domains/{id}/drift", get(drift_page))
+        .route("/ui/domains/{id}/mail", get(mail_page))
+        .route("/ui/domains/{id}/mail/settings", post(mail_save))
+        .route("/ui/domains/{id}/dns/adopt", post(dns_adopt))
+        .route("/ui/domains/{id}/dns/skip", post(dns_skip))
+        .route("/ui/domains/{id}/dns/takeover", post(dns_takeover))
+        .route("/ui/domains/{id}/dns/cleanup", post(dns_cleanup))
         .route("/ui/integrations", get(integrations_page))
         .route("/ui/integrations/secret", post(secret_save))
         .route("/ui/smtp", get(smtp_page))
@@ -1371,6 +1377,246 @@ async fn drift_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) ->
             id,
             name,
             rows,
+        })
+    })
+    .await
+}
+
+// ---- inbound mail settings and DNS decisions (superadmin) ----
+
+struct RecView {
+    id: String,
+    kind: String,
+    name: String,
+    content: String,
+    comment: String,
+}
+
+impl From<crate::cloudflare::Record> for RecView {
+    fn from(r: crate::cloudflare::Record) -> Self {
+        RecView {
+            id: r.id,
+            kind: r.kind,
+            name: r.name,
+            content: r.content,
+            comment: r.comment.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "mail.html")]
+struct MailPage {
+    ctx: Ctx,
+    id: u32,
+    name: String,
+    mail: crate::mailcfg::DomainMail,
+    report_email: String,
+    proposals: Vec<crate::dnsprop::Proposal>,
+    takeover: Vec<RecView>,
+    cleanup: Vec<RecView>,
+    dns_note: String,
+}
+
+fn wizard_env(j: &Jmap) -> crate::wizard::Env<'_> {
+    crate::wizard::Env {
+        store: &j.store,
+        vault: &j.vault,
+        cfg: &j.integrations,
+        public_base: &j.base,
+    }
+}
+
+/// The superadmin-only gate every handler below shares: the domain's name, or the refusal.
+fn mail_domain(j: &Jmap, a: &Actor, id: u32) -> StoreResult<Result<String, Out>> {
+    if !a.is_super {
+        return Ok(Err(Out::Deny(
+            StatusCode::FORBIDDEN,
+            "only a superadmin can change inbound mail or DNS",
+        )));
+    }
+    Ok(domain_view(j, a, id)?.map(|v| v.0))
+}
+
+async fn mail_page(State(j): State<Jmap>, h: HeaderMap, Path(id): Path<u32>) -> Response {
+    gated(j, h, None, move |j, a, _| {
+        let name = match mail_domain(j, a, id)? {
+            Ok(n) => n,
+            Err(o) => return Ok(o),
+        };
+        let env = wizard_env(j);
+        let mail = j.store.domain_mail(id)?;
+        let report_email = match mail.report_account {
+            Some(acct) => j
+                .store
+                .account_row(acct)?
+                .map(|r| r.email)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let (takeover, tk_err) = match block_on(crate::wizard::takeover_list(&env, id)) {
+            Ok(v) => (v, String::new()),
+            Err(e) => (vec![], e),
+        };
+        let (cleanup, cl_err) = match block_on(crate::wizard::cleanup_list(&env, id, false)) {
+            Ok(v) => (v, String::new()),
+            Err(e) => (vec![], e),
+        };
+        render(MailPage {
+            ctx: a.ctx(),
+            id,
+            name,
+            mail,
+            report_email,
+            proposals: j.store.dns_proposals(id)?,
+            takeover: takeover.into_iter().map(Into::into).collect(),
+            cleanup: cleanup.into_iter().map(Into::into).collect(),
+            dns_note: if cl_err.is_empty() { tk_err } else { cl_err },
+        })
+    })
+    .await
+}
+
+async fn mail_save(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        if let Err(o) = mail_domain(j, a, id)? {
+            return Ok(o);
+        }
+        let get = |k: &str| {
+            f.get(k)
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let mut m = j.store.domain_mail(id)?;
+        let result = (|| -> std::result::Result<(), String> {
+            m.set("mode", &get("mode"))?;
+            m.set("spf_all", &get("spf_all"))?;
+            m.set("dmarc_policy", &get("dmarc_policy"))?;
+            m.set("mtasts_mode", &get("mtasts_mode"))?;
+            m.greylist = f.contains_key("greylist");
+            m.report_account = match get("report_account").as_str() {
+                "" => None,
+                email => Some(
+                    j.store
+                        .account_by_email(email)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("no account has that address")?,
+                ),
+            };
+            j.store.set_domain_mail(id, &m).map_err(|e| e.to_string())
+        })();
+        match result {
+            Ok(()) => {
+                j.store.audit(&a.email, "changed the inbound mail settings");
+                set_flash(
+                    &j.store,
+                    a,
+                    true,
+                    "Saved. Run the setup again to publish the DNS.",
+                );
+            }
+            Err(e) => set_flash(&j.store, a, false, &e),
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}/mail")))
+    })
+    .await
+}
+
+/// One DNS action: the gate, the work, and a flash with the outcome. `work` returns the message to show.
+async fn dns_action(
+    j: Jmap,
+    h: HeaderMap,
+    id: u32,
+    f: Form_,
+    work: impl FnOnce(&Jmap, &Form_) -> std::result::Result<String, String> + Send + 'static,
+) -> Response {
+    gated(j, h, Some(f), move |j, a, f| {
+        if let Err(o) = mail_domain(j, a, id)? {
+            return Ok(o);
+        }
+        match work(j, f) {
+            Ok(m) => set_flash(&j.store, a, true, &m),
+            Err(e) => set_flash(&j.store, a, false, &e),
+        }
+        Ok(Out::Go(format!("/ui/domains/{id}/mail")))
+    })
+    .await
+}
+
+fn proposal_id(f: &Form_) -> std::result::Result<i64, String> {
+    f.get("pid")
+        .and_then(|p| p.parse().ok())
+        .ok_or_else(|| "no such proposal".to_string())
+}
+
+async fn dns_adopt(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
+    dns_action(j, h, id, f, move |j, f| {
+        let pid = proposal_id(f)?;
+        let text = f.get("text").map(String::as_str);
+        match block_on(crate::wizard::adopt_proposal(&wizard_env(j), id, pid, text))? {
+            crate::wizard::Adopted::Done => Ok("The record now carries the merged value.".into()),
+            crate::wizard::Adopted::Changed => Err("The record changed since it was proposed; nothing was written. Review the new proposal.".into()),
+        }
+    })
+    .await
+}
+
+async fn dns_skip(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
+    dns_action(j, h, id, f, move |j, f| {
+        crate::wizard::skip_proposal(&wizard_env(j), id, proposal_id(f)?)?;
+        Ok("Left as it is.".into())
+    })
+    .await
+}
+
+async fn dns_takeover(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
+    dns_action(j, h, id, f, move |j, _| {
+        let n = block_on(crate::wizard::takeover_apply(&wizard_env(j), id))?;
+        Ok(format!("{n} record(s) re-tagged."))
+    })
+    .await
+}
+
+async fn dns_cleanup(
+    State(j): State<Jmap>,
+    h: HeaderMap,
+    Path(id): Path<u32>,
+    Form(f): Form<Form_>,
+) -> Response {
+    dns_action(j, h, id, f, move |j, f| {
+        let rid = f.get("rid").cloned().unwrap_or_default();
+        let n = block_on(crate::wizard::cleanup_apply(
+            &wizard_env(j),
+            id,
+            &[rid],
+            false,
+        ))?;
+        Ok(if n == 0 {
+            "That record is not on the list of records this server may delete.".into()
+        } else {
+            "Deleted.".into()
         })
     })
     .await
@@ -3337,6 +3583,180 @@ mod tests {
                 .contains("No encryption key is configured.")
         );
         assert!(!crate::secrets::is_set(&nokey.store, "cloudflare_token").unwrap());
+    }
+
+    #[tokio::test]
+    async fn inbound_mail_settings_and_dns_decisions_belong_to_superadmins() {
+        use crate::{cloudflare::tests as cfm, pm_admin::tests as pmm};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap().keep();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        store.create_domain("example.com").unwrap();
+        for (e, pw) in [
+            ("root@example.com", "root-password"),
+            ("dan@example.com", "dan-password"),
+            ("ann@example.com", "ann-password"),
+        ] {
+            store.create_account(e).unwrap();
+            store.set_password(e, pw).unwrap();
+        }
+        store.set_role("root@example.com", "superadmin").unwrap();
+        enrol(&store, "root@example.com");
+        store
+            .set_domain_admin("dan@example.com", "example.com", true)
+            .unwrap();
+        let key = dir.join("key");
+        crate::secrets::generate_key_file(&key).unwrap();
+        let vault = crate::secrets::Vault::from_file(&key).unwrap();
+        vault.put(&store, "cloudflare_token", "good-token").unwrap();
+        vault
+            .put(&store, "postmark_account_token", pmm::ACCOUNT)
+            .unwrap();
+        let (cf, pm): (cfm::S, pmm::S) = (Default::default(), Default::default());
+        let cfg = crate::wizard::Integrations {
+            cf_base: cfm::serve(cf.clone()).await.base.clone(),
+            pm_base: pmm::serve(pm.clone()).await,
+            ..Default::default()
+        };
+        let j = Jmap::new(store.clone(), ORIGIN, Default::default())
+            .with_vault(vault)
+            .with_integrations(cfg);
+        let e = Env {
+            app: router(j.clone()).merge(crate::jmap::router(j)),
+            store,
+        };
+        let (root, dan) = (
+            sign_in(&e, "root@example.com", "root-password").await,
+            sign_in(&e, "dan@example.com", "dan-password").await,
+        );
+        // a domain admin may not read or change any of it
+        assert_eq!(
+            dan.get(&e, "/ui/domains/1/mail").await.status,
+            StatusCode::FORBIDDEN
+        );
+        for p in [
+            "mail/settings",
+            "dns/adopt",
+            "dns/skip",
+            "dns/takeover",
+            "dns/cleanup",
+        ] {
+            assert_eq!(
+                dan.post(&e, &format!("/ui/domains/1/{p}"), &[])
+                    .await
+                    .status,
+                StatusCode::FORBIDDEN,
+                "{p}"
+            );
+        }
+        // the page renders; an impossible combination and an unknown report account are refused with a reason
+        assert!(
+            root.get(&e, "/ui/domains/1/mail")
+                .await
+                .body
+                .contains("Where mail arrives")
+        );
+        let save = |mode: &'static str, mtasts: &'static str, report: &'static str| {
+            let root = &root;
+            let e = &e;
+            async move {
+                let r = root
+                    .post(
+                        e,
+                        "/ui/domains/1/mail/settings",
+                        &[
+                            ("mode", mode),
+                            ("spf_all", "~all"),
+                            ("dmarc_policy", "none"),
+                            ("mtasts_mode", mtasts),
+                            ("report_account", report),
+                        ],
+                    )
+                    .await;
+                root.follow(e, &r).await.body
+            }
+        };
+        assert!(
+            save("both", "enforce", "")
+                .await
+                .contains("not allowed while Postmark is the backup")
+        );
+        assert!(
+            save("direct", "testing", "nobody@example.com")
+                .await
+                .contains("no account has that address")
+        );
+        assert!(
+            save("direct", "enforce", "ann@example.com")
+                .await
+                .contains("Saved.")
+        );
+        let m = e.store.domain_mail(1).unwrap();
+        assert_eq!(
+            (
+                m.mode.as_str(),
+                m.mtasts_mode.as_str(),
+                m.report_account.is_some()
+            ),
+            ("direct", "enforce", true)
+        );
+        assert_eq!(
+            e.store
+                .resolve_recipient("dmarc@example.com")
+                .unwrap()
+                .len(),
+            1
+        );
+        save("postmark", "testing", "ann@example.com").await;
+
+        // a foreign SPF is proposed on the page and adopted from it
+        pm.lock().unwrap().dns_visible = true;
+        pm.lock().unwrap().mx_visible = true;
+        cf.lock().unwrap().records.push(json!({"id": "s", "type": "TXT", "name": "example.com", "content": "v=spf1 include:_spf.google.com -all"}));
+        let r = root.post(&e, "/ui/domains/1/setup/run", &[]).await;
+        let page = root.follow(&e, &r).await.body;
+        assert!(page.contains("needs your decision"), "{page}");
+        let page = root.get(&e, "/ui/domains/1/mail").await.body;
+        assert!(
+            page.contains("include:spf.mtasv.net") && page.contains("Adopt"),
+            "{page}"
+        );
+        let r = root
+            .post(
+                &e,
+                "/ui/domains/1/dns/adopt",
+                &[("pid", "1"), ("text", "hello")],
+            )
+            .await;
+        assert!(
+            root.follow(&e, &r)
+                .await
+                .body
+                .contains("starts with v=spf1")
+        );
+        let r = root
+            .post(&e, "/ui/domains/1/dns/adopt", &[("pid", "1")])
+            .await;
+        assert!(root.follow(&e, &r).await.body.contains("merged value"));
+        assert_eq!(
+            cf.lock()
+                .unwrap()
+                .records
+                .iter()
+                .find(|x| x["id"] == "s")
+                .unwrap()["content"],
+            "v=spf1 include:_spf.google.com include:spf.mtasv.net -all"
+        );
+        // clean-up only deletes what is on the list: a foreign record's id deletes nothing
+        cf.lock()
+            .unwrap()
+            .records
+            .push(json!({"id": "f", "type": "TXT", "name": "x.example.com", "content": "x"}));
+        let r = root
+            .post(&e, "/ui/domains/1/dns/cleanup", &[("rid", "f")])
+            .await;
+        assert!(root.follow(&e, &r).await.body.contains("not on the list"));
+        assert!(cf.lock().unwrap().records.iter().any(|x| x["id"] == "f"));
     }
 
     #[tokio::test]
