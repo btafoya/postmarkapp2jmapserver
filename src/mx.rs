@@ -469,6 +469,18 @@ async fn rcpt<W: AsyncWrite + Unpin>(srv: &Server, wr: &mut W, st: &mut Sess, ar
             say(wr, "250 2.1.5 ok").await
         }
         Ok((Err(r), _)) => {
+            let (store, rcpt, why) = (
+                srv.store.clone(),
+                addr.clone(),
+                format!("smtp, {}", r.reply.get(4..).unwrap_or("")),
+            );
+            blocking(move || {
+                let dom = rcpt
+                    .rsplit_once('@')
+                    .and_then(|(_, d)| store.domain_id(d).ok().flatten());
+                crate::events::mail(&store, dom, None, "in_reject", &why);
+            })
+            .await;
             if r.unknown {
                 st.unknown += 1;
                 if st.ip.is_some_and(|ip| srv.gate.strike(ip, Instant::now())) {
@@ -631,7 +643,23 @@ async fn accept(
             )
             .await;
             match &v.action {
-                verdict::Action::Reject(r) | verdict::Action::TempFail(r) => return r.clone(),
+                verdict::Action::Reject(r) | verdict::Action::TempFail(r) => {
+                    let (store, rcpts, why) = (
+                        srv.store.clone(),
+                        rcpts.clone(),
+                        format!("smtp, {}", r.get(4..).unwrap_or("")),
+                    );
+                    blocking(move || {
+                        for a in &rcpts {
+                            let dom = a
+                                .rsplit_once('@')
+                                .and_then(|(_, d)| store.domain_id(d).ok().flatten());
+                            crate::events::mail(&store, dom, None, "in_reject", &why);
+                        }
+                    })
+                    .await;
+                    return r.clone();
+                }
                 verdict::Action::Accept => {}
             }
             raw.extend_from_slice(verdict::stamp(&v, &srv.hostname).as_bytes());
@@ -654,7 +682,7 @@ async fn accept(
                 Some(v) => Some(v.score),
                 None => None,
             };
-            for (_, o) in ingest::deliver(
+            for (acct, o) in ingest::deliver(
                 &store,
                 &Inbound {
                     rcpt: &rcpt,
@@ -666,6 +694,20 @@ async fn accept(
                     body_key: Some(&body_key),
                 },
             )? {
+                // The same kinds as the Postmark path, so the admin pages count both.
+                let (kind, why) = match (&o, ()) {
+                    (Outcome::Stored(role), _) => {
+                        ("in_ok", if *role == "inbox" { "smtp" } else { *role })
+                    }
+                    (Outcome::Dup, _) => ("in_dup", "smtp"),
+                    (Outcome::Discarded, _) => ("in_ok", "smtp, discarded by the Sieve script"),
+                    (Outcome::OverQuota, _) => {
+                        ("in_error", "smtp, over quota, the sender will retry")
+                    }
+                    (Outcome::DiskFull, _) => ("in_error", "smtp, data disk is full"),
+                    (Outcome::NoSuchRcpt, _) => ("in_reject", "smtp, no such recipient"),
+                };
+                crate::events::mail(&store, None, Some(acct).filter(|a| *a != 0), kind, why);
                 all.push(o);
             }
         }
@@ -1239,5 +1281,50 @@ mod gate_tests {
             "{out}"
         );
         assert_eq!(out.matches("550 5.1.1").count(), 24, "{out}");
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::tests::{MSG, envelope, rig, talk};
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_mail_and_refusals_show_on_the_admin_log_like_postmark_mail() {
+        let (_d, store, srv) = rig();
+        talk(
+            &srv,
+            &format!("{}{MSG}QUIT\r\n", envelope("bob@example.com")),
+        )
+        .await;
+        talk(
+            &srv,
+            "EHLO c\r\nMAIL FROM:<a@x.org>\r\nRCPT TO:<nobody@example.com>\r\nQUIT\r\n",
+        )
+        .await;
+        let f = crate::events::Filter {
+            domain: None,
+            q: String::new(),
+            kind: String::new(),
+            hours: 24,
+            before: None,
+        };
+        let mut got: Vec<(String, String)> =
+            crate::events::rows(&store, &crate::events::Scope(None), &f, true)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.via_or_kind, r.result))
+                .collect();
+        got.reverse();
+        assert_eq!(
+            got,
+            [
+                ("in_ok".to_string(), "smtp".to_string()),
+                (
+                    "in_reject".to_string(),
+                    "smtp, 5.1.1 no such user here".to_string()
+                )
+            ]
+        );
     }
 }
