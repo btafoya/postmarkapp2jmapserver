@@ -1287,7 +1287,6 @@ mod gate_tests {
 #[cfg(test)]
 mod event_tests {
     use super::tests::{MSG, envelope, rig, talk};
-    use super::*;
 
     #[tokio::test]
     async fn direct_mail_and_refusals_show_on_the_admin_log_like_postmark_mail() {

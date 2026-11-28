@@ -2,7 +2,8 @@
 //! inbound domain, webhooks. Every run is idempotent and resumable: finished steps are skipped, and the run stops
 //! at the first step that cannot finish, saying why. Nothing here deletes anything.
 use crate::{
-    cloudflare::{CfError, Cloudflare, Desired, Drift, Key, compare, plan},
+    cloudflare::{CfError, Cloudflare, Desired, Drift, Key, compare, norm, plan},
+    dnsprop,
     mailcfg::DomainMail,
     mtasts,
     pm_admin::{NEVER_BLOCK_SPAM, Pm, PmError},
@@ -405,50 +406,171 @@ async fn step_mail_dns(env: &Env<'_>, d: &Dom) -> Out {
         Ok(h) => h,
         Err(e) => return cf_fail(e),
     };
-    let (batch, conflicts) = plan(&env.cfg.owner, &want, &have);
-    // Someone else's CAA set is security policy: never changed, and not an error.
-    let (caa, blocking): (Vec<_>, Vec<_>) =
-        conflicts.into_iter().partition(|c| c.starts_with("CAA "));
-    if !blocking.is_empty() {
-        let mut msg = blocking.join("; ");
-        // What the owner would have to publish; nothing is written without their say.
-        if let Some(r) = have.iter().find(|r| {
-            r.kind == "TXT"
-                && r.name.eq_ignore_ascii_case(&d.name)
-                && r.content
-                    .trim_matches('"')
-                    .to_lowercase()
-                    .starts_with("v=spf1")
-                && !env.cfg.owner.owns(r.comment.as_deref())
-        }) {
-            match spf::merge_checked(
-                r.content.trim_matches('"'),
-                &["spf.mtasv.net"],
-                &mail.spf_all,
-                &|_| None,
-            ) {
-                Ok(m) => msg += &format!(". Merged SPF to publish: {m}"),
-                Err(e) => msg += &format!(". SPF cannot be merged: {e}"),
-            }
+    let (batch, _) = plan(&env.cfg.owner, &want, &have);
+    let (mut blocking, mut notes, mut caa) = (vec![], vec![], false);
+    for (w, state) in compare(&env.cfg.owner, &want, &have) {
+        let Drift::Conflict(msg) = state else {
+            continue;
+        };
+        // Someone else's CAA set is security policy: never changed, and not an error.
+        if w.kind == "CAA" {
+            caa = true;
+            continue;
         }
+        let (kind, prefix) = match w.key {
+            Key::Prefix(p) if p.eq_ignore_ascii_case("v=spf1") => ("spf", p),
+            Key::Prefix(p) if p.eq_ignore_ascii_case("v=DMARC1") => ("dmarc", p),
+            _ => {
+                blocking.push(msg);
+                continue;
+            }
+        };
+        let theirs: Vec<_> = have
+            .iter()
+            .filter(|r| {
+                r.kind == "TXT"
+                    && norm(&r.name) == norm(&w.name)
+                    && norm(&r.content).starts_with(&prefix.to_lowercase())
+            })
+            .collect();
+        // One record that is not tagged by anyone: ours to propose a merge for. Two records, or another host's, only the owner can sort out.
+        let [rec] = theirs.as_slice() else {
+            blocking.push(msg);
+            continue;
+        };
+        if env.cfg.owner.classify(rec.comment.as_deref()) != crate::dnsmgr::Own::Foreign {
+            blocking.push(msg);
+            continue;
+        }
+        match dnsprop::merge(kind, &rec.content, &mail, &d.name) {
+            Ok(None) => {} // it already says what we need
+            Ok(Some(m)) => {
+                match env
+                    .store
+                    .propose_dns(d.id, kind, &w.name, &rec.id, &rec.content, &m)
+                {
+                    Ok(Some(p)) => blocking.push(format!(
+                        "{} at {} is not ours and needs your decision. Proposed: {}",
+                        kind.to_uppercase(),
+                        w.name,
+                        p.proposed
+                    )),
+                    Ok(None) => notes.push(format!(
+                        "{} at {} left as it is (skipped)",
+                        kind.to_uppercase(),
+                        w.name
+                    )),
+                    Err(e) => blocking.push(e.to_string()),
+                }
+            }
+            Err(e) => blocking.push(format!("{} at {}: {e}", kind.to_uppercase(), w.name)),
+        }
+    }
+    if !blocking.is_empty() {
         return Out::Stop(
             Status::Blocked,
-            format!("{msg}. Nothing was changed; edit the record yourself."),
+            format!(
+                "{}. Nothing was changed. Adopt the proposal on the domain's DNS page, or edit the record yourself.",
+                blocking.join("; ")
+            ),
         );
     }
     match cf.apply(&zone, &batch).await {
         Ok(()) => Out::Done(format!(
-            "{} created, {} updated{}",
+            "{} created, {} updated{}{}",
             batch.posts.len(),
             batch.patches.len(),
-            if caa.is_empty() {
-                ""
-            } else {
+            if caa {
                 "; an existing CAA set was left alone"
+            } else {
+                ""
+            },
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", notes.join("; "))
             }
         )),
         Err(e) => cf_fail(e),
     }
+}
+
+/// What adopting a proposal did.
+#[derive(Debug, PartialEq)]
+pub enum Adopted {
+    Done,
+    /// The record changed since it was proposed: nothing was written, and a new proposal replaces the old one.
+    Changed,
+}
+
+/// Write an open proposal (or the owner's edit of it) to the foreign record, re-tagging it as ours. The record is read
+/// again first: if its content is no longer what the proposal saw, nothing is written (compare and set).
+pub async fn adopt_proposal(
+    env: &Env<'_>,
+    domain_id: u32,
+    proposal_id: i64,
+    edited: Option<&str>,
+) -> std::result::Result<Adopted, String> {
+    let d = load(env.store, domain_id).map_err(|e| e.to_string())?;
+    let p = env
+        .store
+        .dns_proposal(domain_id, proposal_id)
+        .map_err(|e| e.to_string())?
+        .filter(|p| p.state == "open")
+        .ok_or("that proposal is no longer open")?;
+    let text = edited.map_or(p.proposed.clone(), |e| e.trim().to_string());
+    dnsprop::valid(&p.kind, &text)?;
+    let (cf, zone, _) = tagged_records(env, &d).await?;
+    let now = cf
+        .records(&zone, "TXT", &p.name)
+        .await
+        .map_err(|e| e.to_string())?;
+    let rec = now.iter().find(|r| r.id == p.record_id);
+    // Same record, same content as the proposal saw: only then is it safe to overwrite.
+    let unchanged = rec.is_some_and(|r| {
+        dnsprop::content_hash(r.content.trim()) == dnsprop::content_hash(p.current.trim())
+            && env.cfg.owner.classify(r.comment.as_deref()) == crate::dnsmgr::Own::Foreign
+    });
+    if !unchanged {
+        env.store
+            .set_proposal_state(p.id, "stale")
+            .map_err(|e| e.to_string())?;
+        return Ok(Adopted::Changed);
+    }
+    let body = serde_json::json!({"id": p.record_id, "type": "TXT", "name": p.name, "content": text, "ttl": 1, "comment": env.cfg.owner.tag});
+    let batch = crate::cloudflare::Batch {
+        patches: vec![body],
+        ..Default::default()
+    };
+    cf.apply(&zone, &batch).await.map_err(|e| e.to_string())?;
+    env.store
+        .set_proposal_state(p.id, "adopted")
+        .map_err(|e| e.to_string())?;
+    env.store.audit(
+        "admin",
+        &format!(
+            "dns: adopted the {} record of {} ({})",
+            p.kind, d.name, p.name
+        ),
+    );
+    Ok(Adopted::Done)
+}
+
+/// Leave the record as it is; the same proposal is not made again.
+pub fn skip_proposal(
+    env: &Env<'_>,
+    domain_id: u32,
+    proposal_id: i64,
+) -> std::result::Result<(), String> {
+    let p = env
+        .store
+        .dns_proposal(domain_id, proposal_id)
+        .map_err(|e| e.to_string())?
+        .filter(|p| p.state == "open")
+        .ok_or("that proposal is no longer open")?;
+    env.store
+        .set_proposal_state(p.id, "skipped")
+        .map_err(|e| e.to_string())
 }
 
 /// Every record at the wanted names, of any type, listed once per name (a CNAME clash needs the other types).
@@ -1497,6 +1619,133 @@ mod tests {
             cf.records.iter().find(|x| x["id"] == "s").unwrap()["content"],
             spf
         );
+    }
+
+    async fn blocked_on_foreign_spf(r: &Rig, spf: &str) -> i64 {
+        r.cf.lock()
+            .unwrap()
+            .records
+            .push(json!({"id": "s", "type": "TXT", "name": "example.com", "content": spf}));
+        let rep = run(&env(r), r.id).await.unwrap();
+        assert_eq!(rep.steps.last().unwrap().status, Status::Blocked, "{rep:?}");
+        let open = r.store.dns_proposals(r.id).unwrap();
+        assert_eq!(open.len(), 1);
+        open[0].id
+    }
+
+    #[tokio::test]
+    async fn adopting_a_proposal_rewrites_the_foreign_spf_as_ours_and_the_next_run_finishes() {
+        let r = rig(true).await;
+        visible(&r);
+        let id = blocked_on_foreign_spf(&r, "v=spf1 include:_spf.google.com -all").await;
+        assert_eq!(
+            adopt_proposal(&env(&r), r.id, id, None).await.unwrap(),
+            Adopted::Done
+        );
+        {
+            let cf = r.cf.lock().unwrap();
+            let s = cf.records.iter().find(|x| x["id"] == "s").unwrap();
+            assert_eq!(
+                s["content"],
+                "v=spf1 include:_spf.google.com include:spf.mtasv.net -all"
+            );
+            assert_eq!(s["comment"], OWNER);
+        }
+        assert!(r.store.dns_proposals(r.id).unwrap().is_empty());
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert_eq!(rep.steps.last().unwrap().status, Status::Done, "{rep:?}");
+        assert!(
+            r.store
+                .recent_audit(5)
+                .unwrap()
+                .iter()
+                .any(|a| a.2.contains("adopted"))
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_refuses_when_the_record_changed_since_the_proposal_and_writes_nothing() {
+        let r = rig(true).await;
+        visible(&r);
+        let id = blocked_on_foreign_spf(&r, "v=spf1 include:_spf.google.com -all").await;
+        // someone edits the record before the owner clicks
+        r.cf.lock()
+            .unwrap()
+            .records
+            .iter_mut()
+            .find(|x| x["id"] == "s")
+            .unwrap()["content"] = json!("v=spf1 include:other.example -all");
+        assert_eq!(
+            adopt_proposal(&env(&r), r.id, id, None).await.unwrap(),
+            Adopted::Changed
+        );
+        assert_eq!(
+            r.cf.lock()
+                .unwrap()
+                .records
+                .iter()
+                .find(|x| x["id"] == "s")
+                .unwrap()["content"],
+            "v=spf1 include:other.example -all"
+        );
+        assert!(
+            adopt_proposal(&env(&r), r.id, id, None).await.is_err(),
+            "no longer open"
+        );
+        // the next run proposes again from what is there now
+        run(&env(&r), r.id).await.unwrap();
+        let open = r.store.dns_proposals(r.id).unwrap();
+        assert!(
+            open[0].proposed.contains("include:other.example")
+                && open[0].proposed.contains("spf.mtasv.net")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edited_proposal_is_validated_and_a_skip_stops_the_asking_without_changing_anything()
+    {
+        let r = rig(true).await;
+        visible(&r);
+        let id = blocked_on_foreign_spf(&r, "v=spf1 -all").await;
+        for bad in ["hello", "v=spf1 a mx a mx a mx a mx a mx a ~all"] {
+            assert!(
+                adopt_proposal(&env(&r), r.id, id, Some(bad)).await.is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            r.cf.lock()
+                .unwrap()
+                .records
+                .iter()
+                .find(|x| x["id"] == "s")
+                .unwrap()["content"],
+            "v=spf1 -all"
+        );
+        skip_proposal(&env(&r), r.id, id).unwrap();
+        let rep = run(&env(&r), r.id).await.unwrap();
+        let last = rep.steps.last().unwrap();
+        assert_eq!(last.status, Status::Done, "{last:?}");
+        assert!(last.message.contains("skipped"), "{last:?}");
+        assert_eq!(
+            r.cf.lock()
+                .unwrap()
+                .records
+                .iter()
+                .find(|x| x["id"] == "s")
+                .unwrap()["content"],
+            "v=spf1 -all"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_spf_that_already_has_our_include_asks_nothing() {
+        let r = rig(true).await;
+        visible(&r);
+        r.cf.lock().unwrap().records.push(json!({"id": "s", "type": "TXT", "name": "example.com", "content": "v=spf1 include:spf.mtasv.net -all"}));
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert_eq!(rep.steps.last().unwrap().status, Status::Done, "{rep:?}");
+        assert!(r.store.dns_proposals(r.id).unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ mod cloudflare;
 mod contacts;
 mod directory;
 mod dnsmgr;
+mod dnsprop;
 mod doctor;
 mod events;
 mod exchange;
