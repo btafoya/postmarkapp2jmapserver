@@ -4,6 +4,9 @@
 //! Strict on purpose: only `<CRLF>.<CRLF>` ends a message and a bare line feed closes the connection (SMTP smuggling),
 //! lines and messages are bounded, and no header we vouch for survives from the sender.
 
+mod tls;
+pub use tls::Tls;
+
 use crate::{
     ingest::{self, Inbound, Outcome, Via},
     smtp::{self, Line, Peers, blocking, read_line, say},
@@ -81,6 +84,8 @@ pub struct Server {
     pub max_message: usize,
     pub timeouts: Timeouts,
     pub limits: Limits,
+    /// STARTTLS is offered when there is a certificate.
+    pub tls: Option<Tls>,
     data_budget: Arc<Semaphore>,
 }
 
@@ -92,6 +97,7 @@ impl Server {
             max_message,
             timeouts: Timeouts::default(),
             limits: Limits::default(),
+            tls: None,
             data_budget: Arc::new(Semaphore::new(DATA_BUDGET_KIB)),
         }
     }
@@ -106,6 +112,8 @@ struct Sess {
     bad: u32,
     unknown: u32,
     msgs: u32,
+    /// Protocol and cipher once the connection is encrypted.
+    tls: Option<String>,
 }
 
 pub async fn run(srv: Server, addrs: Vec<SocketAddr>) {
@@ -197,8 +205,12 @@ fn received(srv: &Server, st: &Sess, qid: &str, rcpts: &[String]) -> String {
         [one] => format!("\r\n\tfor <{one}>"),
         _ => String::new(),
     };
+    let (with, how) = match &st.tls {
+        Some(t) => ("ESMTPS", format!("\r\n\t(using {t})")),
+        None => ("ESMTP", String::new()),
+    };
     format!(
-        "Received: from {from}{ip}\r\n\tby {} with ESMTP id {qid}{for_};\r\n\t{}\r\n",
+        "Received: from {from}{ip}\r\n\tby {} with {with} id {qid}{how}{for_};\r\n\t{}\r\n",
         srv.hostname,
         rfc2822_now()
     )
@@ -206,9 +218,7 @@ fn received(srv: &Server, st: &Sess, qid: &str, rcpts: &[String]) -> String {
 
 /// One SMTP conversation. Generic over the stream so tests run it on an in-memory pipe.
 pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S, peer: Option<IpAddr>) {
-    let (rd, mut wr) = tokio::io::split(io);
-    let mut rd = BufReader::new(rd);
-    let mut st = Sess {
+    let st = Sess {
         started: Instant::now(),
         ip: peer,
         helo: None,
@@ -217,10 +227,50 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S, pee
         bad: 0,
         unknown: 0,
         msgs: 0,
+        tls: None,
     };
-    if !say(&mut wr, &format!("220 {} ESMTP", srv.hostname)).await {
+    let Some((io, mut st)) = serve(srv, io, st, true).await else {
         return;
+    };
+    // The client asked for STARTTLS and was told to go ahead: shake hands, forget everything said so far (RFC 3207), start over.
+    let Some(tls) = &srv.tls else { return };
+    let Ok(Ok(s)) = timeout(
+        srv.timeouts.idle.min(Duration::from_secs(30)),
+        tls.acceptor().accept(io),
+    )
+    .await
+    else {
+        return;
+    };
+    let (proto, suite) = {
+        let c = s.get_ref().1;
+        (
+            c.protocol_version()
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_default(),
+            c.negotiated_cipher_suite()
+                .map(|c| format!("{:?}", c.suite()))
+                .unwrap_or_default(),
+        )
+    };
+    st.tls = Some(format!("{proto}:{suite}"));
+    (st.helo, st.from, st.rcpts) = (None, None, vec![]);
+    serve(srv, s, st, false).await;
+}
+
+/// The conversation on one stream. Returns the stream and state when the client upgrades with STARTTLS, else None at the end.
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    srv: &Server,
+    io: S,
+    mut st: Sess,
+    greet: bool,
+) -> Option<(S, Sess)> {
+    let (rd, mut wr) = tokio::io::split(io);
+    let mut rd = BufReader::new(rd);
+    if greet && !say(&mut wr, &format!("220 {} ESMTP", srv.hostname)).await {
+        return None;
     }
+    let can_tls = srv.tls.is_some() && st.tls.is_none();
     loop {
         let wait = srv.timeouts.idle.min(
             srv.timeouts
@@ -229,23 +279,23 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S, pee
         );
         if wait.is_zero() {
             say(&mut wr, "421 4.4.2 time limit reached, closing").await;
-            return;
+            return None;
         }
         let line = match timeout(wait, read_line(&mut rd, MAX_LINE)).await {
             Ok(Ok(Line::Ok(l))) => l,
             Ok(Ok(Line::TooLong)) => {
                 say(&mut wr, "500 5.5.2 line too long").await;
-                return;
+                return None;
             }
-            Ok(_) => return,
+            Ok(_) => return None,
             Err(_) => {
                 say(&mut wr, "421 4.4.2 timeout, closing").await;
-                return;
+                return None;
             }
         };
         if !line.ends_with(b"\r\n") {
             say(&mut wr, "501 5.5.2 lines must end with CRLF").await;
-            return;
+            return None;
         }
         let text = String::from_utf8_lossy(&line[..line.len() - 2]).to_string();
         let (verb, arg) = match text.split_once(' ') {
@@ -265,8 +315,10 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S, pee
                         say(
                             &mut wr,
                             &format!(
-                                "250-{}\r\n250-SIZE {}\r\n250-8BITMIME\r\n250-PIPELINING\r\n250 ENHANCEDSTATUSCODES",
-                                srv.hostname, srv.max_message
+                                "250-{}\r\n250-SIZE {}\r\n250-8BITMIME\r\n250-PIPELINING\r\n{}250 ENHANCEDSTATUSCODES",
+                                srv.hostname,
+                                srv.max_message,
+                                if can_tls { "250-STARTTLS\r\n" } else { "" }
                             ),
                         )
                         .await
@@ -290,15 +342,27 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(srv: &Server, io: S, pee
             }
             "HELP" => say(&mut wr, "214 2.0.0 see RFC 5321").await,
             "AUTH" => say(&mut wr, "503 5.5.1 authentication is not offered here").await,
+            "STARTTLS" if can_tls => {
+                if !arg.is_empty() {
+                    say(&mut wr, "501 5.5.4 STARTTLS takes no parameters").await
+                } else if !say(&mut wr, "220 2.0.0 ready to start TLS").await {
+                    return None;
+                } else if !rd.buffer().is_empty() {
+                    // Bytes sent before the handshake would be read as if they came over TLS (command injection).
+                    return None;
+                } else {
+                    return Some((rd.into_inner().unsplit(wr), st));
+                }
+            }
             "EXPN" | "STARTTLS" => say(&mut wr, "502 5.5.1 not available").await,
             "QUIT" => {
                 say(&mut wr, "221 2.0.0 bye").await;
-                return;
+                return None;
             }
             _ => bad(srv, &mut wr, &mut st, "500 5.5.2 command not recognised").await,
         };
         if !go {
-            return;
+            return None;
         }
     }
 }
@@ -564,7 +628,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn rig() -> (tempfile::TempDir, Arc<Store>, Server) {
+    pub(super) fn rig() -> (tempfile::TempDir, Arc<Store>, Server) {
         let d = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(d.path()).unwrap());
         let dom = store.create_domain("example.com").unwrap();
@@ -586,7 +650,7 @@ mod tests {
     }
 
     /// Run a client script against a session and return everything the server said.
-    async fn talk(srv: &Server, script: &str) -> String {
+    pub(super) async fn talk(srv: &Server, script: &str) -> String {
         let (mut c, s) = tokio::io::duplex(1 << 20);
         let srv = srv.clone();
         let h =
@@ -598,13 +662,13 @@ mod tests {
         out
     }
 
-    const MSG: &str = "From: ann@x.org\r\nTo: bob@example.com\r\nSubject: hi\r\nMessage-ID: <m1@x.org>\r\n\r\nhello\r\n.\r\n";
+    pub(super) const MSG: &str = "From: ann@x.org\r\nTo: bob@example.com\r\nSubject: hi\r\nMessage-ID: <m1@x.org>\r\n\r\nhello\r\n.\r\n";
 
-    fn envelope(rcpt: &str) -> String {
+    pub(super) fn envelope(rcpt: &str) -> String {
         format!("EHLO client.x.org\r\nMAIL FROM:<ann@x.org>\r\nRCPT TO:<{rcpt}>\r\nDATA\r\n")
     }
 
-    fn inbox(store: &Store) -> Vec<u8> {
+    pub(super) fn inbox(store: &Store) -> Vec<u8> {
         let a = store.resolve_recipient("bob@example.com").unwrap()[0];
         let mb = store.mailbox_by_role(a, "inbox").unwrap().unwrap();
         let ids = crate::mail::query_mailbox(store, a, mb.id).unwrap();
@@ -777,6 +841,112 @@ mod tests {
         assert_eq!(
             strip_untrusted(raw, "mx.example.net"),
             b"Subject: s\r\n\r\nX-Spam-Score: 1 (in the body)\r\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::tests::{MSG, envelope, inbox, rig, talk};
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::{
+        TlsConnector,
+        rustls::{ClientConfig, RootCertStore},
+    };
+
+    fn with_tls(srv: &mut Server, dir: &std::path::Path) -> TlsConnector {
+        let der = tls::tests::make(dir, &["mx.example.net"]);
+        srv.tls = Some(
+            Tls::start(
+                dir.join("c.pem"),
+                dir.join("k.pem"),
+                "mx.example.net".into(),
+            )
+            .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(der).unwrap();
+        TlsConnector::from(Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
+    }
+
+    async fn read_until<R: tokio::io::AsyncRead + Unpin>(r: &mut R, want: &str) -> String {
+        let mut got = String::new();
+        let mut buf = [0u8; 512];
+        while !got.contains(want) {
+            let n = r.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed before {want:?}: {got}");
+            got += &String::from_utf8_lossy(&buf[..n]);
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn starttls_upgrades_resets_the_session_and_marks_the_mail_esmtps() {
+        let (_d, store, mut srv) = rig();
+        let cd = tempfile::tempdir().unwrap();
+        let connector = with_tls(&mut srv, cd.path());
+        let (mut c, s) = tokio::io::duplex(1 << 20);
+        let h =
+            tokio::spawn(async move { session(&srv, s, Some("192.0.2.9".parse().unwrap())).await });
+        c.write_all(b"EHLO c\r\n").await.unwrap();
+        assert!(
+            read_until(&mut c, "ENHANCEDSTATUSCODES")
+                .await
+                .contains("250-STARTTLS")
+        );
+        c.write_all(b"STARTTLS\r\n").await.unwrap();
+        read_until(&mut c, "220 2.0.0 ready").await;
+        let mut t = connector
+            .connect("mx.example.net".try_into().unwrap(), c)
+            .await
+            .unwrap();
+        // what was said before the handshake is forgotten: MAIL needs a new EHLO
+        t.write_all(b"MAIL FROM:<a@x.org>\r\n").await.unwrap();
+        assert!(read_until(&mut t, "503 5.5.1 say EHLO first").await.len() > 0);
+        let script = format!("{}{MSG}QUIT\r\n", envelope("bob@example.com"));
+        t.write_all(script.as_bytes()).await.unwrap();
+        let out = read_until(&mut t, "221").await;
+        assert!(out.contains("250 2.0.0 ok "), "{out}");
+        assert!(!out.contains("STARTTLS"), "not offered twice: {out}");
+        h.await.unwrap();
+        let raw = String::from_utf8(inbox(&store)).unwrap();
+        assert!(
+            raw.contains("with ESMTPS") && raw.contains("(using "),
+            "{raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bytes_sent_with_starttls_drop_the_connection() {
+        let (_d, _s, mut srv) = rig();
+        let cd = tempfile::tempdir().unwrap();
+        with_tls(&mut srv, cd.path());
+        // dropped at once, not left waiting for a handshake that cannot come
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            talk(&srv, "EHLO c\r\nSTARTTLS\r\nNOOP\r\n"),
+        )
+        .await
+        .expect("the connection was dropped");
+        assert!(out.contains("220 2.0.0 ready"), "{out}");
+        assert!(
+            !out.contains("250 2.0.0 ok"),
+            "the pipelined command was not run: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_certificate_starttls_is_not_offered() {
+        let (_d, _s, srv) = rig();
+        let out = talk(&srv, "EHLO c\r\nSTARTTLS\r\nQUIT\r\n").await;
+        assert!(
+            !out.contains("250-STARTTLS") && out.contains("502 5.5.1 not available"),
+            "{out}"
         );
     }
 }

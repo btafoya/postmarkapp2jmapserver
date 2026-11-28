@@ -288,7 +288,13 @@ async fn run() -> store::Result<()> {
                     Ok(v) => v.parse().map_err(|_| "P2J_MX_MAX_MESSAGE_MB must be a whole number")?,
                     Err(_) => 50,
                 };
-                tokio::spawn(mx::run(mx::Server::new(store.clone(), &host, mb.clamp(1, 150) << 20), addrs));
+                // The certificate is a file we only read (ServanaGo's export by default); a missing or wrong one stops the start.
+                let cert = env::var("P2J_MX_CERT").unwrap_or_else(|_| format!("/var/lib/servanago-certs/{host}.crt"));
+                let key = env::var("P2J_MX_KEY").unwrap_or_else(|_| format!("/var/lib/servanago-certs/{host}.key"));
+                let tls = mx::Tls::start(cert.into(), key.into(), host.clone()).map_err(|e| format!("P2J_MX_CERT/P2J_MX_KEY: {e}"))?;
+                let mut srv = mx::Server::new(store.clone(), &host, mb.clamp(1, 150) << 20);
+                srv.tls = Some(tls);
+                tokio::spawn(mx::run(srv, addrs));
             }
             // Setup runs that were waiting on DNS are retried every five minutes.
             tokio::spawn({

@@ -31,12 +31,20 @@ jiff = { version = "1.0.1", default-features = false, features = ["std", "tzdb-b
 # Wire formats for the Exchange protocols (EWS, ActiveSync, Autodiscover, MAPI): AGPL-3.0-only OR SEL, so AGPL-compatible. Not on crates.io.
 exchange-proto = { git = "https://github.com/stalwartlabs/stalwart", tag = "v1.2.0" }
 calcard = { git = "https://github.com/stalwartlabs/stalwart", tag = "v1.2.0" }
+# STARTTLS on the MX listener (src/mx/tls.rs). tokio-rustls: MIT/Apache-2.0, same rustls and aws-lc-rs provider reqwest already links.
+tokio-rustls = "0.26"
+# Reads the PEM certificate chain and key (pem module), so no rustls-pemfile. MIT/Apache-2.0.
+rustls-pki-types = { version = "1", features = ["std"] }
+# Checks that the certificate covers P2J_MX_HOSTNAME (already linked by rustls). ISC.
+rustls-webpki = "0.103"
 
 [dev-dependencies]
 tempfile = "3"
 # A MAPI over HTTP client with its own codec (mapi-proto), the end-to-end test client of src/exchange/mapi; test code only.
 mapi-client = { version = "0.4.0", default-features = false }
 tower = { version = "0.5", features = ["util"] }
+# Throwaway certificates for the STARTTLS tests; test code only. MIT/Apache-2.0.
+rcgen = "0.14.10"
 
 # Dependencies carry full DWARF by default and make target/ huge; line tables keep backtraces readable.
 [profile.dev]
