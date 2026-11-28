@@ -3588,7 +3588,7 @@ mod tests {
                 ORIGIN.strip_prefix("https://").unwrap()
             )
         );
-        assert_eq!(cf.lock().unwrap().records.len(), 3);
+        assert_eq!(cf.lock().unwrap().records.len(), 6); // MX, DKIM, Return-Path, SPF, DMARC, CAA
         // the administrator has no address: the account page shows nothing to send as
         assert!(root.get(&e, "/ui/me").await.body.contains("root.admin"));
     }

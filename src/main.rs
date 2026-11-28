@@ -23,6 +23,7 @@ mod jmap_sieve;
 mod mail;
 mod mailcfg;
 mod mbox;
+mod mtasts;
 mod oauth;
 mod outbound;
 mod passkeys;
@@ -241,6 +242,13 @@ async fn run() -> store::Result<()> {
                 cf_base: env::var("P2J_CLOUDFLARE_URL").unwrap_or_else(|_| cloudflare::DEFAULT_BASE.into()),
                 pm_base: env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| pm_admin::DEFAULT_BASE.into()),
                 exchange: env::var("P2J_EXCHANGE").is_ok_and(|v| v == "on"),
+                mx_host: env::var("P2J_MX_HOSTNAME").ok().filter(|h| !h.is_empty()),
+                caa_issuers: env::var("P2J_CAA_ISSUERS")
+                    .unwrap_or_else(|_| "letsencrypt.org".into())
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
                 owner: {
                     let url = var("P2J_PUBLIC_URL")?;
                     let host = env::var("P2J_HOSTNAME").unwrap_or_else(|_| {

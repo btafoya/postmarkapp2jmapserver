@@ -2,9 +2,12 @@
 //! inbound domain, webhooks. Every run is idempotent and resumable: finished steps are skipped, and the run stops
 //! at the first step that cannot finish, saying why. Nothing here deletes anything.
 use crate::{
-    cloudflare::{CfError, Cloudflare, Desired, Drift, compare, plan},
+    cloudflare::{CfError, Cloudflare, Desired, Drift, Key, compare, plan},
+    mailcfg::DomainMail,
+    mtasts,
     pm_admin::{NEVER_BLOCK_SPAM, Pm, PmError},
     secrets::Vault,
+    spf,
     store::{Result, Store, now},
 };
 use rusqlite::{OptionalExtension, params};
@@ -19,6 +22,10 @@ pub struct Integrations {
     pub exchange: bool,
     /// Comment on every DNS record this server creates (`P2J_HOSTNAME`).
     pub owner: crate::dnsmgr::Owner,
+    /// `P2J_MX_HOSTNAME`: the MX target for domains that receive mail directly.
+    pub mx_host: Option<String>,
+    /// `P2J_CAA_ISSUERS`: CAs the CAA record authorises.
+    pub caa_issuers: Vec<String>,
 }
 
 impl Default for Integrations {
@@ -28,6 +35,8 @@ impl Default for Integrations {
             pm_base: crate::pm_admin::DEFAULT_BASE.into(),
             exchange: false,
             owner: Default::default(),
+            mx_host: None,
+            caa_issuers: vec!["letsencrypt.org".into()],
         }
     }
 }
@@ -65,7 +74,11 @@ pub struct Report {
 
 impl Report {
     pub fn ready(&self) -> bool {
-        self.steps.len() == STEPS.len() && self.steps.iter().all(|s| s.status == Status::Done)
+        // The last step (mail DNS) never gates readiness: a record that needs a decision must not stop mail.
+        self.steps.len() >= CORE_STEPS
+            && self.steps[..CORE_STEPS]
+                .iter()
+                .all(|s| s.status == Status::Done)
     }
     pub fn waiting(&self) -> bool {
         self.steps
@@ -74,7 +87,10 @@ impl Report {
     }
 }
 
-pub const STEPS: [&str; 8] = [
+/// Steps before mail DNS; an older report has only these.
+const CORE_STEPS: usize = 8;
+
+pub const STEPS: [&str; 9] = [
     "Cloudflare zone",
     "Postmark server",
     "Postmark domain",
@@ -83,6 +99,7 @@ pub const STEPS: [&str; 8] = [
     "DKIM and Return-Path",
     "Inbound domain",
     "Webhooks",
+    "Mail DNS",
 ];
 
 enum Out {
@@ -252,13 +269,15 @@ fn autodiscover_target(env: &Env) -> Option<String> {
 /// The DNS records this domain needs.
 fn desired_records(
     d: &Dom,
+    mx: Vec<Desired>,
     dkim_host: &str,
     dkim_value: &str,
     return_path: &str,
     return_cname: &str,
     autodiscover: Option<&str>,
 ) -> Vec<Desired> {
-    let mut want = records(d, dkim_host, dkim_value, return_path, return_cname);
+    let mut want = mx;
+    want.extend(records(dkim_host, dkim_value, return_path, return_cname));
     if let Some(host) = autodiscover {
         // exchange.<domain>: Evolution and others default to that name
         for label in ["autodiscover", "exchange"] {
@@ -274,17 +293,162 @@ fn desired_records(
 }
 
 fn records(
-    d: &Dom,
     dkim_host: &str,
     dkim_value: &str,
     return_path: &str,
     return_cname: &str,
 ) -> Vec<Desired> {
     vec![
-        Desired::new("MX", &d.inbound_name, "inbound.postmarkapp.com", Some(10)),
         Desired::new("TXT", dkim_host, dkim_value, None),
         Desired::new("CNAME", return_path, return_cname, None),
     ]
+}
+
+/// The inbound MX records for the domain's mode. Postmark alone keeps the one-record rule (a foreign MX blocks it);
+/// with our own listener the records form a set: ours at priority 10, Postmark as the backup at 20 in `both`.
+fn mx_records(
+    d: &Dom,
+    mail: &DomainMail,
+    mx_host: Option<&str>,
+) -> std::result::Result<Vec<Desired>, String> {
+    let pm = |p| Desired::new("MX", &d.inbound_name, "inbound.postmarkapp.com", Some(p));
+    if !mail.direct() {
+        return Ok(vec![pm(10)]);
+    }
+    let host = mx_host.ok_or("set P2J_MX_HOSTNAME: direct delivery needs a mail host name")?;
+    let ours = Desired::new("MX", &d.inbound_name, host, Some(10)).key(Key::Set);
+    Ok(if mail.mode == "both" {
+        vec![ours, pm(20).key(Key::Set)]
+    } else {
+        vec![ours]
+    })
+}
+
+/// SPF, DMARC, TLS-RPT, MTA-STS and CAA for the domain. These come after the records mail depends on, so a
+/// foreign SPF or DMARC that needs the owner's decision never holds up inbound mail.
+fn mail_dns_records(env: &Env<'_>, d: &Dom, mail: &DomainMail) -> Vec<Desired> {
+    let name = &d.name;
+    let mut want = vec![
+        Desired::new(
+            "TXT",
+            name,
+            &spf::build(&["spf.mtasv.net"], &mail.spf_all),
+            None,
+        )
+        .key(Key::Prefix("v=spf1")),
+    ];
+    let mut dmarc = format!("v=DMARC1; p={}", mail.dmarc_policy);
+    if mail.dmarc_pct != 100 {
+        dmarc += &format!("; pct={}", mail.dmarc_pct);
+    }
+    if let Some(sp) = &mail.dmarc_sp {
+        dmarc += &format!("; sp={sp}");
+    }
+    if mail.report_account.is_some() {
+        dmarc += &format!("; rua=mailto:dmarc@{name}");
+    }
+    want.push(
+        Desired::new("TXT", &format!("_dmarc.{name}"), &dmarc, None).key(Key::Prefix("v=DMARC1")),
+    );
+    if mail.direct() {
+        if mail.report_account.is_some() {
+            want.push(
+                Desired::new(
+                    "TXT",
+                    &format!("_smtp._tls.{name}"),
+                    &format!("v=TLSRPTv1; rua=mailto:tlsrpt@{name}"),
+                    None,
+                )
+                .key(Key::Prefix("v=TLSRPTv1")),
+            );
+        }
+        if let (Some(host), true) = (&env.cfg.mx_host, mail.mtasts_mode != "none") {
+            let mut mx = vec![host.as_str()];
+            if mail.mode == "both" {
+                mx.push("inbound.postmarkapp.com");
+            }
+            let id = mtasts::id(&mtasts::policy(&mail.mtasts_mode, &mx, mail.mtasts_max_age));
+            want.push(
+                Desired::new(
+                    "TXT",
+                    &format!("_mta-sts.{name}"),
+                    &format!("v=STSv1; id={id}"),
+                    None,
+                )
+                .key(Key::Prefix("v=STSv1")),
+            );
+        }
+    }
+    if mail.caa_manage {
+        for issuer in &env.cfg.caa_issuers {
+            want.push(
+                Desired::new("CAA", name, &format!("0 issue \"{issuer}\""), None).key(Key::Set),
+            );
+        }
+    }
+    want
+}
+
+async fn step_mail_dns(env: &Env<'_>, d: &Dom) -> Out {
+    let tok = match token(env, "cloudflare_token", "The Cloudflare API token") {
+        Ok(t) => t,
+        Err(o) => return o,
+    };
+    let mail = match mail_settings(env, d) {
+        Ok(m) => m,
+        Err(o) => return o,
+    };
+    let want = mail_dns_records(env, d, &mail);
+    let zone = d.zone.clone().unwrap_or_default();
+    let cf = Cloudflare::new(&env.cfg.cf_base, &tok);
+    let have = match existing(&cf, &zone, &want).await {
+        Ok(h) => h,
+        Err(e) => return cf_fail(e),
+    };
+    let (batch, conflicts) = plan(&env.cfg.owner, &want, &have);
+    // Someone else's CAA set is security policy: never changed, and not an error.
+    let (caa, blocking): (Vec<_>, Vec<_>) =
+        conflicts.into_iter().partition(|c| c.starts_with("CAA "));
+    if !blocking.is_empty() {
+        let mut msg = blocking.join("; ");
+        // What the owner would have to publish; nothing is written without their say.
+        if let Some(r) = have.iter().find(|r| {
+            r.kind == "TXT"
+                && r.name.eq_ignore_ascii_case(&d.name)
+                && r.content
+                    .trim_matches('"')
+                    .to_lowercase()
+                    .starts_with("v=spf1")
+                && !env.cfg.owner.owns(r.comment.as_deref())
+        }) {
+            match spf::merge_checked(
+                r.content.trim_matches('"'),
+                &["spf.mtasv.net"],
+                &mail.spf_all,
+                &|_| None,
+            ) {
+                Ok(m) => msg += &format!(". Merged SPF to publish: {m}"),
+                Err(e) => msg += &format!(". SPF cannot be merged: {e}"),
+            }
+        }
+        return Out::Stop(
+            Status::Blocked,
+            format!("{msg}. Nothing was changed; edit the record yourself."),
+        );
+    }
+    match cf.apply(&zone, &batch).await {
+        Ok(()) => Out::Done(format!(
+            "{} created, {} updated{}",
+            batch.posts.len(),
+            batch.patches.len(),
+            if caa.is_empty() {
+                ""
+            } else {
+                "; an existing CAA set was left alone"
+            }
+        )),
+        Err(e) => cf_fail(e),
+    }
 }
 
 /// Every record at the wanted names, of any type, listed once per name (a CNAME clash needs the other types).
@@ -405,7 +569,18 @@ async fn step_domain(env: &Env<'_>, d: &mut Dom) -> Out {
     Out::Done(format!("domain id {}", dom.id))
 }
 
+fn mail_settings(env: &Env<'_>, d: &Dom) -> std::result::Result<DomainMail, Out> {
+    env.store
+        .domain_mail(d.id)
+        .map_err(|e| Out::Stop(Status::Failed, e.to_string()))
+}
+
 async fn step_inbound(env: &Env<'_>, d: &Dom) -> Out {
+    match mail_settings(env, d) {
+        Ok(m) if m.mode == "direct" => return Out::Done("not used: mail arrives directly".into()),
+        Ok(_) => {}
+        Err(o) => return o,
+    }
     let (pm, url) = match (account(env).await, inbound_hook_url(env, &d.name)) {
         (Ok(p), Ok(u)) => (p, u),
         (Err(o), _) | (_, Err(o)) => return o,
@@ -438,8 +613,17 @@ async fn step_dns(env: &Env<'_>, d: &Dom) -> Out {
         Ok(i) => i,
         Err(e) => return pm_fail(e),
     };
+    let mail = match mail_settings(env, d) {
+        Ok(m) => m,
+        Err(o) => return o,
+    };
+    let mx = match mx_records(d, &mail, env.cfg.mx_host.as_deref()) {
+        Ok(m) => m,
+        Err(e) => return Out::Stop(Status::Blocked, e),
+    };
     let want = desired_records(
         d,
+        mx,
         &info.dkim_host,
         &info.dkim_value,
         &info.return_path_domain,
@@ -514,6 +698,11 @@ async fn step_verify(env: &Env<'_>, d: &Dom) -> Out {
 }
 
 async fn step_inbound_domain(env: &Env<'_>, d: &Dom) -> Out {
+    match mail_settings(env, d) {
+        Ok(m) if m.mode == "direct" => return Out::Done("not used: mail arrives directly".into()),
+        Ok(_) => {}
+        Err(o) => return o,
+    }
     let pm = match account(env).await {
         Ok(p) => p,
         Err(o) => return o,
@@ -609,6 +798,7 @@ pub async fn run(env: &Env<'_>, domain_id: u32) -> Result<Report> {
     step!(5, step_verify(env, &d).await);
     step!(6, step_inbound_domain(env, &d).await);
     step!(7, step_webhooks(env, &d).await);
+    step!(8, step_mail_dns(env, &d).await);
     save(
         env.store,
         domain_id,
@@ -652,14 +842,17 @@ pub async fn drift(env: &Env<'_>, domain_id: u32) -> Result<Vec<DriftRow>> {
     };
     let mut out = vec![];
     let info = pm.get_domain(dom_id).await.map_err(|e| e.to_string())?;
-    let want = desired_records(
+    let mail = env.store.domain_mail(d.id).map_err(|e| e.to_string())?;
+    let mut want = desired_records(
         &d,
+        mx_records(&d, &mail, env.cfg.mx_host.as_deref())?,
         &info.dkim_host,
         &info.dkim_value,
         &info.return_path_domain,
         &info.return_path_cname,
         autodiscover_target(env).as_deref(),
     );
+    want.extend(mail_dns_records(env, &d, &mail));
     let have = existing(&Cloudflare::new(&env.cfg.cf_base, &tok), &zone, &want)
         .await
         .map_err(|e| e.to_string())?;
@@ -982,6 +1175,112 @@ mod tests {
         assert_eq!(cf.records[0]["content"], "aspmx.l.google.com");
     }
 
+    fn visible(r: &Rig) {
+        r.pm.lock().unwrap().dns_visible = true;
+        r.pm.lock().unwrap().mx_visible = true;
+    }
+
+    #[tokio::test]
+    async fn a_foreign_spf_waits_for_the_owner_shows_the_merge_and_never_stops_mail() {
+        let r = rig(true).await;
+        visible(&r);
+        let spf = "v=spf1 include:_spf.google.com -all";
+        r.cf.lock()
+            .unwrap()
+            .records
+            .push(json!({"id": "s", "type": "TXT", "name": "example.com", "content": spf}));
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert!(rep.ready(), "mail setup is complete: {rep:?}");
+        let last = rep.steps.last().unwrap();
+        assert_eq!(
+            (last.step.as_str(), last.status),
+            ("Mail DNS", Status::Blocked)
+        );
+        assert!(
+            last.message
+                .contains("v=spf1 include:_spf.google.com include:spf.mtasv.net -all"),
+            "{last:?}"
+        );
+        let cf = r.cf.lock().unwrap();
+        // nothing of mail DNS was written, and the foreign record is as it was
+        assert!(cf.records.iter().all(|x| x["name"] != "_dmarc.example.com"));
+        assert_eq!(
+            cf.records.iter().find(|x| x["id"] == "s").unwrap()["content"],
+            spf
+        );
+    }
+
+    #[tokio::test]
+    async fn a_direct_domain_gets_our_mx_alone_and_the_mail_records_for_it() {
+        let mut r = rig(true).await;
+        visible(&r);
+        r.cfg.mx_host = Some("mx.example.net".into());
+        r.store
+            .set_domain_mail(
+                r.id,
+                &DomainMail {
+                    mode: "direct".into(),
+                    report_account: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert!(rep.ready() && rep.steps.len() == 9, "{rep:?}");
+        assert_eq!(rep.steps[3].message, "not used: mail arrives directly");
+        let cf = r.cf.lock().unwrap();
+        let mx: Vec<_> = cf.records.iter().filter(|x| x["type"] == "MX").collect();
+        assert_eq!(mx.len(), 1);
+        assert_eq!(
+            (mx[0]["content"].as_str(), mx[0]["priority"].as_i64()),
+            (Some("mx.example.net"), Some(10))
+        );
+        let txt = |n: &str| {
+            cf.records
+                .iter()
+                .find(|x| x["name"] == n)
+                .map(|x| x["content"].as_str().unwrap().to_string())
+        };
+        assert_eq!(
+            txt("_dmarc.example.com").as_deref(),
+            Some("v=DMARC1; p=none; rua=mailto:dmarc@example.com")
+        );
+        assert_eq!(
+            txt("_smtp._tls.example.com").as_deref(),
+            Some("v=TLSRPTv1; rua=mailto:tlsrpt@example.com")
+        );
+        assert!(
+            txt("_mta-sts.example.com")
+                .unwrap()
+                .starts_with("v=STSv1; id=")
+        );
+        assert!(
+            cf.records
+                .iter()
+                .any(|x| x["type"] == "CAA" && x["data"]["value"] == "letsencrypt.org")
+        );
+        assert!(cf.records.iter().all(|x| x["comment"] == OWNER));
+    }
+
+    #[tokio::test]
+    async fn direct_mode_without_a_mail_host_name_stops_before_writing_anything() {
+        let r = rig(true).await;
+        r.store
+            .set_domain_mail(
+                r.id,
+                &DomainMail {
+                    mode: "both".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let rep = run(&env(&r), r.id).await.unwrap();
+        let last = rep.steps.last().unwrap();
+        assert_eq!(last.status, Status::Blocked);
+        assert!(last.message.contains("P2J_MX_HOSTNAME"), "{last:?}");
+        assert!(r.cf.lock().unwrap().records.is_empty());
+    }
+
     #[tokio::test]
     async fn inbound_can_use_a_subdomain_and_only_a_subdomain_of_the_domain() {
         let r = rig(true).await;
@@ -1049,7 +1348,7 @@ mod tests {
                 r.cf.lock().unwrap().records.len(),
                 r.pm.lock().unwrap().webhooks.len()
             ),
-            (3, 1)
+            (6, 1) // MX, DKIM, Return-Path, SPF, DMARC, CAA
         );
         // before any setup there is nothing to compare
         let fresh = r.store.create_domain("fresh.org").unwrap();

@@ -225,6 +225,14 @@ pub fn plan(owner: &Owner, desired: &[Desired], existing: &[Record]) -> (Batch, 
             if let Some(p) = d.priority {
                 v["priority"] = json!(p);
             }
+            // CAA is written as its parts; `content` is only the formatted read-back.
+            if d.kind == "CAA" {
+                let mut it = d.content.splitn(3, ' ');
+                if let (Some(f), Some(tag), Some(val)) = (it.next(), it.next(), it.next()) {
+                    v["data"] = json!({"flags": f.parse::<u8>().unwrap_or(0), "tag": tag, "value": val.trim_matches('"')});
+                    v.as_object_mut().unwrap().remove("content");
+                }
+            }
             if let Some(id) = id {
                 v["id"] = json!(id);
             }
@@ -498,6 +506,15 @@ pub(crate) mod tests {
         for p in b["posts"].as_array().into_iter().flatten() {
             m.next += 1;
             let mut r = p.clone();
+            // Cloudflare reads a CAA record back as formatted content.
+            if let Some(dt) = p.get("data") {
+                r["content"] = json!(format!(
+                    "{} {} \"{}\"",
+                    dt["flags"],
+                    dt["tag"].as_str().unwrap_or(""),
+                    dt["value"].as_str().unwrap_or("")
+                ));
+            }
             r["id"] = json!(format!("rec{}", m.next));
             m.records.push(r);
         }
