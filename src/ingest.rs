@@ -170,6 +170,8 @@ pub fn deliver(store: &Store, m: &Inbound) -> Result<Vec<(u32, Outcome)>> {
                 tracing::warn!("scheduling mail: {e}");
             }
         }
+        // Reports to dmarc@ and tlsrpt@ are also read for the statistics; the mail itself stays as delivered.
+        crate::reports::tap(store, m.rcpt, m.raw);
         out.push((acct, Outcome::Stored(role)));
     }
     Ok(out)
@@ -262,6 +264,33 @@ mod tests {
             one(&s, &raw, "smtp:3", Via::Smtp, Some("h2")),
             Outcome::Stored("inbox")
         );
+    }
+
+    #[test]
+    fn a_report_to_the_report_address_is_delivered_and_counted_and_garbage_is_still_delivered() {
+        let (_d, s) = store();
+        s.create_account("dmarc@example.com").unwrap();
+        let xml = "<feedback><report_metadata><org_name>g</org_name><report_id>r9</report_id></report_metadata><policy_published><domain>example.com</domain></policy_published><record><row><source_ip>192.0.2.1</source_ip><count>2</count></row></record></feedback>";
+        let mail = |att: &str, id: &str| {
+            format!("From: n@g.com\r\nTo: dmarc@example.com\r\nSubject: r\r\nMessage-ID: <{id}@g.com>\r\nContent-Type: application/xml; name=\"r.xml\"\r\nContent-Disposition: attachment; filename=\"r.xml\"\r\n\r\n{att}\r\n").into_bytes()
+        };
+        for (att, id, reports) in [(xml, "a", 1), ("not a report", "b", 1)] {
+            let raw = mail(att, id);
+            let m = Inbound {
+                rcpt: "dmarc@example.com",
+                raw: &raw,
+                source_id: id,
+                spam: None,
+                authentic: false,
+                via: Via::Smtp,
+                body_key: None,
+            };
+            assert_eq!(deliver(&s, &m).unwrap()[0].1, Outcome::Stored("inbox"));
+            let n: i64 = s
+                .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM dmarc_reports", [], |r| r.get(0))?))
+                .unwrap();
+            assert_eq!(n, reports);
+        }
     }
 
     #[test]

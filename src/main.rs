@@ -33,6 +33,7 @@ mod pm_admin;
 mod push;
 mod recovery;
 mod reminders;
+mod reports;
 mod secrets;
 mod sharing;
 mod smtp;
