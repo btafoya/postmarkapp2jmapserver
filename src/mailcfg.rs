@@ -78,6 +78,33 @@ impl DomainMail {
         Ok(())
     }
 
+    /// One setting by its column name, for the command line (`domain-mail <domain> <key> <value>`).
+    pub fn set(&mut self, key: &str, v: &str) -> std::result::Result<(), String> {
+        let num = |what: &str| {
+            v.parse::<u32>()
+                .map_err(|_| format!("{what} must be a whole number"))
+        };
+        let flag = || match v {
+            "on" | "true" | "1" => Ok(true),
+            "off" | "false" | "0" => Ok(false),
+            _ => Err("use on or off".to_string()),
+        };
+        match key {
+            "mode" => self.mode = v.into(),
+            "spf_all" => self.spf_all = v.into(),
+            "dmarc_policy" => self.dmarc_policy = v.into(),
+            "dmarc_pct" => self.dmarc_pct = num("dmarc_pct")?.min(255) as u8,
+            "dmarc_sp" => self.dmarc_sp = (v != "-").then(|| v.to_string()),
+            "mtasts_mode" => self.mtasts_mode = v.into(),
+            "mtasts_max_age" => self.mtasts_max_age = num("mtasts_max_age")?,
+            "report_account" => self.report_account = None, // the caller resolves an address to an id
+            "caa_manage" => self.caa_manage = flag()?,
+            "greylist" => self.greylist = flag()?,
+            _ => return Err(format!("unknown setting {key}")),
+        }
+        Ok(())
+    }
+
     /// Mail arrives on our own port 25 for this domain.
     pub fn direct(&self) -> bool {
         self.mode != "postmark"
@@ -126,8 +153,20 @@ impl Store {
         })
     }
 
+    /// Save the settings. A report account gets the `dmarc@` and `tlsrpt@` addresses of the domain (an existing
+    /// account or alias of that name is left alone, and aliases are never removed here).
     pub fn set_domain_mail(&self, domain_id: u32, m: &DomainMail) -> Result<()> {
         m.check()?;
+        let report_to = match m.report_account {
+            Some(a) => {
+                let row = self.account_row(a)?.filter(|r| r.domain_id == domain_id);
+                Some(
+                    row.ok_or("the report account must be an account of this domain")?
+                        .email,
+                )
+            }
+            None => None,
+        };
         self.read(|c| {
             Ok(c.execute(
                 "INSERT INTO domain_mail VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
@@ -148,6 +187,12 @@ impl Store {
                 ],
             )?)
         })?;
+        if let (Some(to), Some(domain)) = (report_to, self.domain_name(domain_id)?) {
+            for local in ["dmarc", "tlsrpt"] {
+                // Fails when an account of that name exists: it then receives the reports itself.
+                let _ = self.set_alias(&format!("{local}@{domain}"), std::slice::from_ref(&to));
+            }
+        }
         Ok(())
     }
 }
@@ -161,6 +206,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path()).unwrap();
         let id = s.create_domain("example.com").unwrap();
+        let ann = s.create_account("ann@example.com").unwrap();
         assert_eq!(s.domain_mail(id).unwrap(), DomainMail::default());
         let m = DomainMail {
             mode: "direct".into(),
@@ -168,12 +214,37 @@ mod tests {
             dmarc_pct: 25,
             dmarc_sp: Some("reject".into()),
             mtasts_mode: "enforce".into(),
-            report_account: Some(7),
+            report_account: Some(ann),
             greylist: true,
             ..Default::default()
         };
         s.set_domain_mail(id, &m).unwrap();
         assert_eq!(s.domain_mail(id).unwrap(), m);
+        // the report addresses now reach that account
+        for a in ["dmarc@example.com", "tlsrpt@example.com"] {
+            assert_eq!(s.resolve_recipient(a).unwrap(), [ann]);
+        }
+        // an account of another domain cannot be the report account
+        let other = s.create_domain("other.org").unwrap();
+        assert!(
+            s.set_domain_mail(
+                other,
+                &DomainMail {
+                    report_account: Some(ann),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        let mut x = DomainMail::default();
+        x.set("dmarc_policy", "reject").unwrap();
+        x.set("greylist", "on").unwrap();
+        x.set("dmarc_sp", "-").unwrap();
+        assert_eq!(
+            (x.dmarc_policy.as_str(), x.greylist, x.dmarc_sp.clone()),
+            ("reject", true, None)
+        );
+        assert!(x.set("nope", "1").is_err() && x.set("greylist", "maybe").is_err());
         assert!(m.direct() && !DomainMail::default().direct());
     }
 

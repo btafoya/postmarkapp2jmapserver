@@ -117,6 +117,27 @@ async fn run() -> store::Result<()> {
             println!("wrote a new key to {path} (mode 600); set P2J_KEY_FILE={path} and back it up: without it stored tokens cannot be read");
         }
         (Some("domain"), Some(name)) => println!("domain {name} (id {})", store.create_domain(name)?),
+        (Some("domain-mode"), Some(name)) => {
+            // domain-mode <domain> <postmark|direct|both>: where inbound mail arrives. Run the setup again afterwards to publish the DNS.
+            let mode = args.get(2).ok_or("usage: domain-mode <domain> <postmark|direct|both>")?;
+            let id = store.domain_id(name)?.ok_or("no such domain")?;
+            let mut m = store.domain_mail(id)?;
+            m.set("mode", mode)?;
+            store.set_domain_mail(id, &m)?;
+            println!("{name}: inbound mode is now {mode}");
+        }
+        (Some("domain-mail"), Some(name)) if args.len() > 3 => {
+            // domain-mail <domain> <key> <value>; report_account takes an email address.
+            let id = store.domain_id(name)?.ok_or("no such domain")?;
+            let mut m = store.domain_mail(id)?;
+            if args[2] == "report_account" {
+                m.report_account = Some(store.account_by_email(&args[3])?.ok_or("no such account")?);
+            } else {
+                m.set(&args[2], &args[3])?;
+            }
+            store.set_domain_mail(id, &m)?;
+            println!("{name}: {} = {}", args[2], args[3]);
+        }
         (Some("alias"), Some(address)) if args.len() > 2 => {
             store.set_alias(address, &args[2..])?;
             println!("alias {address} -> {}", args[2..].join(", "));

@@ -1215,12 +1215,13 @@ mod tests {
         let mut r = rig(true).await;
         visible(&r);
         r.cfg.mx_host = Some("mx.example.net".into());
+        let ann = r.store.create_account("ann@example.com").unwrap();
         r.store
             .set_domain_mail(
                 r.id,
                 &DomainMail {
                     mode: "direct".into(),
-                    report_account: Some(1),
+                    report_account: Some(ann),
                     ..Default::default()
                 },
             )
