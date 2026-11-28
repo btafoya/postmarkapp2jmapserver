@@ -46,6 +46,11 @@ pub struct Options {
     pub listen: Option<String>,
     /// Written as `P2J_SMTP_LISTEN` (local addresses only): turns the SMTP submission listener for local apps on.
     pub smtp_listen: Option<String>,
+    /// Written as `P2J_MX_LISTEN`: receive mail for domains in direct mode (any address, normally 0.0.0.0:25). A port below 1024
+    /// gives the unit the one capability that allows it. Needs `mx_host`.
+    pub mx_listen: Option<String>,
+    /// Written as `P2J_MX_HOSTNAME`: the name in the MX record and on the certificate.
+    pub mx_host: Option<String>,
 }
 
 #[derive(Debug)]
@@ -129,7 +134,34 @@ fn validate(o: &Options) -> Result<()> {
     if let Some(l) = &o.smtp_listen {
         crate::smtp::parse_listen(l).map_err(|e| format!("--smtp-listen: {e}"))?;
     }
+    match (&o.mx_listen, &o.mx_host) {
+        (None, None) => {}
+        (Some(l), Some(h)) => {
+            mx_ports(l).map_err(|e| format!("--mx-listen: {e}"))?;
+            if !crate::directory::valid_domain(h) || !safe(h, "") {
+                return Err("--mx-host must be a host name like mx.example.com".into());
+            }
+        }
+        _ => return Err("--mx-listen and --mx-host go together".into()),
+    }
     Ok(())
+}
+
+/// The ports of a `--mx-listen` list (`ADDR:PORT[,ADDR:PORT...]`, any address).
+fn mx_ports(list: &str) -> std::result::Result<Vec<u16>, String> {
+    let ports: Vec<u16> = list
+        .split(',')
+        .map(str::trim)
+        .map(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .map(|a| a.port())
+                .map_err(|_| format!("{s:?} is not an address and port like 0.0.0.0:25"))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    if ports.is_empty() {
+        return Err("no address given".into());
+    }
+    Ok(ports)
 }
 
 /// (uid, gid) of the service user, from the passwd file of the target root.
@@ -163,12 +195,26 @@ fn digest(path: &Path) -> Result<Vec<u8>> {
 
 /// The unit as installed: ours, with the binary path replaced if a prefix was given.
 fn unit_text(o: &Options) -> String {
-    match &o.prefix {
+    let t = match &o.prefix {
         Some(p) => UNIT.replace(
             DEFAULT_BIN,
             &format!("{}/bin/postmark2jmap", p.trim_end_matches('/')),
         ),
         None => UNIT.to_string(),
+    };
+    // Port 25 is a privileged port: this one capability, and nothing else, lets the unprivileged user bind it.
+    let low = o
+        .mx_listen
+        .as_deref()
+        .and_then(|l| mx_ports(l).ok())
+        .is_some_and(|p| p.iter().any(|p| *p < 1024));
+    if low {
+        t.replace(
+            "NoNewPrivileges=yes\n",
+            "NoNewPrivileges=yes\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n",
+        )
+    } else {
+        t
     }
 }
 
@@ -184,6 +230,9 @@ fn env_text(o: &Options) -> Result<String> {
     }
     if let Some(l) = &o.smtp_listen {
         t = format!("{}\nP2J_SMTP_LISTEN={l}\n", t.trim_end());
+    }
+    if let (Some(l), Some(h)) = (&o.mx_listen, &o.mx_host) {
+        t = format!("{}\nP2J_MX_LISTEN={l}\nP2J_MX_HOSTNAME={h}\n", t.trim_end());
     }
     Ok(t)
 }
@@ -435,7 +484,7 @@ fn next_steps(h: &Host, o: &Options) -> Vec<String> {
 
 /// `postmark2jmap install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url URL] [--listen ADDR:PORT]`; returns the exit code.
 pub fn cli(args: &[String]) -> Result<i32> {
-    const USAGE: &str = "usage: install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url https://HOST] [--listen ADDR:PORT] [--smtp-listen ADDR:PORT[,ADDR:PORT...]]";
+    const USAGE: &str = "usage: install [--dry-run] [--yes] [--prefix DIR] [--root DIR] [--public-url https://HOST] [--listen ADDR:PORT] [--smtp-listen ADDR:PORT[,ADDR:PORT...]] [--mx-listen ADDR:PORT[,ADDR:PORT...] --mx-host HOST]";
     let (mut o, mut root) = (Options::default(), PathBuf::from("/"));
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -452,6 +501,8 @@ pub fn cli(args: &[String]) -> Result<i32> {
             "--public-url" => o.public_url = Some(value()?),
             "--listen" => o.listen = Some(value()?),
             "--smtp-listen" => o.smtp_listen = Some(value()?),
+            "--mx-listen" => o.mx_listen = Some(value()?),
+            "--mx-host" => o.mx_host = Some(value()?),
             _ => return Err(USAGE.into()),
         }
     }
@@ -845,6 +896,54 @@ pub(crate) mod tests {
             "",
         ] {
             assert!(bad(l).contains("--listen"), "{l:?}");
+        }
+    }
+
+    #[test]
+    fn mx_listen_gets_the_bind_capability_only_for_a_low_port_and_needs_a_host() {
+        let unit = |f: &Fixture| {
+            fs::read_to_string(f.host.root.join("etc/systemd/system/postmark2jmap.service"))
+                .unwrap()
+        };
+        let go = |l: &str, h: Option<&str>| {
+            let f = fixture();
+            let r = run(
+                &f.host,
+                &Options {
+                    yes: true,
+                    mx_listen: Some(l.into()),
+                    mx_host: h.map(Into::into),
+                    ..Default::default()
+                },
+                &yes,
+            );
+            (f, r)
+        };
+        let (f, r) = go("0.0.0.0:25,[::]:25", Some("mx.example.com"));
+        r.unwrap();
+        let u = unit(&f);
+        assert!(u.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"), "{u}");
+        let env = fs::read_to_string(f.host.root.join("etc/postmark2jmap.env")).unwrap();
+        assert!(
+            env.lines().any(|l| l == "P2J_MX_LISTEN=0.0.0.0:25,[::]:25"),
+            "{env}"
+        );
+        assert!(
+            env.lines().any(|l| l == "P2J_MX_HOSTNAME=mx.example.com"),
+            "{env}"
+        );
+        // a high port needs no privilege
+        let (f, r) = go("0.0.0.0:2525", Some("mx.example.com"));
+        r.unwrap();
+        assert!(!unit(&f).contains("Capabilit"));
+        // one without the other, or something that is not an address or a host name
+        for (l, h) in [
+            ("0.0.0.0:25", None),
+            ("25", Some("mx.example.com")),
+            ("0.0.0.0:25", Some("mx example")),
+            ("0.0.0.0:25", Some("mx.example.com\nP2J_X=1")),
+        ] {
+            assert!(go(l, h).1.is_err(), "{l:?} {h:?}");
         }
     }
 
