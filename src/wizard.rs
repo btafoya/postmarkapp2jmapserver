@@ -27,6 +27,15 @@ pub struct Integrations {
     pub mx_host: Option<String>,
     /// `P2J_CAA_ISSUERS`: CAs the CAA record authorises.
     pub caa_issuers: Vec<String>,
+    /// `P2J_SERVANAGO_URL`: the MCP endpoint of the reverse proxy that serves our web hostnames.
+    pub servanago_url: String,
+    /// The port of `P2J_LISTEN`: what ServanaGo's sites proxy to.
+    pub listen_port: u16,
+    /// `P2J_PUBLIC_IP` and `P2J_PUBLIC_IP6`: the addresses ServanaGo writes for those hostnames.
+    pub public_ip: Option<String>,
+    pub public_ip6: Option<String>,
+    /// `P2J_SERVANAGO_ALLOW_FULL_TOKEN=on`: accept an unscoped ServanaGo token.
+    pub servanago_allow_full: bool,
 }
 
 impl Default for Integrations {
@@ -38,6 +47,11 @@ impl Default for Integrations {
             owner: Default::default(),
             mx_host: None,
             caa_issuers: vec!["letsencrypt.org".into()],
+            servanago_url: "http://127.0.0.1:8080/mcp".into(),
+            listen_port: 8080,
+            public_ip: None,
+            public_ip6: None,
+            servanago_allow_full: false,
         }
     }
 }
@@ -91,7 +105,7 @@ impl Report {
 /// Steps before mail DNS; an older report has only these.
 const CORE_STEPS: usize = 8;
 
-pub const STEPS: [&str; 9] = [
+pub const STEPS: [&str; 10] = [
     "Cloudflare zone",
     "Postmark server",
     "Postmark domain",
@@ -101,6 +115,7 @@ pub const STEPS: [&str; 9] = [
     "Inbound domain",
     "Webhooks",
     "Mail DNS",
+    "Web hostnames",
 ];
 
 enum Out {
@@ -259,12 +274,101 @@ fn events_url(env: &Env) -> String {
 
 /// The mail host an `autodiscover.<domain>` record points at, when Exchange protocols are on.
 fn autodiscover_target(env: &Env) -> Option<String> {
-    let host = env
-        .public_base
+    // With a ServanaGo token those hostnames are sites there (it writes their address records): a CNAME of ours would clash.
+    if servanago_token(env).is_some() {
+        return None;
+    }
+    let host = public_host(env);
+    (env.cfg.exchange && !host.is_empty()).then(|| host.to_string())
+}
+
+fn public_host<'a>(env: &Env<'a>) -> &'a str {
+    env.public_base
         .split_once("://")
         .map_or(env.public_base, |(_, h)| h)
-        .trim_end_matches('/');
-    (env.cfg.exchange && !host.is_empty()).then(|| host.to_string())
+        .trim_end_matches('/')
+}
+
+/// The ServanaGo token, when one is saved under Integrations.
+fn servanago_token(env: &Env) -> Option<String> {
+    env.vault.get(env.store, "servanago_token").ok().flatten()
+}
+
+/// The sites this domain needs on ServanaGo: its own web hostnames, and (once per server) the mail host.
+fn web_wants(env: &Env<'_>, d: &Dom, mail: &DomainMail) -> Vec<crate::web_sites::Want> {
+    use crate::web_sites::Want;
+    let mut hosts = vec![];
+    if env.cfg.exchange {
+        hosts.push(format!("autodiscover.{}", d.name));
+        hosts.push(format!("exchange.{}", d.name));
+    }
+    if mail.direct() && mail.mtasts_mode != "none" {
+        hosts.push(format!("mta-sts.{}", d.name));
+    }
+    let mut out = vec![];
+    if !hosts.is_empty() {
+        out.push(Want {
+            role: format!("domain {}", d.name),
+            hostnames: hosts,
+            cert_export: false,
+        });
+    }
+    if let Some(mx) = &env.cfg.mx_host {
+        let mut hostnames = vec![mx.clone()];
+        let public = public_host(env).split(':').next().unwrap_or("").to_string();
+        if !public.is_empty() && !public.eq_ignore_ascii_case(mx) {
+            hostnames.push(public);
+        }
+        out.push(Want {
+            role: "mailhost".into(),
+            hostnames,
+            cert_export: true,
+        });
+    }
+    out
+}
+
+async fn step_web(env: &Env<'_>, d: &Dom) -> Out {
+    let mail = match mail_settings(env, d) {
+        Ok(m) => m,
+        Err(o) => return o,
+    };
+    let wants = web_wants(env, d, &mail);
+    let Some(tok) = servanago_token(env) else {
+        // No ServanaGo: Exchange hostnames stay DNS records (CNAMEs) and the proxy is set up by hand; the rest cannot be done.
+        let needs = (mail.direct() && mail.mtasts_mode != "none") || env.cfg.mx_host.is_some();
+        return if needs {
+            Out::Stop(
+                Status::Blocked,
+                "The MTA-STS and mail host names need ServanaGo: enter its token under Integrations (or set MTA-STS to off and make the proxy sites by hand).".into(),
+            )
+        } else {
+            Out::Done("no ServanaGo token: web hostnames are not managed".into())
+        };
+    };
+    if wants.is_empty() {
+        return Out::Done("no web hostnames needed".into());
+    }
+    let client = match crate::servanago::Client::new(&env.cfg.servanago_url, &tok) {
+        Ok(c) => c,
+        Err(e) => return Out::Stop(Status::Blocked, e),
+    };
+    let t = crate::web_sites::Target {
+        owner: &env.cfg.owner,
+        port: env.cfg.listen_port,
+        ip: env.cfg.public_ip.as_deref(),
+        ip6: env.cfg.public_ip6.as_deref(),
+        allow_full: env.cfg.servanago_allow_full,
+    };
+    let mut done = vec![];
+    for w in &wants {
+        match crate::web_sites::sync(&client, &t, w).await {
+            Ok(m) => done.push(m),
+            Err(crate::web_sites::Stop::Wait(m)) => return Out::Wait(m),
+            Err(crate::web_sites::Stop::Block(m)) => return Out::Stop(Status::Blocked, m),
+        }
+    }
+    Out::Done(done.join("; "))
 }
 
 /// The DNS records this domain needs.
@@ -953,6 +1057,7 @@ pub async fn run(env: &Env<'_>, domain_id: u32) -> Result<Report> {
     step!(6, step_inbound_domain(env, &d).await);
     step!(7, step_webhooks(env, &d).await);
     step!(8, step_mail_dns(env, &d).await);
+    step!(9, step_web(env, &d).await);
     save(
         env.store,
         domain_id,
@@ -1621,6 +1726,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn web_hostnames_become_servanago_sites_and_the_exchange_cnames_give_way() {
+        use crate::servanago::tests as sg;
+        let mut r = rig(true).await;
+        visible(&r);
+        let mock: sg::S = Default::default();
+        r.cfg.servanago_url = sg::serve(mock.clone()).await;
+        r.cfg.mx_host = Some("mx.example.net".into());
+        r.cfg.exchange = true;
+        r.cfg.public_ip = Some("192.0.2.10".into());
+        r.vault.put(&r.store, "servanago_token", sg::TOKEN).unwrap();
+        set_mode(&r, "direct");
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert!(rep.ready(), "{rep:?}");
+        assert_eq!(rep.steps[9].status, Status::Done, "{rep:?}");
+        {
+            let m = mock.lock().unwrap();
+            let hosts: Vec<_> = m.sites.iter().map(|s| s["hostnames"].to_string()).collect();
+            assert_eq!(m.sites.len(), 2, "{hosts:?}");
+            assert!(hosts.iter().any(|h| h.contains("autodiscover.example.com")
+                && h.contains("exchange.example.com")
+                && h.contains("mta-sts.example.com")));
+            let mailhost = m
+                .sites
+                .iter()
+                .find(|s| s["notes"].as_str().unwrap().ends_with("role: mailhost"))
+                .unwrap();
+            assert_eq!(mailhost["cert_export"], true);
+            assert_eq!(mailhost["upstream"], "127.0.0.1:8080");
+        }
+        // ServanaGo writes those names' addresses: we write no CNAME for them
+        assert!(
+            r.cf.lock()
+                .unwrap()
+                .records
+                .iter()
+                .all(|x| x["type"] != "CNAME" || x["name"] == "pm-bounces.example.com")
+        );
+        // a second run changes nothing there
+        let w = mock.lock().unwrap().writes;
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        assert_eq!(mock.lock().unwrap().writes, w);
+        // ServanaGo being down is a wait, not a failure
+        mock.lock().unwrap().down = true;
+        let rep = run(&env(&r), r.id).await.unwrap();
+        assert_eq!(rep.steps[9].status, Status::Waiting, "{rep:?}");
+        assert!(rep.ready(), "mail setup is unaffected");
+    }
+
     async fn blocked_on_foreign_spf(r: &Rig, spf: &str) -> i64 {
         r.cf.lock()
             .unwrap()
@@ -1724,7 +1878,7 @@ mod tests {
         );
         skip_proposal(&env(&r), r.id, id).unwrap();
         let rep = run(&env(&r), r.id).await.unwrap();
-        let last = rep.steps.last().unwrap();
+        let last = &rep.steps[8];
         assert_eq!(last.status, Status::Done, "{last:?}");
         assert!(last.message.contains("skipped"), "{last:?}");
         assert_eq!(
@@ -1765,8 +1919,11 @@ mod tests {
             )
             .unwrap();
         let rep = run(&env(&r), r.id).await.unwrap();
-        assert!(rep.ready() && rep.steps.len() == 9, "{rep:?}");
+        assert!(rep.ready() && rep.steps.len() == 10, "{rep:?}");
         assert_eq!(rep.steps[3].message, "not used: mail arrives directly");
+        // the MTA-STS host and the mail host need ServanaGo, and there is no token here
+        assert_eq!(rep.steps[9].status, Status::Blocked);
+        assert!(rep.steps[9].message.contains("need ServanaGo"), "{rep:?}");
         let cf = r.cf.lock().unwrap();
         let mx: Vec<_> = cf.records.iter().filter(|x| x["type"] == "MX").collect();
         assert_eq!(mx.len(), 1);

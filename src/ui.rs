@@ -1637,6 +1637,13 @@ const SECRET_INFO: [(&str, &str, &str); 2] = [
     ),
 ];
 
+/// Tokens that are not needed for the setup to be complete: shown and saved like the others, never counted as missing.
+const OPTIONAL_INFO: [(&str, &str, &str); 1] = [(
+    "servanago_token",
+    "ServanaGo token (scoped)",
+    "Lets this server ask ServanaGo for its web hostnames (autodiscover, MTA-STS, the mail host) and their certificates. Use the scoped token: it can only touch sites whose notes start with this server's marker.",
+)];
+
 async fn integrations_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
     gated(j, h, None, |j, a, _| {
         if !a.is_super {
@@ -1647,6 +1654,7 @@ async fn integrations_page(State(j): State<Jmap>, h: HeaderMap) -> Response {
         }
         let secrets = SECRET_INFO
             .iter()
+            .chain(OPTIONAL_INFO.iter())
             .map(|(name, label, help)| {
                 Ok(SecretView {
                     name,
@@ -1688,7 +1696,11 @@ async fn secret_save(State(j): State<Jmap>, h: HeaderMap, Form(f): Form<Form_>) 
             ));
         }
         let name = f.get("name").map(String::as_str).unwrap_or("");
-        let Some((_, label, _)) = SECRET_INFO.iter().find(|(n, _, _)| *n == name) else {
+        let Some((_, label, _)) = SECRET_INFO
+            .iter()
+            .chain(OPTIONAL_INFO.iter())
+            .find(|(n, _, _)| *n == name)
+        else {
             return Ok(Out::Deny(StatusCode::NOT_FOUND, "not found"));
         };
         if f.get("action").map(String::as_str) == Some("remove") {

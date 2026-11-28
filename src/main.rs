@@ -46,6 +46,7 @@ mod totp;
 mod ui;
 mod uninstall;
 mod upgrade;
+mod web_sites;
 mod webauthn;
 mod webhook;
 mod wizard;
@@ -268,6 +269,11 @@ async fn run() -> store::Result<()> {
                 pm_base: env::var("P2J_POSTMARK_URL").unwrap_or_else(|_| pm_admin::DEFAULT_BASE.into()),
                 exchange: env::var("P2J_EXCHANGE").is_ok_and(|v| v == "on"),
                 mx_host: env::var("P2J_MX_HOSTNAME").ok().filter(|h| !h.is_empty()),
+                servanago_url: env::var("P2J_SERVANAGO_URL").unwrap_or_else(|_| "http://127.0.0.1:8080/mcp".into()),
+                listen_port: env::var("P2J_LISTEN").ok().and_then(|l| l.parse::<std::net::SocketAddr>().ok()).map_or(8080, |a| a.port()),
+                public_ip: env::var("P2J_PUBLIC_IP").ok().filter(|v| !v.is_empty()),
+                public_ip6: env::var("P2J_PUBLIC_IP6").ok().filter(|v| !v.is_empty()),
+                servanago_allow_full: env::var("P2J_SERVANAGO_ALLOW_FULL_TOKEN").is_ok_and(|v| v == "on"),
                 caa_issuers: env::var("P2J_CAA_ISSUERS")
                     .unwrap_or_else(|_| "letsencrypt.org".into())
                     .split(',')
