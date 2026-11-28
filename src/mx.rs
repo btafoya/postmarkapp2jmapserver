@@ -4,8 +4,17 @@
 //! Strict on purpose: only `<CRLF>.<CRLF>` ends a message and a bare line feed closes the connection (SMTP smuggling),
 //! lines and messages are bounded, and no header we vouch for survives from the sender.
 
+/// Does this certificate and key pair work for `host`? The same test the listener applies at start (used by `doctor`).
+pub fn check_certificate(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+    host: &str,
+) -> Result<(), String> {
+    tls::load(cert, key, host).map(|_| ())
+}
+
 pub mod gate;
-mod tls;
+pub(crate) mod tls;
 pub mod verdict;
 pub use tls::Tls;
 

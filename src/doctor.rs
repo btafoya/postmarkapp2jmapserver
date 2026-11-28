@@ -402,6 +402,69 @@ pub async fn check(d: &Doctor) -> Vec<Finding> {
         }
     }
 
+    // ---- direct SMTP inbound (only when switched on) ----
+    if let Some(list) = var("P2J_MX_LISTEN") {
+        let addrs: Result<Vec<std::net::SocketAddr>, _> =
+            list.split(',').map(|s| s.trim().parse()).collect();
+        match (addrs, var("P2J_MX_HOSTNAME")) {
+            (Err(_), _) => r.problem(format!(
+                "P2J_MX_LISTEN {list:?} is not a list of ADDR:PORT: the server will not start"
+            )),
+            (_, None) => {
+                r.problem("P2J_MX_LISTEN needs P2J_MX_HOSTNAME: the server will not start")
+            }
+            (Ok(addrs), Some(host)) => {
+                let cert = var("P2J_MX_CERT")
+                    .unwrap_or_else(|| format!("/var/lib/servanago-certs/{host}.crt"));
+                let key = var("P2J_MX_KEY")
+                    .unwrap_or_else(|| format!("/var/lib/servanago-certs/{host}.key"));
+                let (cert, key) = (at(d, &cert), at(d, &key));
+                match crate::mx::check_certificate(&cert, &key, &host) {
+                    Ok(()) => r.ok(format!("the SMTP certificate covers {host}")),
+                    Err(e) => r.problem(format!(
+                        "the SMTP certificate cannot be used ({e}): the server will not start"
+                    )),
+                }
+                // A key anyone can read is a stolen identity; ServanaGo exports it 0640 for the certs group.
+                if fs::metadata(&key).is_ok_and(|m| mode(&m) & 0o004 != 0) {
+                    r.problem(format!("{} is readable by everyone", key.display()));
+                }
+                if addrs.iter().any(|a| a.port() < 1024)
+                    && !unit
+                        .as_deref()
+                        .is_some_and(|u| u.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE"))
+                {
+                    r.problem("a port below 1024 needs AmbientCapabilities=CAP_NET_BIND_SERVICE in the unit: run `postmark2jmap install --mx-listen ... --mx-host ...` on a fresh unit, or add it by hand");
+                }
+                if active == Some(false) {
+                    r.skipped(
+                        "the SMTP listener check is skipped while the service is not running",
+                    );
+                } else {
+                    for a in addrs {
+                        // A wildcard listener is reached through loopback.
+                        let target = if a.ip().is_unspecified() {
+                            std::net::SocketAddr::from(([127, 0, 0, 1], a.port()))
+                        } else {
+                            a
+                        };
+                        let banner = async {
+                            use tokio::io::AsyncReadExt;
+                            let mut s = tokio::net::TcpStream::connect(target).await.ok()?;
+                            let mut b = [0u8; 3];
+                            s.read_exact(&mut b).await.ok()?;
+                            Some(b == *b"220")
+                        };
+                        match tokio::time::timeout(std::time::Duration::from_secs(3), banner).await {
+                            Ok(Some(true)) => r.ok(format!("SMTP inbound answers on {a}")),
+                            _ => r.warn(format!("nothing answers SMTP on {a}: is the service running, and does the host firewall allow the port (ufw allow {}/tcp)?", a.port())),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---- what the rest of the world sees ----
     if d.offline {
         r.skipped("the public URL is not checked (--offline)");
@@ -940,6 +1003,86 @@ pub(crate) mod tests {
         assert_eq!(exit_code(&f), 0);
         assert_eq!(fx.mock.hits.load(Ordering::SeqCst), 1, "just /healthz");
         assert!(has(&f, Level::Skipped, "--offline"));
+    }
+
+    #[tokio::test]
+    async fn direct_smtp_inbound_is_checked_only_when_switched_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let silent = fixture().await.check().await;
+        assert!(
+            !silent.iter().any(|x| x.text.contains("SMTP")),
+            "silent when off"
+        );
+
+        let fx = fixture().await;
+        fx.append_env("P2J_MX_LISTEN=0.0.0.0:2525");
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "needs P2J_MX_HOSTNAME"
+        ));
+        let fx = fixture().await;
+        fx.append_env("P2J_MX_LISTEN=nonsense\nP2J_MX_HOSTNAME=mx.example.net");
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "not a list of ADDR:PORT"
+        ));
+
+        // a missing certificate is a problem: the server would not start
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = free.local_addr().unwrap();
+        drop(free);
+        let fx = fixture().await;
+        fx.append_env(&format!("P2J_MX_LISTEN={gone}\nP2J_MX_HOSTNAME=mx.example.net\nP2J_MX_CERT=/etc/mx.crt\nP2J_MX_KEY=/etc/mx.key"));
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "certificate cannot be used"
+        ));
+
+        // a good pair with nothing listening: fine certificate, a warning about the port
+        let etc = fx.root.join("etc");
+        let (c, k) = (etc.join("mx.crt"), etc.join("mx.key"));
+        crate::mx::tls::tests::make(&etc, &["mx.example.net"]);
+        fs::rename(etc.join("c.pem"), &c).unwrap();
+        fs::rename(etc.join("k.pem"), &k).unwrap();
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o640)).unwrap();
+        let f = fx.check().await;
+        assert!(
+            has(&f, Level::Ok, "certificate covers mx.example.net"),
+            "{f:#?}"
+        );
+        assert!(has(&f, Level::Warn, "nothing answers SMTP"), "{f:#?}");
+        // a key everyone can read is a problem
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "readable by everyone"
+        ));
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o640)).unwrap();
+
+        // something answering 220 on the port: ok
+        let l = tokio::net::TcpListener::bind(gone).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = l.accept().await {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = s.write_all(b"220 mx ESMTP\r\n").await;
+                }
+            }
+        });
+        assert!(has(&fx.check().await, Level::Ok, "SMTP inbound answers"));
+
+        // port 25 without the bind capability in the unit
+        let fx = fixture().await;
+        fx.append_env("P2J_MX_LISTEN=0.0.0.0:25\nP2J_MX_HOSTNAME=mx.example.net");
+        assert!(has(
+            &fx.check().await,
+            Level::Problem,
+            "CAP_NET_BIND_SERVICE"
+        ));
     }
 
     #[tokio::test]
