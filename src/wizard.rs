@@ -637,10 +637,42 @@ async fn step_dns(env: &Env<'_>, d: &Dom) -> Out {
         return Out::Wait("Postmark has not issued the DKIM or Return-Path values yet".into());
     }
     let cf = Cloudflare::new(&env.cfg.cf_base, &tok);
-    let have = match existing(&cf, &zone, &want).await {
+    let mut have = match existing(&cf, &zone, &want).await {
         Ok(h) => h,
         Err(e) => return cf_fail(e),
     };
+    // Our own Postmark MX from before a mode change must not stay ahead of (or level with) our listener.
+    let demote = match mail.mode.as_str() {
+        "both" => Some(20),
+        "direct" => Some(90),
+        _ => None,
+    };
+    if let Some(p) = demote {
+        let patches: Vec<_> = have
+            .iter()
+            .filter(|r| {
+                r.kind == "MX"
+                    && crate::cloudflare::norm(&r.name) == d.inbound_name
+                    && crate::cloudflare::norm(&r.content) == "inbound.postmarkapp.com"
+                    && env.cfg.owner.owns(r.comment.as_deref())
+                    && r.priority != Some(p)
+            })
+            .map(|r| serde_json::json!({"id": r.id, "priority": p, "comment": env.cfg.owner.tag}))
+            .collect();
+        if !patches.is_empty() {
+            let b = crate::cloudflare::Batch {
+                patches,
+                ..Default::default()
+            };
+            if let Err(e) = cf.apply(&zone, &b).await {
+                return cf_fail(e);
+            }
+            have = match existing(&cf, &zone, &want).await {
+                Ok(h) => h,
+                Err(e) => return cf_fail(e),
+            };
+        }
+    }
     let (batch, conflicts) = plan(&env.cfg.owner, &want, &have);
     if !conflicts.is_empty() {
         // Never overwritten: the operator decides (remove the old record, or use an inbound subdomain).
@@ -806,6 +838,131 @@ pub async fn run(env: &Env<'_>, domain_id: u32) -> Result<Report> {
         serde_json::to_string(&report)?,
     )?;
     Ok(report)
+}
+
+/// What the domain should have in DNS now, from Postmark's current values and the domain's settings.
+async fn wanted_all(env: &Env<'_>, d: &Dom, pm: &Pm) -> std::result::Result<Vec<Desired>, String> {
+    let info = pm
+        .get_domain(d.pm_domain.unwrap_or(0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mail = env.store.domain_mail(d.id).map_err(|e| e.to_string())?;
+    let mut want = desired_records(
+        d,
+        mx_records(d, &mail, env.cfg.mx_host.as_deref())?,
+        &info.dkim_host,
+        &info.dkim_value,
+        &info.return_path_domain,
+        &info.return_path_cname,
+        autodiscover_target(env).as_deref(),
+    );
+    want.extend(mail_dns_records(env, d, &mail));
+    Ok(want)
+}
+
+/// The Cloudflare client, the zone and every record of the domain that carries one of our comments.
+async fn tagged_records(
+    env: &Env<'_>,
+    d: &Dom,
+) -> std::result::Result<(Cloudflare, String, Vec<crate::cloudflare::Record>), String> {
+    let tok = match token(env, "cloudflare_token", "The Cloudflare API token") {
+        Ok(t) => t,
+        Err(Out::Stop(_, m)) => return Err(m),
+        Err(_) => return Err("no Cloudflare token".into()),
+    };
+    let zone = d
+        .zone
+        .clone()
+        .ok_or("the setup has not found the Cloudflare zone yet")?;
+    let cf = Cloudflare::new(&env.cfg.cf_base, &tok);
+    let recs = cf.tagged(&zone, &d.name).await.map_err(|e| e.to_string())?;
+    Ok((cf, zone, recs))
+}
+
+async fn pm_account(env: &Env<'_>) -> std::result::Result<Pm, String> {
+    match account(env).await {
+        Ok(p) => Ok(p),
+        Err(Out::Stop(_, m)) => Err(m),
+        Err(_) => Err("no Postmark account token".into()),
+    }
+}
+
+/// Records this server owns that the domain no longer needs (after a mode change or a switched-off feature). SPF, DMARC
+/// and CAA are listed only with `with_policy`.
+pub async fn cleanup_list(
+    env: &Env<'_>,
+    domain_id: u32,
+    with_policy: bool,
+) -> std::result::Result<Vec<crate::cloudflare::Record>, String> {
+    let d = load(env.store, domain_id).map_err(|e| e.to_string())?;
+    let (_, _, tagged) = tagged_records(env, &d).await?;
+    let want = wanted_all(env, &d, &pm_account(env).await?).await?;
+    Ok(
+        crate::dnsmgr::unwanted(&env.cfg.owner, &d.name, &tagged, &want, with_policy)
+            .into_iter()
+            .cloned()
+            .collect(),
+    )
+}
+
+/// Delete the listed records. The list is worked out again here and `ids` only picks from it, so a forged id deletes nothing.
+pub async fn cleanup_apply(
+    env: &Env<'_>,
+    domain_id: u32,
+    ids: &[String],
+    with_policy: bool,
+) -> std::result::Result<usize, String> {
+    let d = load(env.store, domain_id).map_err(|e| e.to_string())?;
+    let (cf, zone, tagged) = tagged_records(env, &d).await?;
+    let want = wanted_all(env, &d, &pm_account(env).await?).await?;
+    let list = crate::dnsmgr::unwanted(&env.cfg.owner, &d.name, &tagged, &want, with_policy);
+    let chosen: Vec<&crate::cloudflare::Record> =
+        list.into_iter().filter(|r| ids.contains(&r.id)).collect();
+    let batch = crate::dnsmgr::removal(&env.cfg.owner, &chosen)?;
+    cf.apply(&zone, &batch).await.map_err(|e| e.to_string())?;
+    env.store.audit(
+        "admin",
+        &format!(
+            "dns clean-up for {}: deleted {} record(s)",
+            d.name,
+            chosen.len()
+        ),
+    );
+    Ok(chosen.len())
+}
+
+/// Records of the domain tagged by another host name or the old host-less comment: what "take over" would re-tag.
+pub async fn takeover_list(
+    env: &Env<'_>,
+    domain_id: u32,
+) -> std::result::Result<Vec<crate::cloudflare::Record>, String> {
+    let d = load(env.store, domain_id).map_err(|e| e.to_string())?;
+    let (_, _, tagged) = tagged_records(env, &d).await?;
+    Ok(
+        crate::dnsmgr::foreign_tags(&env.cfg.owner, &d.name, &tagged)
+            .into_iter()
+            .cloned()
+            .collect(),
+    )
+}
+
+/// Re-tag them with this server's comment (only the comment changes).
+pub async fn takeover_apply(env: &Env<'_>, domain_id: u32) -> std::result::Result<usize, String> {
+    let d = load(env.store, domain_id).map_err(|e| e.to_string())?;
+    let (cf, zone, tagged) = tagged_records(env, &d).await?;
+    let recs = crate::dnsmgr::foreign_tags(&env.cfg.owner, &d.name, &tagged);
+    cf.apply(&zone, &crate::dnsmgr::retag(&env.cfg.owner, &recs))
+        .await
+        .map_err(|e| e.to_string())?;
+    env.store.audit(
+        "admin",
+        &format!(
+            "dns take-over for {}: re-tagged {} record(s)",
+            d.name,
+            recs.len()
+        ),
+    );
+    Ok(recs.len())
 }
 
 #[derive(Debug, PartialEq)]
@@ -1178,6 +1335,138 @@ mod tests {
     fn visible(r: &Rig) {
         r.pm.lock().unwrap().dns_visible = true;
         r.pm.lock().unwrap().mx_visible = true;
+    }
+
+    fn set_mode(r: &Rig, mode: &str) {
+        let mut m = r.store.domain_mail(r.id).unwrap();
+        m.mode = mode.into();
+        r.store.set_domain_mail(r.id, &m).unwrap();
+    }
+
+    fn mx_of(r: &Rig) -> Vec<(String, i64)> {
+        let mut v: Vec<_> =
+            r.cf.lock()
+                .unwrap()
+                .records
+                .iter()
+                .filter(|x| x["type"] == "MX")
+                .map(|x| {
+                    (
+                        x["content"].as_str().unwrap().to_string(),
+                        x["priority"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+        v.sort_by_key(|x| x.1);
+        v
+    }
+
+    #[tokio::test]
+    async fn moving_to_direct_demotes_our_postmark_mx_and_cleanup_removes_only_what_is_ours_and_unwanted()
+     {
+        let mut r = rig(true).await;
+        visible(&r);
+        r.cfg.mx_host = Some("mx.example.net".into());
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        assert_eq!(mx_of(&r), [("inbound.postmarkapp.com".to_string(), 10)]);
+        // records that are not ours must survive everything below
+        {
+            let mut cf = r.cf.lock().unwrap();
+            cf.records.push(json!({"id": "f1", "type": "TXT", "name": "hand.example.com", "content": "mine", "comment": "hand made"}));
+            cf.records.push(json!({"id": "f2", "type": "TXT", "name": "old.example.com", "content": "x", "comment": "managed by postmark2jmap @ other.example"}));
+            cf.records.push(
+                json!({"id": "f3", "type": "TXT", "name": "plain.example.com", "content": "x"}),
+            );
+        }
+        // both: ours first, Postmark behind it
+        set_mode(&r, "both");
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        assert_eq!(
+            mx_of(&r),
+            [
+                ("mx.example.net".to_string(), 10),
+                ("inbound.postmarkapp.com".to_string(), 20)
+            ]
+        );
+        assert!(
+            cleanup_list(&env(&r), r.id, false)
+                .await
+                .unwrap()
+                .is_empty(),
+            "everything is still wanted"
+        );
+        // direct: Postmark's MX is demoted at once, then offered for removal
+        set_mode(&r, "direct");
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        assert_eq!(
+            mx_of(&r),
+            [
+                ("mx.example.net".to_string(), 10),
+                ("inbound.postmarkapp.com".to_string(), 90)
+            ]
+        );
+        let list = cleanup_list(&env(&r), r.id, false).await.unwrap();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].content, "inbound.postmarkapp.com");
+        // forged ids (foreign, other host's, a wanted record) change nothing; the real one is deleted
+        let mut ids = vec![
+            "f1".to_string(),
+            "f2".into(),
+            "f3".into(),
+            list[0].id.clone(),
+        ];
+        ids.extend(
+            r.cf.lock()
+                .unwrap()
+                .records
+                .iter()
+                .filter(|x| x["type"] == "CAA")
+                .map(|x| x["id"].as_str().unwrap().to_string()),
+        );
+        assert_eq!(cleanup_apply(&env(&r), r.id, &ids, false).await.unwrap(), 1);
+        assert_eq!(mx_of(&r), [("mx.example.net".to_string(), 10)]);
+        let cf = r.cf.lock().unwrap();
+        for id in ["f1", "f2", "f3"] {
+            assert!(
+                cf.records.iter().any(|x| x["id"] == id),
+                "{id} must survive"
+            );
+        }
+        assert!(cf.records.iter().any(|x| x["type"] == "CAA"));
+    }
+
+    #[tokio::test]
+    async fn take_over_retags_records_of_an_old_host_name_and_nothing_else() {
+        let r = rig(true).await;
+        visible(&r);
+        assert!(run(&env(&r), r.id).await.unwrap().ready());
+        {
+            let mut cf = r.cf.lock().unwrap();
+            for x in cf.records.iter_mut().filter(|x| x["type"] == "MX") {
+                x["comment"] = json!("managed by postmark2jmap @ old.example");
+            }
+            cf.records.push(json!({"id": "f1", "type": "TXT", "name": "hand.example.com", "content": "mine", "comment": "hand made"}));
+        }
+        let list = takeover_list(&env(&r), r.id).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(takeover_apply(&env(&r), r.id).await.unwrap(), 1);
+        let cf = r.cf.lock().unwrap();
+        let mx = cf.records.iter().find(|x| x["type"] == "MX").unwrap();
+        assert_eq!(
+            (mx["comment"].as_str(), mx["content"].as_str()),
+            (Some(OWNER), Some("inbound.postmarkapp.com"))
+        );
+        assert_eq!(
+            cf.records.iter().find(|x| x["id"] == "f1").unwrap()["comment"],
+            "hand made"
+        );
+        assert!(
+            r.store
+                .recent_audit(5)
+                .unwrap()
+                .iter()
+                .any(|a| a.2.contains("take-over"))
+        );
     }
 
     #[tokio::test]

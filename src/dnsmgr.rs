@@ -71,6 +71,76 @@ impl Default for Owner {
     }
 }
 
+use crate::cloudflare::{Batch, Desired, Record, is_wanted, norm};
+use serde_json::json;
+
+fn in_domain(name: &str, domain: &str) -> bool {
+    let (n, d) = (norm(name), norm(domain));
+    n == d || n.ends_with(&format!(".{d}"))
+}
+
+/// SPF, DMARC and CAA are policy: they stay useful when a feature is switched off, so clean-up leaves them unless asked.
+fn is_policy(r: &Record) -> bool {
+    let c = norm(&r.content);
+    r.kind == "CAA" || (r.kind == "TXT" && (c.starts_with("v=spf1") || c.starts_with("v=dmarc1")))
+}
+
+/// Records of `domain` that we own and nothing wants any more (after a mode change, a switched-off feature).
+/// `tagged` comes from the server's filter and is checked again here: only Ours and Legacy are ever returned.
+pub fn unwanted<'a>(
+    owner: &Owner,
+    domain: &str,
+    tagged: &'a [Record],
+    wanted: &[Desired],
+    with_policy: bool,
+) -> Vec<&'a Record> {
+    tagged
+        .iter()
+        .filter(|r| owner.owns(r.comment.as_deref()) && in_domain(&r.name, domain))
+        .filter(|r| with_policy || !is_policy(r))
+        .filter(|r| !wanted.iter().any(|d| is_wanted(d, r)))
+        .collect()
+}
+
+/// Records of `domain` tagged by an older host name (or with the host-less comment) that this server now wants to own.
+pub fn foreign_tags<'a>(owner: &Owner, domain: &str, tagged: &'a [Record]) -> Vec<&'a Record> {
+    tagged
+        .iter()
+        .filter(|r| in_domain(&r.name, domain))
+        .filter(|r| {
+            matches!(
+                owner.classify(r.comment.as_deref()),
+                Own::Other(_) | Own::Legacy
+            )
+        })
+        .collect()
+}
+
+/// Re-tag: only the comment changes.
+pub fn retag(owner: &Owner, recs: &[&Record]) -> Batch {
+    Batch {
+        patches: recs
+            .iter()
+            .map(|r| json!({"id": r.id, "comment": owner.tag}))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Delete exactly these. Anything not ours is refused here, whatever the caller passes (DA10).
+pub fn removal(owner: &Owner, recs: &[&Record]) -> Result<Batch, String> {
+    if let Some(r) = recs.iter().find(|r| !owner.owns(r.comment.as_deref())) {
+        return Err(format!(
+            "{} {} is not ours; refusing to delete it",
+            r.kind, r.name
+        ));
+    }
+    Ok(Batch {
+        deletes: recs.iter().map(|r| r.id.clone()).collect(),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

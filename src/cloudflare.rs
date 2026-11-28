@@ -112,11 +112,16 @@ pub enum Drift {
     Conflict(String),
 }
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.trim()
         .trim_matches('"')
         .trim_end_matches('.')
         .to_lowercase()
+}
+
+/// This existing record is the one `d` describes: same type, name, content and priority.
+pub(crate) fn is_wanted(d: &Desired, r: &Record) -> bool {
+    same(d, r) && exact(d, r)
 }
 
 fn same(d: &Desired, r: &Record) -> bool {
@@ -368,6 +373,39 @@ impl Cloudflare {
         }
     }
 
+    /// Every record in the zone at `domain` or below it that carries one of our comments (this host's, an older
+    /// host-less one or another host's): the candidates for clean-up and take-over. The server filters, we re-check.
+    pub async fn tagged(&self, zone: &str, domain: &str) -> Result<Vec<Record>, CfError> {
+        let (mut out, mut page) = (vec![], 1u32);
+        loop {
+            let q = vec![
+                ("name.endswith", domain.to_lowercase()),
+                ("comment.startswith", crate::dnsmgr::LEGACY.to_string()),
+                ("per_page", "100".into()),
+                ("page", page.to_string()),
+            ];
+            let v = self
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/zones/{zone}/dns_records"),
+                    &q,
+                    None,
+                )
+                .await?;
+            out.extend(
+                v["result"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| serde_json::from_value::<Record>(r.clone()).ok()),
+            );
+            if page >= v["result_info"]["total_pages"].as_u64().unwrap_or(1) as u32 {
+                return Ok(out);
+            }
+            page += 1;
+        }
+    }
+
     pub async fn apply(&self, zone: &str, b: &Batch) -> Result<(), CfError> {
         if b.is_empty() {
             return Ok(());
@@ -457,16 +495,23 @@ pub(crate) mod tests {
         if let Some(r) = gate(&m, &h) {
             return r;
         }
-        let (name, kind) = (
-            q.get("name.exact").cloned().unwrap_or_default(),
-            q.get("type"),
-        );
+        let kind = q.get("type");
         let all: Vec<&Value> = m
             .records
             .iter()
             .filter(|r| {
-                r["name"].as_str().unwrap().eq_ignore_ascii_case(&name)
-                    && kind.is_none_or(|k| r["type"] == k.as_str())
+                let n = r["name"].as_str().unwrap().to_lowercase();
+                let name_ok = match (q.get("name.exact"), q.get("name.endswith")) {
+                    (Some(e), _) => n == e.to_lowercase(),
+                    (None, Some(s)) => n.ends_with(&s.to_lowercase()),
+                    _ => true,
+                };
+                let comment_ok = q.get("comment.startswith").is_none_or(|p| {
+                    r["comment"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with(p.as_str()))
+                });
+                name_ok && comment_ok && kind.is_none_or(|k| r["type"] == k.as_str())
             })
             .collect();
         let (per, page): (usize, usize) =
