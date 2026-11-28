@@ -24,6 +24,7 @@ mod mail;
 mod mailcfg;
 mod mbox;
 mod mtasts;
+mod mx;
 mod oauth;
 mod outbound;
 mod passkeys;
@@ -270,6 +271,24 @@ async fn run() -> store::Result<()> {
             if let Ok(list) = env::var("P2J_SMTP_LISTEN") {
                 let addrs = smtp::parse_listen(&list).map_err(|e| format!("P2J_SMTP_LISTEN: {e}"))?;
                 tokio::spawn(smtp::run(smtp::Server::new(store.clone(), vault.clone(), j.limiter.clone(), j.notify.clone()), addrs));
+            }
+            // Direct SMTP inbound (port 25): off unless P2J_MX_LISTEN is set; unlike submission it may be public.
+            if let Ok(list) = env::var("P2J_MX_LISTEN") {
+                let addrs: Vec<std::net::SocketAddr> = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse().map_err(|_| format!("P2J_MX_LISTEN: {s:?} is not an address and port like 0.0.0.0:25")))
+                    .collect::<Result<_, _>>()?;
+                if addrs.is_empty() {
+                    return Err("P2J_MX_LISTEN: no address given".into());
+                }
+                let host = var("P2J_MX_HOSTNAME").map_err(|_| "P2J_MX_LISTEN needs P2J_MX_HOSTNAME (the name in the MX record)")?;
+                let mb: usize = match env::var("P2J_MX_MAX_MESSAGE_MB") {
+                    Ok(v) => v.parse().map_err(|_| "P2J_MX_MAX_MESSAGE_MB must be a whole number")?,
+                    Err(_) => 50,
+                };
+                tokio::spawn(mx::run(mx::Server::new(store.clone(), &host, mb.clamp(1, 150) << 20), addrs));
             }
             // Setup runs that were waiting on DNS are retried every five minutes.
             tokio::spawn({

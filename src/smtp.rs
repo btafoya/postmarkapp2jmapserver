@@ -363,9 +363,9 @@ fn reserve(srv: &Server, cred: &Cred, sent: i64) -> Option<Reserved> {
 
 /// Open connections per source address.
 #[derive(Default)]
-struct Peers(Mutex<HashMap<IpAddr, usize>>);
+pub(crate) struct Peers(Mutex<HashMap<IpAddr, usize>>);
 
-struct PeerGuard {
+pub(crate) struct PeerGuard {
     peers: Arc<Peers>,
     ip: IpAddr,
 }
@@ -383,7 +383,7 @@ impl Drop for PeerGuard {
 }
 
 impl Peers {
-    fn enter(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<PeerGuard> {
+    pub(crate) fn enter(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<PeerGuard> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let n = m.entry(ip).or_insert(0);
         if *n >= max {
@@ -397,7 +397,7 @@ impl Peers {
     }
 }
 
-async fn refuse_connection(mut sock: tokio::net::TcpStream, text: &str) {
+pub(crate) async fn refuse_connection(mut sock: tokio::net::TcpStream, text: &str) {
     let _ = timeout(
         Duration::from_secs(1),
         sock.write_all(format!("{text}\r\n").as_bytes()),
@@ -406,7 +406,7 @@ async fn refuse_connection(mut sock: tokio::net::TcpStream, text: &str) {
 }
 
 /// Bind, retrying every `every` (a docker bridge address may come up after the service); logs once.
-async fn bind_retrying(addr: SocketAddr, every: Duration) -> tokio::net::TcpListener {
+pub(crate) async fn bind_retrying(addr: SocketAddr, every: Duration) -> tokio::net::TcpListener {
     let mut warned = false;
     loop {
         match tokio::net::TcpListener::bind(addr).await {
@@ -477,22 +477,25 @@ pub fn reach_hint(addr: SocketAddr) -> Option<String> {
     })
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f).await.expect("smtp worker")
 }
 
-async fn say<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> bool {
+pub(crate) async fn say<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> bool {
     w.write_all(format!("{text}\r\n").as_bytes()).await.is_ok() && w.flush().await.is_ok()
 }
 
-enum Line {
+pub(crate) enum Line {
     Ok(Vec<u8>),
     Eof,
     TooLong,
 }
 
 /// One line including its newline, never holding more than `max` bytes (plus what one read returned): a client cannot make us buffer without limit.
-async fn read_line<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::Result<Line> {
+pub(crate) async fn read_line<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> std::io::Result<Line> {
     let mut buf = Vec::new();
     loop {
         let avail = r.fill_buf().await?;
@@ -558,7 +561,7 @@ fn wait_for(srv: &Server, st: &Sess) -> Duration {
 }
 
 /// `FROM:<a@b> params` / `TO:<a@b>`: the address and whatever follows it.
-fn path(arg: &str, kw: &str) -> Option<(String, String)> {
+pub(crate) fn path(arg: &str, kw: &str) -> Option<(String, String)> {
     let arg = arg.trim_start();
     if !arg.get(..kw.len())?.eq_ignore_ascii_case(kw) {
         return None;
@@ -568,7 +571,7 @@ fn path(arg: &str, kw: &str) -> Option<(String, String)> {
     Some((rest[..end].to_string(), rest[end + 1..].trim().to_string()))
 }
 
-fn valid_addr(a: &str) -> bool {
+pub(crate) fn valid_addr(a: &str) -> bool {
     a.len() <= 254
         && a.is_ascii()
         && a.matches('@').count() == 1

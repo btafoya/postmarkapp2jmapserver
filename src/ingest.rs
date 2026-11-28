@@ -41,6 +41,51 @@ pub enum Outcome {
     DiskFull,
 }
 
+/// Why a recipient is refused at RCPT time: the SMTP reply, and whether the sender may retry later.
+#[derive(Debug, PartialEq)]
+pub struct Reject {
+    pub reply: &'static str,
+    /// The address does not exist here: counts toward the client's error budget.
+    pub unknown: bool,
+}
+
+/// RCPT-time policy for direct delivery (DESIGN-mail-dns.md section 6): the domain is ours and receives directly,
+/// the address resolves to an enabled account, and nobody it reaches is over quota. Returns the accounts it reaches.
+pub fn check_rcpt(store: &Store, rcpt: &str) -> Result<std::result::Result<Vec<u32>, Reject>> {
+    let no = |reply, unknown| Ok(Err(Reject { reply, unknown }));
+    let rcpt = crate::webhook::base_address(rcpt);
+    let Some((_, domain)) = rcpt.rsplit_once('@') else {
+        return no("553 5.1.3 bad recipient address", false);
+    };
+    let Some(id) = store.domain_id(domain)? else {
+        return no("554 5.7.1 relay access denied", false);
+    };
+    if !store.domain_mail(id)?.direct() {
+        return no(
+            "550 5.7.1 this domain does not accept direct delivery",
+            false,
+        );
+    }
+    let targets = store.resolve_recipient(&rcpt)?;
+    if targets.is_empty() {
+        return no("550 5.1.1 no such user here", true);
+    }
+    if !store.has_space()? {
+        return no("452 4.3.1 insufficient system storage", false);
+    }
+    // One full mailbox must not refuse the other recipients of an alias, but when none can take it the sender must retry.
+    let mut open = vec![];
+    for a in targets {
+        if !store.over_quota(a)? {
+            open.push(a);
+        }
+    }
+    if open.is_empty() {
+        return no("452 4.2.2 mailbox full, try again later", false);
+    }
+    Ok(Ok(open))
+}
+
 /// The Message-ID header, trimmed and lowercased, when there is one.
 fn rfc_id(raw: &[u8]) -> Option<String> {
     let m = mail_parser::MessageParser::default().parse(raw)?;

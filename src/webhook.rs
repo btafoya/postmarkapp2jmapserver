@@ -107,7 +107,7 @@ async fn authorize(h: &Hooks, headers: &HeaderMap) -> Option<String> {
 }
 
 /// user+tag@domain delivers to user@domain.
-fn base_address(addr: &str) -> String {
+pub(crate) fn base_address(addr: &str) -> String {
     let a = addr.trim().to_lowercase();
     match a.split_once('@') {
         Some((l, d)) => format!("{}@{d}", l.split('+').next().unwrap_or(l)),
