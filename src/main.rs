@@ -36,6 +36,7 @@ mod recovery;
 mod reminders;
 mod reports;
 mod secrets;
+mod servanago;
 mod sharing;
 mod smtp;
 mod softdelete;
