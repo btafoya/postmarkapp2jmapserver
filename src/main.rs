@@ -316,6 +316,8 @@ async fn run() -> store::Result<()> {
                 let tls = mx::Tls::start(cert.into(), key.into(), host.clone()).map_err(|e| format!("P2J_MX_CERT/P2J_MX_KEY: {e}"))?;
                 let mut srv = mx::Server::new(store.clone(), &host, mb.clamp(1, 150) << 20);
                 srv.tls = Some(tls);
+                // Addresses that skip greylisting, the rate limit and the recipient-guessing ban (CIDRs, comma separated).
+                srv.gate = Arc::new(mx::gate::Gate::new(mx::gate::parse_allow(&env::var("P2J_MX_ALLOW").unwrap_or_default()).map_err(|e| format!("P2J_MX_ALLOW: {e}"))?));
                 srv.dns = Some(Arc::new(mx::verdict::Dns::system()?));
                 tokio::spawn(mx::run(srv, addrs));
             }

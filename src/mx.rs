@@ -4,6 +4,7 @@
 //! Strict on purpose: only `<CRLF>.<CRLF>` ends a message and a bare line feed closes the connection (SMTP smuggling),
 //! lines and messages are bounded, and no header we vouch for survives from the sender.
 
+pub mod gate;
 mod tls;
 pub mod verdict;
 pub use tls::Tls;
@@ -89,6 +90,8 @@ pub struct Server {
     pub tls: Option<Tls>,
     /// SPF, DKIM and DMARC are checked when there is a resolver.
     pub dns: Option<Arc<verdict::Dns>>,
+    /// Greylisting, connection rate and the ban for recipient guessing.
+    pub gate: Arc<gate::Gate>,
     data_budget: Arc<Semaphore>,
 }
 
@@ -102,6 +105,7 @@ impl Server {
             limits: Limits::default(),
             tls: None,
             dns: None,
+            gate: Arc::new(gate::Gate::new(vec![])),
             data_budget: Arc::new(Semaphore::new(DATA_BUDGET_KIB)),
         }
     }
@@ -133,6 +137,10 @@ pub async fn run(srv: Server, addrs: Vec<SocketAddr>) {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 };
+                if let Err(reply) = srv.gate.connect(peer.ip(), Instant::now()) {
+                    smtp::refuse_connection(sock, reply).await;
+                    continue;
+                }
                 let Some(guard) = peers.enter(peer.ip(), srv.limits.max_per_ip) else {
                     smtp::refuse_connection(
                         sock,
@@ -435,15 +443,38 @@ async fn rcpt<W: AsyncWrite + Unpin>(srv: &Server, wr: &mut W, st: &mut Sess, ar
         return say(wr, "452 4.5.3 too many recipients").await;
     }
     let (s2, a2) = (srv.store.clone(), addr.clone());
-    let verdict = blocking(move || ingest::check_rcpt(&s2, &a2)).await;
+    // The verdict, and whether this domain greylists.
+    let verdict = blocking(move || {
+        let r = ingest::check_rcpt(&s2, &a2)?;
+        let grey = r.is_ok()
+            && a2.rsplit_once('@').is_some_and(|(_, d)| {
+                s2.domain_id(d)
+                    .ok()
+                    .flatten()
+                    .and_then(|id| s2.domain_mail(id).ok())
+                    .is_some_and(|m| m.greylist)
+            });
+        crate::store::Result::Ok((r, grey))
+    })
+    .await;
     match verdict {
-        Ok(Ok(_)) => {
+        Ok((Ok(_), grey)) => {
+            if let (true, Some(ip)) = (grey, st.ip) {
+                let from = st.from.clone().unwrap_or_default();
+                if srv.gate.grey(ip, &from, &addr, Instant::now()) == gate::Grey::Wait {
+                    return say(wr, "451 4.7.1 greylisted, please try again later").await;
+                }
+            }
             st.rcpts.push(addr.to_lowercase());
             say(wr, "250 2.1.5 ok").await
         }
-        Ok(Err(r)) => {
+        Ok((Err(r), _)) => {
             if r.unknown {
                 st.unknown += 1;
+                if st.ip.is_some_and(|ip| srv.gate.strike(ip, Instant::now())) {
+                    say(wr, "421 4.7.0 too many unknown recipients, closing").await;
+                    return false;
+                }
                 // Slow a client that is guessing addresses: 2, 4, 8 ... seconds, at most 20.
                 if st.unknown > srv.limits.tarpit_after {
                     let n = (st.unknown - srv.limits.tarpit_after).min(5);
@@ -1166,5 +1197,47 @@ mod alignment_tests {
             raw.contains("DKIM_VALID") && !raw.contains("DKIM_VALID_AU"),
             "{raw}"
         );
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::tests::{MSG, envelope, rig, talk};
+    use super::*;
+
+    #[tokio::test]
+    async fn a_greylisting_domain_turns_a_first_sender_away_and_lets_the_retry_in() {
+        let (_d, store, mut srv) = rig();
+        let id = store.domain_id("example.com").unwrap().unwrap();
+        let mut m = store.domain_mail(id).unwrap();
+        m.greylist = true;
+        store.set_domain_mail(id, &m).unwrap();
+        let mut g = gate::Gate::new(vec![]);
+        g.delay = Duration::ZERO;
+        srv.gate = Arc::new(g);
+        let script = format!("{}{MSG}QUIT\r\n", envelope("bob@example.com"));
+        let first = talk(&srv, &script).await;
+        assert!(first.contains("451 4.7.1 greylisted"), "{first}");
+        assert!(!first.contains("250 2.0.0 ok "), "{first}");
+        let retry = talk(&srv, &script).await;
+        assert!(retry.contains("250 2.0.0 ok "), "{retry}");
+        // a domain that does not greylist is never delayed
+        store.create_domain("pm2.example").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_keeps_guessing_recipients_is_cut_off() {
+        let (_d, _s, mut srv) = rig();
+        srv.limits.max_bad = 1000;
+        let mut script = String::from("EHLO c\r\nMAIL FROM:<a@x.org>\r\n");
+        for i in 0..30 {
+            script += &format!("RCPT TO:<nobody{i}@example.com>\r\n");
+        }
+        let out = talk(&srv, &script).await;
+        assert!(
+            out.contains("421 4.7.0 too many unknown recipients"),
+            "{out}"
+        );
+        assert_eq!(out.matches("550 5.1.1").count(), 24, "{out}");
     }
 }
