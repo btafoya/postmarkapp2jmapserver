@@ -34,6 +34,7 @@ mod secrets;
 mod sharing;
 mod smtp;
 mod softdelete;
+mod spf;
 mod store;
 mod totp;
 mod ui;
