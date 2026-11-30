@@ -102,6 +102,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 
 ## Docs
 - `docs/compat/bulwark.md`: how to run the pinned Bulwark against the server (Docker + single-origin Caddy) and what it needs
+- `docs/compat/mailcraft.md`: MailCraft (<https://mailcraft.dev>) over Exchange EWS (Autodiscover must give an `EXPR` block with `EwsUrl`; `EXHTTP` is ignored) and JMAP
 - `docs/external/{postmark,cloudflare,bulwark}`: Postmark/Bulwark pages are raw HTML (no pandoc; strip with `perl -0pe 's/<[^>]+>/ /g'`), Cloudflare pages are markdown via `<url>index.md`
 - `docs/mailcraft/`: a second JMAP client to test against (needs CORS, same-origin session URLs)
 

@@ -1,6 +1,6 @@
 # postmark2jmap
 
-A single-binary mail server for people who already use [Postmark](https://postmarkapp.com) for sending and receiving. Mail comes in through Postmark's inbound webhooks, goes out through the Postmark API, lives in an embedded SQLite database, and is served to clients over [JMAP](https://jmap.io). It is built to work with [Bulwark Mail](https://github.com/bulwarkmail/webmail) (pinned at 1.19.1) and MailCraft.
+A single-binary mail server for people who already use [Postmark](https://postmarkapp.com) for sending and receiving. Mail comes in through Postmark's inbound webhooks, goes out through the Postmark API, lives in an embedded SQLite database, and is served to clients over [JMAP](https://jmap.io). It is built to work with [Bulwark Mail](https://github.com/bulwarkmail/webmail) (pinned at 1.19.1) and [MailCraft](https://mailcraft.dev) (JMAP, or Exchange EWS through Autodiscover).
 
 > **Status: pre-release, private.** Every stage in [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) is built and has tests (170+), but it has **not yet been run against real Bulwark, a real Postmark account, or on a real host**. See [Known gaps](#known-gaps) before trusting it with mail you care about.
 
@@ -106,6 +106,7 @@ Use the full email address as the user name and the app password as the password
 | **Android** (Gmail, Samsung Email, Nine) | Add account, Exchange or "Exchange and Office 365"; email, app password, then **Manual setup / Advanced settings**. User name is the full email address (`you@example.com`); the **Domain** field can stay empty (a `DOMAIN\user` sign-in is accepted too: `example.com\you` and `example.com\you@example.com` both mean `you@example.com`). Server `mail.example.com`, SSL on |
 | **Mac** (Mail, Calendar, Contacts) and **Outlook for Mac** | Add an Exchange account with the address and app password (EWS) |
 | **Thunderbird, Evolution, eM Client** | Exchange (EWS) account; Thunderbird calendars and contacts need TbSync (ActiveSync) |
+| **[MailCraft](https://mailcraft.dev)** (desktop) | Add an Exchange (EWS) account with the address and app password; it finds `https://mail.example.com/EWS/Exchange.asmx` through Autodiscover (`EXPR` block), so leave Server settings empty. Works against this server (verified on v1). Its GitHub page: <https://github.com/ZIDAN44/mailcraft> |
 | **exchangelib** | `Credentials(email, app_password)` with `Configuration(service_endpoint="https://mail.example.com/EWS/Exchange.asmx", auth_type=BASIC)` |
 
 An address is answered only for the account's own address or an alias that delivers to it. Notes appear as a Notes folder (emails in a mailbox with role `notes`, made when a client first asks); tasks are the default calendar's tasks.
@@ -120,6 +121,7 @@ Where the law requires a record of deleted events and contacts, open **Audit cop
 - TLS error on `autodiscover.<domain>`: no site or certificate for that host (step 2). Check with `curl -v https://autodiscover.<domain>/`.
 - A client signs in but shows nothing or an odd error: `RUST_LOG=info,postmark2jmap=debug` in a systemd drop-in logs every MAPI operation and the failing ones; the normal log shows only HTTP status codes.
 - Android Exchange cannot sign in: open Advanced settings, set the user name to the full email address (Domain empty, or the mail domain) and use an app password, not the account password.
+- MailCraft says "The server answered without the address of Exchange Web Services": the server is older than the fix that sends the EWS URL in an `EXPR` block (MailCraft ignores `EXHTTP`); upgrade, or type `https://mail.example.com/EWS/Exchange.asmx` under Server settings.
 - The CLI says "No mailbox account has that address" for an account that exists: `P2J_DATA` was not set, so it opened an empty `./data`.
 - Status and gaps: [`DESIGN-exchange.md`](DESIGN-exchange.md) section 15 and the Known gaps below.
 
