@@ -1,5 +1,6 @@
 # Releasing
 
+0. If dependencies changed since the last release, regenerate the credits: `cargo about generate about.hbs -o THIRD_PARTY.md` (needs `cargo install --locked cargo-about --features cli`). It fails on a license not listed in `about.toml`; review it for AGPL compatibility before adding it. Commit the result.
 1. Run `scripts/release.sh X.Y.Z`. It sets `version` in `Cargo.toml`, runs `cargo fmt --check` and `cargo test`, commits `Release vX.Y.Z` and tags `vX.Y.Z`.
 2. Push: `git push origin main vX.Y.Z`.
 3. The tag starts `.github/workflows/release.yml`:

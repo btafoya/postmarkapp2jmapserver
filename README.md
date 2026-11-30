@@ -186,6 +186,20 @@ cargo build
 - The schema only ever adds (`CREATE ... IF NOT EXISTS`). A test enforces this so `upgrade` can roll back safely.
 - Releases: [`docs/RELEASING.md`](docs/RELEASING.md).
 
+## Credits
+
+postmark2jmap stands on other people's work.
+
+**[Stalwart Labs](https://stalw.art).** The mail core comes from their crates: [`mail-parser`](https://crates.io/crates/mail-parser), [`mail-builder`](https://crates.io/crates/mail-builder), [`mail-auth`](https://crates.io/crates/mail-auth) (SPF, DKIM, DMARC) and [`sieve-rs`](https://crates.io/crates/sieve-rs) (the reason this project is AGPL-3.0). The Exchange wire formats come from [`exchange-proto`](https://github.com/stalwartlabs/stalwart) and `calcard`, and parts of the Exchange behaviour are ported from Stalwart's `exchange` crate. Ported files keep Stalwart's copyright and `AGPL-3.0-only` lines.
+
+**Rust crates.** The server is built on [tokio](https://tokio.rs), [axum](https://github.com/tokio-rs/axum), [rusqlite](https://github.com/rusqlite/rusqlite) (with bundled SQLite), [askama](https://github.com/askama-rs/askama), [reqwest](https://github.com/seanmonstar/reqwest), [rustls](https://github.com/rustls/rustls) and the [RustCrypto](https://github.com/RustCrypto) crates (`argon2`, `chacha20poly1305`, `p256`, `sha2`), with [mimalloc](https://github.com/microsoft/mimalloc) as the allocator. Every crate in the release build, with its license text, is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+**Front end.** [Bootstrap](https://getbootstrap.com) 5.3.3 (MIT) and [htmx](https://htmx.org) 2.0.4 are vendored in `assets/`, with checksums in `assets/SHA256SUMS`.
+
+**Services and clients.** [Postmark](https://postmarkapp.com) for mail transport, [Cloudflare](https://www.cloudflare.com) for DNS, [Caddy](https://caddyserver.com) for TLS, [ServanaGo](https://github.com/Servanago/Servanago) for hosting sites, and [Bulwark Mail](https://github.com/bulwarkmail/webmail) and [MailCraft](https://mailcraft.dev) as the clients this server is built to work with.
+
+**Standards.** [JMAP](https://jmap.io) (RFC 8620, 8621, 9610, 9670), Sieve (RFC 9661), JSContact (RFC 9553), JSCalendar (RFC 8984), iCalendar and iMIP (RFC 5545, 5546), SPF, DKIM and DMARC, MTA-STS (RFC 8461), TOTP (RFC 6238), OAuth/OIDC with PKCE (RFC 7636) and WebAuthn, plus Microsoft's open Exchange protocol specifications (MS-OXCMAPIHTTP for MAPI over HTTP, MS-ASCMD for ActiveSync).
+
 ## License
 
 AGPL-3.0-only. The Sieve engine, `sieve-rs`, is AGPL-3.0, so the project and its dependencies must stay AGPL-compatible. See [`LICENSE`](LICENSE) and `Cargo.toml`.
