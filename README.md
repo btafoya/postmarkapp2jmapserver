@@ -2,7 +2,7 @@
 
 A small mail server for people who already use [Postmark](https://www.postmarkapp.com/?via=tafoya). [Postmark](https://www.postmarkapp.com/?via=tafoya) receives and sends your mail. postmark2jmap stores it in SQLite and serves it to your mail client over [JMAP](https://jmap.io).
 
-It is one binary, one SQLite file and a folder of blobs. There is no MTA to run, no IMAP, and no external database. It works with [Bulwark Mail](https://github.com/bulwarkmail/webmail) (pinned at 1.19.1) and [MailCraft](https://mailcraft.dev), which can use JMAP or Exchange EWS.
+A single binary mail server for use with [Postmark](https://www.postmarkapp.com/?via=tafoya) for sending and receiving. Mail comes in through [Postmark](https://www.postmarkapp.com/?via=tafoya)'s inbound webhooks, goes out through the [Postmark](https://www.postmarkapp.com/?via=tafoya) API, lives in an embedded SQLite database, and is served to clients over [JMAP](https://jmap.io). It is built to work with Outlook 365, Evolution, [Bulwark Mail](https://github.com/bulwarkmail/webmail) and [MailCraft](https://mailcraft.dev) (JMAP, or Exchange EWS through Autodiscover).
 
 ## What you get
 

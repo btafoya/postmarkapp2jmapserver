@@ -50,7 +50,7 @@ The password is shown once and stored hashed. Delete it on the same page to revo
 
 Use the full email address as the user name and the app password as the password. The server name is found by Autodiscover; if a client asks, it is `mail.example.com`.
 
-Only classic Outlook for Windows has been run against this server. The other rows are the clients' normal Exchange flows and may need adjusting.
+Only the Microsoft 365 desktop Outlook app (classic Outlook for Windows) has been run against this server. The other rows are the clients' normal Exchange flows and may need adjusting.
 
 | Client | How |
 |---|---|
