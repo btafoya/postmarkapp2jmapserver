@@ -36,7 +36,7 @@ You need:
 - A Linux host with systemd. The server also runs fine in the foreground.
 - A Postmark account and its Account API token.
 - A Cloudflare token with Zone:DNS:Edit for the zones you add.
-- A reverse proxy that terminates TLS. [`deploy/Caddyfile`](deploy/Caddyfile) is a working example.
+- A reverse proxy in front of the app. It is required: the app has no TLS of its own. Caddy, NGINX and [ServanaGo](https://github.com/Servanago/Servanago) work; see [docs/proxy.md](docs/proxy.md) for what the proxy must do and a config for each.
 - A public `https://` address for the server. Postmark only calls HTTPS webhooks.
 
 You enter the two tokens in the web UI later. They do not go in the env file.
@@ -70,7 +70,7 @@ Pin a version with `--version vX.Y.Z`. Add `--listen 127.0.0.1:PORT` if port 808
 
    This administrator uses the web UI only. It has no mailbox, and JMAP and OAuth refuse it.
 
-3. **Point your proxy at the app.** Send the whole host to `127.0.0.1:8080` (or your `--listen` address). Then run `sudo postmark2jmap doctor` again without `--offline`.
+3. **Set up the reverse proxy.** Send the whole host to `127.0.0.1:8080` (or your `--listen` address), with TLS, no response buffering and `X-Forwarded-For` added. Copy [`deploy/Caddyfile`](deploy/Caddyfile) or [`deploy/nginx.conf`](deploy/nginx.conf), or follow [docs/proxy.md](docs/proxy.md) for ServanaGo. Then run `sudo postmark2jmap doctor` again without `--offline`.
 
 4. **Sign in at `https://mail.example.com/ui`** and enrol two-factor.
 
