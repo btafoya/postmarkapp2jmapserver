@@ -51,6 +51,8 @@ curl -fsSL https://raw.githubusercontent.com/btafoya/postmarkapp2jmapserver/main
 
 On a fresh host this runs `install --yes`. It creates the `postmark2jmap` user, the systemd unit, the env file and the encryption key, and starts nothing. If `/usr/local/bin/postmark2jmap` already exists, the script runs `upgrade --yes` instead (backup, swap, restart, roll back if unhealthy) and then `doctor`.
 
+**Debian and Ubuntu:** nothing extra to install beyond `curl`. The release binaries are static (musl), so they have no glibc requirement and run on any Debian or Ubuntu release with systemd. There is no `.deb`; `install.sh` and `postmark2jmap upgrade` handle installing and upgrading.
+
 Pin a version with `--version vX.Y.Z`. Add `--listen 127.0.0.1:PORT` if port 8080 is taken. To read the script before running it, see [`install.sh`](install.sh).
 
 ## Set it up
