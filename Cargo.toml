@@ -42,6 +42,8 @@ flate2 = "1.1.11"
 quick-xml = "0.42.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
+mimalloc = "0.1"
+
 [dev-dependencies]
 tempfile = "3"
 # A MAPI over HTTP client with its own codec (mapi-proto), the end-to-end test client of src/exchange/mapi; test code only.
@@ -63,3 +65,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.crypto-bigint]
 opt-level = 3
+
+# Static musl builds: smaller binary, and mimalloc replaces musl's slow allocator.
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

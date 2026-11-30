@@ -53,6 +53,9 @@ mod wizard;
 
 use std::{env, path::Path, sync::Arc, time::Duration};
 
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // ponytail: configuration is environment-only; a TOML file comes with the systemd packaging (N1).
 fn var(k: &str) -> store::Result<String> {
     env::var(k).map_err(|_| format!("{k} is not set").into())
