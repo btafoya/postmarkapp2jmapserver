@@ -2,8 +2,6 @@
 
 A single-binary mail server for people who already use [Postmark](https://postmarkapp.com) for sending and receiving. Mail comes in through Postmark's inbound webhooks, goes out through the Postmark API, lives in an embedded SQLite database, and is served to clients over [JMAP](https://jmap.io). It is built to work with [Bulwark Mail](https://github.com/bulwarkmail/webmail) (pinned at 1.19.1) and [MailCraft](https://mailcraft.dev) (JMAP, or Exchange EWS through Autodiscover).
 
-> **Status: pre-release, private.** Every stage in [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) is built and has tests (170+), but it has **not yet been run against real Bulwark, a real Postmark account, or on a real host**. See [Known gaps](#known-gaps) before trusting it with mail you care about.
-
 ## What it is
 
 - **No MTA, no IMAP, no CalDAV, no external database** (Exchange protocols are optional, see below). Postmark is the only transport (apps on the same host can submit by SMTP, optionally). One process, one SQLite file (WAL, `synchronous=FULL`), content-addressed blob files on disk.
@@ -44,7 +42,17 @@ One origin serves JMAP, OAuth, the UI and the hooks. Inbound mail is routed on P
 - A Postmark account (its Account API token) and a Cloudflare token (Zone:DNS:Edit) for the zones you add. Both are entered in the web UI, not in the env file.
 - A reverse proxy that terminates TLS (see [`deploy/Caddyfile`](deploy/Caddyfile)). `P2J_PUBLIC_URL` must be `https://` because Postmark only calls HTTPS hooks.
 
-## Quick start
+## Install
+
+Static binaries for x86_64 and aarch64 Linux (musl) come with each [release](https://github.com/btafoya/postmarkapp2jmapserver/releases), with a `SHA256SUMS` file that `install.sh` checks.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/btafoya/postmarkapp2jmapserver/main/install.sh | bash -s -- --public-url https://mail.example.com
+```
+
+On a fresh host this runs `install --yes` with the flags you pass (see step 1 below); where `/usr/local/bin/postmark2jmap` already exists it runs `upgrade --yes` (backup, swap, restart, rollback if unhealthy) and then `doctor`. Pin a version with `--version vX.Y.Z`. Read the script before piping it to a shell if you prefer: it is [`install.sh`](install.sh). Maintainers: [`docs/RELEASING.md`](docs/RELEASING.md).
+
+## Quick start (from source)
 
 ```sh
 cargo build --release
@@ -190,4 +198,4 @@ cargo build
 
 ## License
 
-AGPL-3.0-only (the Sieve engine, `sieve-rs`, is AGPL-3.0; the project and its dependencies must stay AGPL-compatible). See `Cargo.toml`. There is no `LICENSE` file in the repository yet.
+AGPL-3.0-only (the Sieve engine, `sieve-rs`, is AGPL-3.0; the project and its dependencies must stay AGPL-compatible). See [`LICENSE`](LICENSE) and `Cargo.toml`.

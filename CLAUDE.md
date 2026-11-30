@@ -14,7 +14,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - serde `rename_all = "PascalCase"` turns `message_id` into `MessageId`; Postmark sends `MessageID`, so rename it explicitly
 
 ## Git
-- `origin` is the private repo `btafoya/postmarkapp2jmapserver`, branch `main`
+- `origin` is `btafoya/postmarkapp2jmapserver`, branch `main`
 - Commit only after `cargo test` passes; terse bullet messages, author Brian Tafoya, no attribution lines
 - After `cargo fmt` reflows a file, re-read it before an `Edit` that spans reflowed lines (the match fails otherwise)
 - Mutation checks: mark the break with `// MUTATION`, then `grep -rn MUTATION src/` before committing
@@ -24,7 +24,7 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 ## Environment
 - Needs rustc >= 1.98 (mail-parser 1.x); on bee the default is 1.97.1, so use `cargo +1.100.0 ...` (`rustup update stable` was avoided)
 - Code is rustfmt-clean (default settings): run `cargo +1.100.0 fmt` before committing; `.git-blame-ignore-revs` hides the baseline commit (`git config blame.ignoreRevsFile .git-blame-ignore-revs`)
-- Machine (bee): 16 cores, 30 GB RAM, `/home` ~78% full; `.cargo/config.toml` still has `jobs = 2` from an older 2-core box (a release build takes about 40 s with it)
+- Machine (bee): 16 cores, 30 GB RAM, `/home` ~78% full; builds use every core (no `.cargo/config.toml`)
 - Piping cargo into `tail` hides its exit status; capture `$?` or `set -o pipefail`
 - Long cargo runs: use `run_in_background`; the editor's rust-analyzer `cargo check` also holds the target lock, so builds queue behind it
 - The sandbox refuses `rm -f "$VAR/..."`; write `"${VAR:?}/..."` or a literal path. A quoted `*.db` in `sqlite3` creates a file with that literal name
