@@ -108,7 +108,16 @@ Set `P2J_SMTP_LISTEN` (for example `127.0.0.1:2525`) to let Docker stacks and lo
 
 ### Direct MX inbound
 
-Set `P2J_MX_LISTEN` and `P2J_MX_HOSTNAME`, and provide a certificate pair, to receive mail over SMTP without Postmark. Each domain chooses `postmark`, `direct` or `both` mode at `/ui/domains/{id}/mail`. See [`DESIGN-mail-dns.md`](DESIGN-mail-dns.md).
+Receive mail over SMTP on port 25, instead of or beside Postmark.
+
+1. Set `P2J_MX_LISTEN` (normally `0.0.0.0:25`) and `P2J_MX_HOSTNAME`, the name in your MX record. Or pass `install --mx-listen ... --mx-host ...`, which also grants the bind capability for ports below 1024.
+2. Give it a certificate and key for that hostname with `P2J_MX_CERT` and `P2J_MX_KEY`. The app only reads these files. A missing, mismatched or wrong-name pair stops the start.
+3. Open the port in the host firewall.
+4. Switch a domain over: `postmark2jmap domain-mode <domain> direct` (or `both`), then run the domain's Setup again. You can also change the mode at `/ui/domains/{id}/mail`.
+
+Each message is checked for SPF, DKIM and DMARC. A DMARC `reject` policy rejects the message after DATA. Greylisting, connection rate limits and bans for repeated unknown recipients apply. `P2J_MX_ALLOW` takes a list of networks that skip these limits, and `P2J_MX_MAX_MESSAGE_MB` caps message size. Mail seen by both Postmark and the listener is stored once.
+
+Per-domain SPF, DMARC, MTA-STS and TLS-RPT records can be managed from the same page. Design: [`DESIGN-mail-dns.md`](DESIGN-mail-dns.md).
 
 ## Configuration
 
@@ -122,7 +131,10 @@ Settings are environment variables only. The unit reads `/etc/postmark2jmap.env`
 | `P2J_KEY_FILE` | Key for encrypting stored tokens. The unit passes it as a systemd credential; create one with `keygen <path>` |
 | `P2J_EXCHANGE` | `on` serves the Exchange protocols |
 | `P2J_SMTP_LISTEN` | `ADDR:PORT[,ADDR:PORT...]` for SMTP submission by local apps (conventionally port 2525). Containers need a host firewall rule for their subnet |
-| `P2J_MX_LISTEN`, `P2J_MX_HOSTNAME`, `P2J_MX_ALLOW` | Direct MX listener, its hostname, and an allow list |
+| `P2J_MX_LISTEN`, `P2J_MX_HOSTNAME` | Direct MX listener address and the hostname in the MX record |
+| `P2J_MX_CERT`, `P2J_MX_KEY` | Certificate and key files for the MX hostname (read only) |
+| `P2J_MX_ALLOW`, `P2J_MX_MAX_MESSAGE_MB` | CIDRs that skip greylisting and rate limits; message size cap (default 50, max 150) |
+| `P2J_HOSTNAME` | Name in the ownership comment on DNS records (default: host of `P2J_PUBLIC_URL`) |
 | `P2J_MIN_FREE_MB` | Refuse inbound mail (so Postmark retries) below this free disk (default 100) |
 | `P2J_MAX_UPLOAD_MB` | Upload size cap |
 | `P2J_RECOVERY_DAYS` | How long deleted mail can be restored (default 30; 0 turns it off) |
