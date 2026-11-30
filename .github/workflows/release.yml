@@ -44,7 +44,7 @@ jobs:
       - name: check the binary (static, runs on this arch)
         run: |
           bin=target/${{ matrix.target }}/release/postmark2jmap
-          file "$bin" | grep -q 'statically linked'
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
           "$bin" install --dry-run --root "$(mktemp -d)"
       - name: name it
         run: cp target/${{ matrix.target }}/release/postmark2jmap postmark2jmap-${{ github.ref_name }}-${{ matrix.arch }}-linux-musl
