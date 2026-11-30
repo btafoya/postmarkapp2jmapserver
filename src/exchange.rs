@@ -28,7 +28,7 @@ use exchange_proto::{
     autodiscover::{
         AdAccount, AdLimits, AdUser, AuthPackage, ExchangeProtocol, JSON_CONTENT_TYPE,
         MailboxAccess, MapiHttpCapability, MobileServer, MobileSyncAction, MobileSyncResponse,
-        OutlookResponse, PoxErrorCode, PoxRequest, UrlPair, V2ErrorCode, V2Protocol,
+        OutlookResponse, PoxErrorCode, PoxRequest, RpcBlocks, UrlPair, V2ErrorCode, V2Protocol,
         XML_CONTENT_TYPE, parse_pox_request, parse_v2_request, user_agent_is_mapi_http_outlook,
         write_mobilesync_response, write_outlook_response, write_pox_error, write_v2_error,
         write_v2_success,
@@ -389,10 +389,15 @@ fn outlook(base: &str, acct: u32, email: &str, mapi_http: bool) -> Response {
         account: AdAccount {
             microsoft_online: false,
             // MAPI over HTTP (src/exchange/mapi): the mailbox, address book and offline address book of a classic Outlook
-            mailbox: mapi_http.then(|| MailboxAccess::MapiHttp {
-                version: std::num::NonZeroU32::MIN,
-                mail_store: pair(&store),
-                address_book: pair(&book),
+            // other clients (MailCraft) read EwsUrl only from an EXPR block, as real Exchange also sends one
+            mailbox: Some(if mapi_http {
+                MailboxAccess::MapiHttp {
+                    version: std::num::NonZeroU32::MIN,
+                    mail_store: pair(&store),
+                    address_book: pair(&book),
+                }
+            } else {
+                MailboxAccess::Rpc(RpcBlocks::Expr(protocol.clone()))
             }),
             ex_http: Some(protocol),
             web: None,
@@ -650,6 +655,30 @@ mod tests {
             e.j.store
                 .exchange_credential_create("uma@d1.org", "phone")
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pox_names_ews_as_expr_for_non_mapi_clients() {
+        // MailCraft reads EwsUrl only from EXPR/EXCH/WEB blocks, never EXHTTP
+        let e = setup();
+        let pw =
+            e.j.store
+                .exchange_credential_create("uma@d1.org", "phone")
+                .unwrap();
+        let auth = basic("uma@d1.org", &pw);
+        let (_, _, b) = send(
+            &e,
+            "POST",
+            "/autodiscover/autodiscover.xml",
+            Some(&auth),
+            &OUTLOOK.replace("EMAIL", "uma@d1.org"),
+        )
+        .await;
+        assert!(b.contains("<Type>EXPR</Type>"), "{b}");
+        assert!(
+            b.contains("<EwsUrl>https://mail.test/EWS/Exchange.asmx</EwsUrl>"),
+            "{b}"
         );
     }
 
