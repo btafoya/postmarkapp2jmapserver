@@ -96,7 +96,8 @@ Rust single-binary mail server: Postmark in/out, SQLite (rusqlite), JMAP (Bulwar
 - CI builds static musl binaries for x86_64 and aarch64 on native runners (musl-tools), checks them with `install --dry-run --root <tmp>` (the binary has no `--version`), and publishes them with `SHA256SUMS` and `install.sh`
 - `install.sh` (served from `main`): verifies the checksum, then `install --yes` on a fresh host or `upgrade --yes` plus `doctor` where the binary exists. Flags other than `--version` pass through to the binary, and `upgrade` rejects install-only flags
 - Release profile has lto and strip; mimalloc is the global allocator (musl's is slow)
-- Not yet run: the first tag, aarch64/mimalloc on musl, and a live `upgrade` rollback through `install.sh`
+- Ran: v0.2.0 (both musl builds pass the static + `install --dry-run` check). `file` reports musl PIE as "static-pie linked", not "statically linked" (the check accepts both). v0.2.0 was retagged once after that fix; no release existed for the old tag
+- Not yet run: `install.sh` against a published release, and a live `upgrade` rollback through it
 
 ## Direct SMTP inbound and DNS ownership (`DESIGN-mail-dns.md`, `REQUIREMENTS-{smtp-inbound,dns,servanago}.md`)
 - Delivery is one function, `ingest::deliver`, shared by the Postmark webhook and the MX listener (`mx.rs`). Dedupe keys: Postmark id (old key, kept) plus the Message-ID header, so a mail seen on both paths is stored once; `Delivery.dedupe` is `Option<Vec<key>>`. Tests that reuse one raw message under many Postmark ids must vary its Message-ID (`webhook::tests::post` does)
