@@ -176,8 +176,7 @@ Run any command with wrong arguments for its usage line.
 
 ## Known gaps
 
-- **Not verified in the field:** real Bulwark and MailCraft sessions, a real Postmark inbound payload (the iMIP trust check relies on `X-Spam-Tests`/`DKIM_VALID_AU`), the `Sender` header on delegated sends, Gmail/Outlook rendering of invitations, a real browser and authenticator for passkeys (`assets/passkey.js` has never run), and every deploy command on a real host.
-- **Exchange protocols are barely field-tested:** classic Outlook for Windows signs in and opens the mailbox over MAPI; mail, calendar and contact sync in Outlook, sending, and every other client (Android, iOS, macOS, Thunderbird, Evolution, eM Client) have not been run against a real server. Not built: public folders, rules other than on the Inbox, send-on-behalf for delegates, device policy and remote wipe, EWS push subscriptions, rules translated to Sieve for MAPI. Full list: section 15 of [`DESIGN-exchange.md`](DESIGN-exchange.md).
+- **Exchange protocols, not built:** public folders, rules other than on the Inbox, send-on-behalf for delegates, device policy and remote wipe, EWS push subscriptions, rules translated to Sieve for MAPI. Full list: section 15 of [`DESIGN-exchange.md`](DESIGN-exchange.md).
 - Recurring calendar series get no email reminders and recurrence is expanded by the client, not the server.
 - Calendar and contacts sharing, `ShareNotification`, and push for shared accounts are not built.
 - Postmark is the only transport: no inbound SMTP, no relay, no IMAP or CalDAV, by design. The one SMTP listener is submission-only for apps on the same host (`P2J_SMTP_LISTEN`); it queues into the Postmark send path, with no TLS because it never leaves the host.
