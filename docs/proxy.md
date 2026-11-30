@@ -31,7 +31,7 @@ Change `mail.example.com` and the port if you used `--listen`. `flush_interval -
 
 ## NGINX
 
-[`deploy/nginx.conf`](../deploy/nginx.conf) has a full example. It has not been run against a live install yet, so check it with `sudo nginx -t` before reloading. The directives that matter:
+[`deploy/nginx.conf`](../deploy/nginx.conf) has a full example. It passes `nginx -t` but has not run in front of a live install yet, so check it with `sudo nginx -t` before reloading. `http2 on` needs NGINX 1.25.1 or newer. The directives that matter:
 
 ```nginx
 location / {
