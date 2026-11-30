@@ -2,7 +2,7 @@
 
 postmark2jmap can speak Exchange as well as JMAP, so classic Outlook, Apple Mail, Android, Thunderbird and similar clients can connect. It supports Autodiscover (POX, SOAP, JSON), ActiveSync 14.1/16.1, EWS (2010 SP2 to 2016) and MAPI over HTTP (EMSMDB, NSPI, offline address book), all on the same port as everything else.
 
-The feature is off by default. With it off, every Exchange path answers 404. Nothing here changes JMAP, the web UI or the Postmark hooks: each Exchange protocol is a translator onto the JMAP layer.
+The feature is off by default. With it off, every Exchange path answers 404. Nothing here changes JMAP, the web UI or the [Postmark](https://www.postmarkapp.com/?via=tafoya) hooks: each Exchange protocol is a translator onto the JMAP layer.
 
 For design and the list of gaps, see [`DESIGN-exchange.md`](../DESIGN-exchange.md) and [`REQUIREMENTS-exchange.md`](../REQUIREMENTS-exchange.md).
 

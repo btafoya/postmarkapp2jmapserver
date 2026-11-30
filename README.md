@@ -1,6 +1,6 @@
 # postmark2jmap
 
-A small mail server for people who already use [Postmark](https://postmarkapp.com). Postmark receives and sends your mail. postmark2jmap stores it in SQLite and serves it to your mail client over [JMAP](https://jmap.io).
+A small mail server for people who already use [Postmark](https://www.postmarkapp.com/?via=tafoya). [Postmark](https://www.postmarkapp.com/?via=tafoya) receives and sends your mail. postmark2jmap stores it in SQLite and serves it to your mail client over [JMAP](https://jmap.io).
 
 It is one binary, one SQLite file and a folder of blobs. There is no MTA to run, no IMAP, and no external database. It works with [Bulwark Mail](https://github.com/bulwarkmail/webmail) (pinned at 1.19.1) and [MailCraft](https://mailcraft.dev), which can use JMAP or Exchange EWS.
 
@@ -8,13 +8,13 @@ It is one binary, one SQLite file and a folder of blobs. There is no MTA to run,
 
 - **Many users and domains.** Accounts, aliases, distribution lists, catch-all, plus-addressing and per-domain spam thresholds.
 - **A web UI at `/ui`** for superadmins, domain admins and users. It is plain server-rendered HTML with htmx, built into the binary.
-- **Setup that does itself.** The wizard creates the Postmark server, domain, inbound settings and webhooks, and writes the DNS records through Cloudflare.
+- **Setup that does itself.** The wizard creates the [Postmark](https://www.postmarkapp.com/?via=tafoya) server, domain, inbound settings and webhooks, and writes the DNS records through Cloudflare.
 - **Mail, contacts, files and calendars** over JMAP: mailboxes, search, identities, submission, vacation replies, quota, contacts, files, and calendars with real invitation emails (iMIP) in both directions.
 - **Filtering.** Sieve scripts with an editor in the UI, plus spam thresholds that send mail to Junk or quarantine.
 - **Sharing.** Share a mailbox with other users on the same domain, send as someone else, restore deleted mail, import and export mbox files.
 - **Sign-in options.** Password with TOTP or passkeys, recovery codes, an OIDC provider for JMAP clients, and API tokens. Superadmins must enrol a second factor.
 - **Exchange protocols (optional).** Autodiscover, ActiveSync, EWS and MAPI over HTTP, for classic Outlook, Apple, Android and Thunderbird. See [docs/exchange.md](docs/exchange.md).
-- **SMTP and MX (optional).** Apps on the same host can submit mail by SMTP. A direct MX listener can receive mail without Postmark. Both are off unless you turn them on.
+- **SMTP and MX (optional).** Apps on the same host can submit mail by SMTP. A direct MX listener can receive mail without [Postmark](https://www.postmarkapp.com/?via=tafoya). Both are off unless you turn them on.
 - **Operations.** `install`, `doctor`, `init`, `upgrade` (with backup and automatic rollback) and `uninstall`; a `/healthz` endpoint; online backup.
 
 TLS is Caddy's job. The app speaks plain HTTP on localhost behind a reverse proxy.
@@ -27,17 +27,17 @@ TLS is Caddy's job. The app speaks plain HTTP on localhost behind a reverse prox
                 └───────── send API ◄─────────────────┘   └── JMAP / OAuth / UI ◄── Bulwark, MailCraft, browser
 ```
 
-One origin serves JMAP, OAuth, the UI and the webhooks. Inbound mail is routed on Postmark's `OriginalRecipient` and deduplicated on (`MessageID`, `OriginalRecipient`). The server answers Postmark only after the mail is committed. If anything fails it returns 5xx, so Postmark retries instead of losing the message.
+One origin serves JMAP, OAuth, the UI and the webhooks. Inbound mail is routed on [Postmark](https://www.postmarkapp.com/?via=tafoya)'s `OriginalRecipient` and deduplicated on (`MessageID`, `OriginalRecipient`). The server answers [Postmark](https://www.postmarkapp.com/?via=tafoya) only after the mail is committed. If anything fails it returns 5xx, so [Postmark](https://www.postmarkapp.com/?via=tafoya) retries instead of losing the message.
 
 ## Before you start
 
 You need:
 
 - A Linux host with systemd. The server also runs fine in the foreground.
-- A Postmark account and its Account API token.
+- A [Postmark](https://www.postmarkapp.com/?via=tafoya) account and its Account API token.
 - A Cloudflare token with Zone:DNS:Edit for the zones you add.
 - A reverse proxy in front of the app. It is required: the app has no TLS of its own. Caddy, NGINX and [ServanaGo](https://github.com/Servanago/Servanago) work; see [docs/proxy.md](docs/proxy.md) for what the proxy must do and a config for each.
-- A public `https://` address for the server. Postmark only calls HTTPS webhooks.
+- A public `https://` address for the server. [Postmark](https://www.postmarkapp.com/?via=tafoya) only calls HTTPS webhooks.
 
 You enter the two tokens in the web UI later. They do not go in the env file.
 
@@ -74,9 +74,9 @@ Pin a version with `--version vX.Y.Z`. Add `--listen 127.0.0.1:PORT` if port 808
 
 4. **Sign in at `https://mail.example.com/ui`** and enrol two-factor.
 
-5. **Add your tokens.** Under **Integrations**, enter the Postmark Account token and the Cloudflare token.
+5. **Add your tokens.** Under **Integrations**, enter the [Postmark](https://www.postmarkapp.com/?via=tafoya) Account token and the Cloudflare token.
 
-6. **Add a domain.** Under **Domains**, add it and run its **Setup** page. Setup creates a Postmark server for the domain, a webhook login of its own, and the DNS records. After that the domain sends and receives through its own server.
+6. **Add a domain.** Under **Domains**, add it and run its **Setup** page. Setup creates a [Postmark](https://www.postmarkapp.com/?via=tafoya) server for the domain, a webhook login of its own, and the DNS records. After that the domain sends and receives through its own server.
 
 7. **Create a mailbox account**, then sign in from Bulwark. [`docs/compat/bulwark.md`](docs/compat/bulwark.md) has a single-origin Docker recipe.
 
@@ -104,18 +104,18 @@ Set `P2J_EXCHANGE=on` and restart. Without it, every Exchange path answers 404. 
 
 ### SMTP submission for local apps
 
-Set `P2J_SMTP_LISTEN` (for example `127.0.0.1:2525`) to let Docker stacks and local processes send mail through the Postmark path. It accepts loopback, private and link-local addresses only, and has no TLS because it never leaves the host. Create logins on `/ui/smtp`. Each login is tied to one mailbox and one From address. See [`DESIGN-smtp-submission.md`](DESIGN-smtp-submission.md).
+Set `P2J_SMTP_LISTEN` (for example `127.0.0.1:2525`) to let Docker stacks and local processes send mail through the [Postmark](https://www.postmarkapp.com/?via=tafoya) path. It accepts loopback, private and link-local addresses only, and has no TLS because it never leaves the host. Create logins on `/ui/smtp`. Each login is tied to one mailbox and one From address. See [`DESIGN-smtp-submission.md`](DESIGN-smtp-submission.md).
 
 ### Direct MX inbound
 
-Receive mail over SMTP on port 25, instead of or beside Postmark.
+Receive mail over SMTP on port 25, instead of or beside [Postmark](https://www.postmarkapp.com/?via=tafoya).
 
 1. Set `P2J_MX_LISTEN` (normally `0.0.0.0:25`) and `P2J_MX_HOSTNAME`, the name in your MX record. Or pass `install --mx-listen ... --mx-host ...`, which also grants the bind capability for ports below 1024.
 2. Give it a certificate and key for that hostname with `P2J_MX_CERT` and `P2J_MX_KEY`. The app only reads these files. A missing, mismatched or wrong-name pair stops the start.
 3. Open the port in the host firewall.
 4. Switch a domain over: `postmark2jmap domain-mode <domain> direct` (or `both`), then run the domain's Setup again. You can also change the mode at `/ui/domains/{id}/mail`.
 
-Each message is checked for SPF, DKIM and DMARC. A DMARC `reject` policy rejects the message after DATA. Greylisting, connection rate limits and bans for repeated unknown recipients apply. `P2J_MX_ALLOW` takes a list of networks that skip these limits, and `P2J_MX_MAX_MESSAGE_MB` caps message size. Mail seen by both Postmark and the listener is stored once.
+Each message is checked for SPF, DKIM and DMARC. A DMARC `reject` policy rejects the message after DATA. Greylisting, connection rate limits and bans for repeated unknown recipients apply. `P2J_MX_ALLOW` takes a list of networks that skip these limits, and `P2J_MX_MAX_MESSAGE_MB` caps message size. Mail seen by both [Postmark](https://www.postmarkapp.com/?via=tafoya) and the listener is stored once.
 
 Per-domain SPF, DMARC, MTA-STS and TLS-RPT records can be managed from the same page. Design: [`DESIGN-mail-dns.md`](DESIGN-mail-dns.md).
 
@@ -135,7 +135,7 @@ Settings are environment variables only. The unit reads `/etc/postmark2jmap.env`
 | `P2J_MX_CERT`, `P2J_MX_KEY` | Certificate and key files for the MX hostname (read only) |
 | `P2J_MX_ALLOW`, `P2J_MX_MAX_MESSAGE_MB` | CIDRs that skip greylisting and rate limits; message size cap (default 50, max 150) |
 | `P2J_HOSTNAME` | Name in the ownership comment on DNS records (default: host of `P2J_PUBLIC_URL`) |
-| `P2J_MIN_FREE_MB` | Refuse inbound mail (so Postmark retries) below this free disk (default 100) |
+| `P2J_MIN_FREE_MB` | Refuse inbound mail (so [Postmark](https://www.postmarkapp.com/?via=tafoya) retries) below this free disk (default 100) |
 | `P2J_MAX_UPLOAD_MB` | Upload size cap |
 | `P2J_RECOVERY_DAYS` | How long deleted mail can be restored (default 30; 0 turns it off) |
 | `P2J_IMIP_AUTH` | `off` accepts calendar replies from unauthenticated senders (insecure) |
@@ -158,9 +158,9 @@ postmark2jmap keygen <path>   reindex   totp-reset <email>   exchange <email> <d
 
 ## Security
 
-- Postmark and Cloudflare tokens are encrypted in SQLite. The key lives in a root-only file or a systemd credential. Webhook and API secrets are never logged or printed.
+- [Postmark](https://www.postmarkapp.com/?via=tafoya) and Cloudflare tokens are encrypted in SQLite. The key lives in a root-only file or a systemd credential. Webhook and API secrets are never logged or printed.
 - Basic auth is accepted but never advertised, because a challenge makes browsers cache credentials. It is refused for superadmins and for accounts with two-factor. JMAP POST requires `Content-Type: application/json`.
-- An inbound calendar reply changes an event only if the sender matches the organizer or attendee and Postmark reports a valid DKIM signature from the sender's own domain.
+- An inbound calendar reply changes an event only if the sender matches the organizer or attendee and [Postmark](https://www.postmarkapp.com/?via=tafoya) reports a valid DKIM signature from the sender's own domain.
 - Sharing is checked on every request. Anything a user cannot see answers "not found".
 - The service runs as an unprivileged system user with systemd hardening. Admin commands run as that user, so the database is never root-owned.
 
@@ -196,7 +196,7 @@ postmark2jmap stands on other people's work.
 
 **Front end.** [Bootstrap](https://getbootstrap.com) 5.3.3 (MIT) and [htmx](https://htmx.org) 2.0.4 are vendored in `assets/`, with checksums in `assets/SHA256SUMS`.
 
-**Services and clients.** [Postmark](https://postmarkapp.com) for mail transport, [Cloudflare](https://www.cloudflare.com) for DNS, [Caddy](https://caddyserver.com) for TLS, [ServanaGo](https://github.com/Servanago/Servanago) for hosting sites, and [Bulwark Mail](https://github.com/bulwarkmail/webmail) and [MailCraft](https://mailcraft.dev) as the clients this server is built to work with.
+**Services and clients.** [Postmark](https://www.postmarkapp.com/?via=tafoya) for mail transport, [Cloudflare](https://www.cloudflare.com) for DNS, [Caddy](https://caddyserver.com) for TLS, [ServanaGo](https://github.com/Servanago/Servanago) for hosting sites, and [Bulwark Mail](https://github.com/bulwarkmail/webmail) and [MailCraft](https://mailcraft.dev) as the clients this server is built to work with.
 
 **Standards.** [JMAP](https://jmap.io) (RFC 8620, 8621, 9610, 9670), Sieve (RFC 9661), JSContact (RFC 9553), JSCalendar (RFC 8984), iCalendar and iMIP (RFC 5545, 5546), SPF, DKIM and DMARC, MTA-STS (RFC 8461), TOTP (RFC 6238), OAuth/OIDC with PKCE (RFC 7636) and WebAuthn, plus Microsoft's open Exchange protocol specifications (MS-OXCMAPIHTTP for MAPI over HTTP, MS-ASCMD for ActiveSync).
 

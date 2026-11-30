@@ -5,7 +5,7 @@ postmark2jmap speaks plain HTTP on `127.0.0.1` and has no TLS listener. You must
 ## What the proxy must do
 
 1. **Terminate TLS** for the public name in `P2J_PUBLIC_URL` (an `https://` address).
-2. **Send the whole host to the app**, with the path unchanged. One origin serves JMAP (`/jmap`), OAuth (`/oauth`), the UI (`/ui`), the Postmark hooks (`/hooks`) and the discovery files under `/.well-known/`. JMAP clients need the session, API, download and upload URLs on the same origin as the session. If you proxy by path instead, send at least `/jmap`, `/oauth`, `/ui`, `/hooks` and `/.well-known/{jmap,openid-configuration,oauth-authorization-server}`, and do not strip the prefix.
+2. **Send the whole host to the app**, with the path unchanged. One origin serves JMAP (`/jmap`), OAuth (`/oauth`), the UI (`/ui`), the [Postmark](https://www.postmarkapp.com/?via=tafoya) hooks (`/hooks`) and the discovery files under `/.well-known/`. JMAP clients need the session, API, download and upload URLs on the same origin as the session. If you proxy by path instead, send at least `/jmap`, `/oauth`, `/ui`, `/hooks` and `/.well-known/{jmap,openid-configuration,oauth-authorization-server}`, and do not strip the prefix.
 3. **Not buffer responses.** Push uses EventSource, which stalls behind a buffering proxy.
 4. **Add the client address to `X-Forwarded-For`.** The app takes the last entry when the connection comes from loopback, for the sign-in log and rate limits. Append to the header; do not overwrite it with a value you set yourself.
 5. **Allow large uploads.** Set the body limit to match `P2J_MAX_UPLOAD_MB`.
